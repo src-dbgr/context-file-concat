@@ -123,7 +123,7 @@ impl<S: Source> Entries<'_, S> {
             if let Some((entry, bytes)) = arrived {
                 state.window.pop_front();
                 state.taken += 1;
-                state.bytes_ahead -= bytes;
+                state.bytes_ahead = state.bytes_ahead.saturating_sub(bytes);
                 drop(state);
                 shared.progress.notify_all();
                 return Ok(Some(entry));

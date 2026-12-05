@@ -178,6 +178,7 @@ impl Scanner for RealScanner {
         scanner
             .scan_async(request, self.cancel_flag.clone(), progress_callback)
             .await
+            .map(|listing| (listing.items, listing.active_ignore_patterns))
     }
 
     async fn scan_in_batches(

@@ -22,6 +22,16 @@ pub struct ScanProgress {
     pub current_scanning_path: String,
 }
 
+/// What a scan has listed ([`DirectoryScanner::scan`]).
+#[derive(Debug, Clone, Default)]
+pub struct ScanListing {
+    /// The files and directories, in the order of the walk.
+    pub items: Vec<FileItem>,
+    /// Those of the scanner's custom ignore patterns that were active: each of them
+    /// decided about at least one entry of this scan.
+    pub active_ignore_patterns: HashSet<String>,
+}
+
 const PROGRESS_UPDATE_THROTTLE: Duration = Duration::from_millis(100);
 
 /// Describes which part of a project a scan covers.
@@ -404,12 +414,16 @@ struct WalkSettings<'a> {
 /// file. Whether the files are binary is found out on other threads while the walk
 /// goes on, see [`classify_alongside`]; a batch is delivered when that is known for
 /// all of its entries, so every item that leaves the scan is final.
+///
+/// [`CoreError::WorkerFailed`] if the thread that watches the age of the batches
+/// cannot be started; nothing is walked then.
 fn stream_walker_results<F>(
     walker: impl Iterator<Item = Result<ignore::DirEntry, ignore::Error>>,
     settings: &WalkSettings,
     progress_callback: F,
     on_batch: &(dyn Fn(Vec<FileItem>) + Sync),
-) where
+) -> Result<(), CoreError>
+where
     F: Fn(ScanProgress),
 {
     let max_age = settings.batch_limits.max_age;
@@ -424,11 +438,21 @@ fn stream_walker_results<F>(
                 // Signalled when the walk returns, also when it does so by panicking:
                 // the scope waits for the thread.
                 let _signal = walk_ended.signal_on_drop();
-                threads.spawn(|| hand_over_aged_batches(&open_batch, max_age, &walk_ended));
+                std::thread::Builder::new()
+                    .name("cfc-scan-batch-age".to_string())
+                    .spawn_scoped(threads, || {
+                        hand_over_aged_batches(&open_batch, max_age, &walk_ended)
+                    })
+                    .map_err(|error| {
+                        CoreError::WorkerFailed(format!(
+                            "no thread could be started to watch the age of the batches: {error}"
+                        ))
+                    })?;
                 walk_entries(walker, settings, progress_callback, &open_batch);
-            });
+                Ok(())
+            })
         },
-    );
+    )
 }
 
 /// The batch the walk is filling, and where it goes when it is closed. Shared by the
@@ -637,19 +661,20 @@ impl DirectoryScanner {
     }
 
     /// Performs the scan described by `request` and returns everything it lists at
-    /// once: the items in the order of the walk, and the custom ignore patterns that
-    /// were active. This is [`DirectoryScanner::scan_in_batches`] with the batches
-    /// collected; see there for how the scan works.
+    /// once ([`ScanListing`]): the items in the order of the walk, and the custom
+    /// ignore patterns that were active. This is
+    /// [`DirectoryScanner::scan_in_batches`] with the batches collected; see there
+    /// for how the scan works and when it fails.
     ///
     /// The call blocks until the scan has ended. A scan that is cancelled (by raising
-    /// `cancel_flag`, from another thread or from `progress_callback`) returns what
-    /// it had delivered up to then.
+    /// `cancel_flag`, from another thread or from `progress_callback`) is no error:
+    /// it returns what it had delivered up to then.
     pub fn scan<F>(
         &self,
         request: &ScanRequest,
         cancel_flag: &AtomicBool,
         progress_callback: F,
-    ) -> (Vec<FileItem>, HashSet<String>)
+    ) -> Result<ScanListing, CoreError>
     where
         F: Fn(ScanProgress),
     {
@@ -666,19 +691,22 @@ impl DirectoryScanner {
         request: &ScanRequest,
         cancellation: Cancellation<'_>,
         progress_callback: F,
-    ) -> (Vec<FileItem>, HashSet<String>)
+    ) -> Result<ScanListing, CoreError>
     where
         F: Fn(ScanProgress),
     {
         let collected = Mutex::new(Vec::new());
-        let matched_patterns =
+        let active_ignore_patterns =
             self.scan_in_batches_until(request, cancellation, progress_callback, |batch| {
                 lock(&collected).extend(batch);
-            });
+            })?;
         let items = collected
             .into_inner()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (items, matched_patterns)
+        Ok(ScanListing {
+            items,
+            active_ignore_patterns,
+        })
     }
 
     /// Performs the scan described by `request` and delivers what it lists while it
@@ -697,7 +725,12 @@ impl DirectoryScanner {
     ///
     /// Raising `cancel_flag` ends the scan early: the walk stops at its next entry
     /// and no further file is opened. The batches delivered so far are a correct but
-    /// partial listing. A panic of one of the callbacks is passed on to the caller.
+    /// partial listing, and the scan returns `Ok` like one that ran to its end. A
+    /// panic of one of the callbacks is passed on to the caller.
+    ///
+    /// The scan fails with [`CoreError::WorkerFailed`] if a thread it needs cannot be
+    /// started; nothing has been delivered then. A project root that does not exist
+    /// or cannot be read is no error (yet): it lists nothing.
     ///
     /// The scan uses the `ignore` crate for high-performance, gitignore-aware
     /// directory traversal. The custom ignore patterns are applied through
@@ -715,7 +748,7 @@ impl DirectoryScanner {
         cancel_flag: &AtomicBool,
         progress_callback: F,
         on_batch: B,
-    ) -> HashSet<String>
+    ) -> Result<HashSet<String>, CoreError>
     where
         F: Fn(ScanProgress),
         B: Fn(Vec<FileItem>) + Sync,
@@ -735,7 +768,7 @@ impl DirectoryScanner {
         cancellation: Cancellation<'_>,
         progress_callback: F,
         on_batch: B,
-    ) -> HashSet<String>
+    ) -> Result<HashSet<String>, CoreError>
     where
         F: Fn(ScanProgress),
         B: Fn(Vec<FileItem>) + Sync,
@@ -783,9 +816,9 @@ impl DirectoryScanner {
 
         let walker = walker_builder.build();
 
-        stream_walker_results(walker, &settings, progress_callback, &on_batch);
+        stream_walker_results(walker, &settings, progress_callback, &on_batch)?;
 
-        rules.matched_patterns()
+        Ok(rules.matched_patterns())
     }
 }
 
@@ -849,7 +882,8 @@ mod tests {
         let batches = Mutex::new(Vec::new());
         stream_walker_results(walker, settings, progress_callback, &|batch| {
             batches.lock().unwrap().push(batch);
-        });
+        })
+        .unwrap();
         batches.into_inner().unwrap()
     }
 
@@ -890,11 +924,13 @@ mod tests {
 
         let scanner = DirectoryScanner::new(custom_ignores);
 
-        let (files, _) = scanner.scan(
-            &ScanRequest::project(&root, None),
-            &AtomicBool::new(false),
-            |_| {},
-        );
+        let ScanListing { items: files, .. } = scanner
+            .scan(
+                &ScanRequest::project(&root, None),
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .unwrap();
 
         let paths: HashSet<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
 
@@ -916,11 +952,13 @@ mod tests {
         let (_temp_dir, root) = setup_test_filesystem();
         let scanner = DirectoryScanner::new(HashSet::new());
 
-        let (files, _) = scanner.scan(
-            &ScanRequest::project(&root, Some(1)),
-            &AtomicBool::new(false),
-            |_| {},
-        );
+        let ScanListing { items: files, .. } = scanner
+            .scan(
+                &ScanRequest::project(&root, Some(1)),
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .unwrap();
 
         let paths: HashSet<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
 
@@ -1052,11 +1090,16 @@ mod tests {
         custom_ignores.insert(pattern_not_to_match.clone());
 
         let scanner = DirectoryScanner::new(custom_ignores);
-        let (files, active_patterns) = scanner.scan(
-            &ScanRequest::project(&root, None),
-            &AtomicBool::new(false),
-            |_| {},
-        );
+        let ScanListing {
+            items: files,
+            active_ignore_patterns: active_patterns,
+        } = scanner
+            .scan(
+                &ScanRequest::project(&root, None),
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .unwrap();
 
         // 1. Check that the pattern was correctly reported as active.
         assert!(
@@ -1100,11 +1143,16 @@ mod tests {
             .map(String::from)
             .collect();
 
-        let (files, active_patterns) = DirectoryScanner::new(patterns.clone()).scan(
-            &ScanRequest::project(&root, None),
-            &AtomicBool::new(false),
-            |_| {},
-        );
+        let ScanListing {
+            items: files,
+            active_ignore_patterns: active_patterns,
+        } = DirectoryScanner::new(patterns.clone())
+            .scan(
+                &ScanRequest::project(&root, None),
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .unwrap();
 
         let listed: HashSet<PathBuf> = files
             .iter()
@@ -1147,11 +1195,13 @@ mod tests {
         fs::write(&special_file, "fn solution() {}").unwrap();
 
         let scanner = DirectoryScanner::new(HashSet::new());
-        let (files, _) = scanner.scan(
-            &ScanRequest::project(root, None),
-            &AtomicBool::new(false),
-            |_| {},
-        );
+        let ScanListing { items: files, .. } = scanner
+            .scan(
+                &ScanRequest::project(root, None),
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .unwrap();
 
         let paths: HashSet<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
         assert!(paths.contains(&special_file));
@@ -1165,11 +1215,16 @@ mod tests {
         let (_temp_dir, root) = setup_test_filesystem();
         let scanner = DirectoryScanner::new(HashSet::new());
 
-        let (files, active_patterns) = scanner.scan(
-            &ScanRequest::project(&root, None),
-            &AtomicBool::new(false),
-            |_| {},
-        );
+        let ScanListing {
+            items: files,
+            active_ignore_patterns: active_patterns,
+        } = scanner
+            .scan(
+                &ScanRequest::project(&root, None),
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .unwrap();
 
         assert!(!files.is_empty());
         assert!(active_patterns.is_empty());
@@ -1184,11 +1239,16 @@ mod tests {
         custom_ignores.insert("[".to_string());
 
         let scanner = DirectoryScanner::new(custom_ignores);
-        let (files, active_patterns) = scanner.scan(
-            &ScanRequest::project(&root, None),
-            &AtomicBool::new(false),
-            |_| {},
-        );
+        let ScanListing {
+            items: files,
+            active_ignore_patterns: active_patterns,
+        } = scanner
+            .scan(
+                &ScanRequest::project(&root, None),
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .unwrap();
 
         assert!(active_patterns.is_empty());
         assert!(!files.is_empty());
@@ -1201,9 +1261,9 @@ mod tests {
     /// This test covers an error during directory iteration. By making a subdirectory
     /// unreadable, we simulate an I/O error that the `ignore::Walk` iterator will yield.
     /// The scanner should gracefully skip this directory and continue scanning others.
-    #[tokio::test]
+    #[test]
     #[cfg(unix)] // Relies on Unix-style permissions.
-    async fn test_scan_unreadable_directory() {
+    fn test_scan_unreadable_directory() {
         use cfc_test_support::running_as_root;
         use std::os::unix::fs::PermissionsExt;
 
@@ -1223,11 +1283,13 @@ mod tests {
         fs::set_permissions(&unreadable_dir, perms.clone()).unwrap();
 
         let scanner = DirectoryScanner::new(HashSet::new());
-        let (files, _) = scanner.scan(
-            &ScanRequest::project(root, None),
-            &AtomicBool::new(false),
-            |_| {},
-        );
+        let ScanListing { items: files, .. } = scanner
+            .scan(
+                &ScanRequest::project(root, None),
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .unwrap();
 
         let paths: HashSet<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
         assert!(paths.contains(&unreadable_dir));
@@ -1367,14 +1429,16 @@ mod tests {
         // Neither `Send` nor `Sync`.
         let reports = std::rc::Rc::new(std::cell::Cell::new(0));
 
-        let (files, _) = scanner.scan(
-            &ScanRequest::project(&root, None),
-            &AtomicBool::new(false),
-            |_| {
-                assert_eq!(std::thread::current().id(), caller);
-                reports.set(reports.get() + 1);
-            },
-        );
+        let ScanListing { items: files, .. } = scanner
+            .scan(
+                &ScanRequest::project(&root, None),
+                &AtomicBool::new(false),
+                |_| {
+                    assert_eq!(std::thread::current().id(), caller);
+                    reports.set(reports.get() + 1);
+                },
+            )
+            .unwrap();
 
         assert!(reports.get() >= files.len(), "{}", reports.get());
     }
@@ -1391,9 +1455,11 @@ mod tests {
         let scanner = DirectoryScanner::new_with_throttle(HashSet::new(), Duration::ZERO);
         let cancel_flag = AtomicBool::new(false);
 
-        let (files, _) = scanner.scan(&ScanRequest::project(root, None), &cancel_flag, |_| {
-            cancel_flag.store(true, Ordering::SeqCst);
-        });
+        let ScanListing { items: files, .. } = scanner
+            .scan(&ScanRequest::project(root, None), &cancel_flag, |_| {
+                cancel_flag.store(true, Ordering::SeqCst);
+            })
+            .unwrap();
 
         assert!(files.len() < 1000, "{}", files.len());
     }
@@ -1492,11 +1558,14 @@ mod tests {
         let scanner = DirectoryScanner::new(HashSet::from(["/src/generated/".to_string()]));
         let no_cancel = || Arc::new(AtomicBool::new(false));
 
-        let (full, _) = scanner.scan(&ScanRequest::project(&root, None), &no_cancel(), |_| {});
+        let ScanListing { items: full, .. } = scanner
+            .scan(&ScanRequest::project(&root, None), &no_cancel(), |_| {})
+            .unwrap();
 
         for (directory, expected_depth) in [(root.join("src"), 2), (root.join("src/core"), 3)] {
             let request = ScanRequest::directory_level(&root, &directory).unwrap();
-            let (lazy, _) = scanner.scan(&request, &no_cancel(), |_| {});
+            let ScanListing { items: lazy, .. } =
+                scanner.scan(&request, &no_cancel(), |_| {}).unwrap();
 
             let expected: Vec<FileItem> = full
                 .iter()
@@ -1524,11 +1593,16 @@ mod tests {
         let pattern = "/src/generated/".to_string();
         let scanner = DirectoryScanner::new(HashSet::from([pattern.clone()]));
 
-        let (items, active_patterns) = scanner.scan(
-            &ScanRequest::directory_level(&root, root.join("src")).unwrap(),
-            &AtomicBool::new(false),
-            |_| {},
-        );
+        let ScanListing {
+            items,
+            active_ignore_patterns: active_patterns,
+        } = scanner
+            .scan(
+                &ScanRequest::directory_level(&root, root.join("src")).unwrap(),
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .unwrap();
 
         let names: HashSet<String> = items
             .iter()
@@ -1558,11 +1632,16 @@ mod tests {
         fs::write(root.join("docs/readme.md"), "# docs").unwrap();
         let scanner = DirectoryScanner::new(HashSet::from(["docs/".to_string()]));
 
-        let (items, active_patterns) = scanner.scan(
-            &ScanRequest::directory_level(&root, root.join("src/core")).unwrap(),
-            &AtomicBool::new(false),
-            |_| {},
-        );
+        let ScanListing {
+            items,
+            active_ignore_patterns: active_patterns,
+        } = scanner
+            .scan(
+                &ScanRequest::directory_level(&root, root.join("src/core")).unwrap(),
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .unwrap();
 
         assert!(items
             .iter()
@@ -1577,11 +1656,13 @@ mod tests {
         let (_temp_dir, root) = setup_project_with_ignored_entries_in_subdirectory();
         let scanner = DirectoryScanner::new(HashSet::new());
 
-        let (items, _) = scanner.scan(
-            &ScanRequest::directory_level(&root, root.join("src/build_out")).unwrap(),
-            &AtomicBool::new(false),
-            |_| {},
-        );
+        let ScanListing { items, .. } = scanner
+            .scan(
+                &ScanRequest::directory_level(&root, root.join("src/build_out")).unwrap(),
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .unwrap();
 
         assert!(items.is_empty());
     }
@@ -1675,15 +1756,17 @@ mod tests {
         let skipped = Arc::new(AtomicUsize::new(0));
         let skipped_by_scan = skipped.clone();
 
-        let (files, _) = DirectoryScanner::new_with_throttle(HashSet::new(), Duration::ZERO)
-            .with_max_file_size(5)
-            .scan(
-                &ScanRequest::project(&root, None),
-                &AtomicBool::new(false),
-                move |progress| {
-                    skipped_by_scan.fetch_max(progress.large_files_skipped, Ordering::SeqCst);
-                },
-            );
+        let ScanListing { items: files, .. } =
+            DirectoryScanner::new_with_throttle(HashSet::new(), Duration::ZERO)
+                .with_max_file_size(5)
+                .scan(
+                    &ScanRequest::project(&root, None),
+                    &AtomicBool::new(false),
+                    move |progress| {
+                        skipped_by_scan.fetch_max(progress.large_files_skipped, Ordering::SeqCst);
+                    },
+                )
+                .unwrap();
 
         let mut names: Vec<String> = files
             .iter()
@@ -1692,11 +1775,16 @@ mod tests {
         names.sort();
         assert_eq!(names, vec!["dir", "fits.txt"], "Directories have no size");
 
-        let (default_files, _) = DirectoryScanner::new(HashSet::new()).scan(
-            &ScanRequest::project(&root, None),
-            &AtomicBool::new(false),
-            |_| {},
-        );
+        let ScanListing {
+            items: default_files,
+            ..
+        } = DirectoryScanner::new(HashSet::new())
+            .scan(
+                &ScanRequest::project(&root, None),
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .unwrap();
         assert_eq!(default_files.len(), 3);
     }
 
@@ -2016,7 +2104,8 @@ mod tests {
                 let _ = delivered_tx.send(batch.len());
                 batches.lock().unwrap().push(batch);
             },
-        );
+        )
+        .unwrap();
 
         assert!(
             delivered_while_stuck.is_some_and(|size| (1..=3).contains(&size)),
@@ -2057,7 +2146,8 @@ mod tests {
                 let _ = delivered_tx.send(());
                 batches.lock().unwrap().push(batch);
             },
-        );
+        )
+        .unwrap();
         let batches = batches.into_inner().unwrap();
 
         // The pause splits the walk (3 + 3, or further on a machine that stalls
@@ -2111,7 +2201,8 @@ mod tests {
                 batches.lock().unwrap().push(batch);
                 let _ = delivered_tx.send(());
             },
-        );
+        )
+        .unwrap();
 
         let batches = batches.into_inner().unwrap();
         assert!(
@@ -2129,19 +2220,25 @@ mod tests {
         let (_temp_dir, root) = setup_test_filesystem();
         let patterns = HashSet::from(["*.log".to_string()]);
         let request = ScanRequest::project(&root, None);
-        let (expected, expected_patterns) =
-            DirectoryScanner::new(patterns.clone()).scan(&request, &AtomicBool::new(false), |_| {});
+        let ScanListing {
+            items: expected,
+            active_ignore_patterns: expected_patterns,
+        } = DirectoryScanner::new(patterns.clone())
+            .scan(&request, &AtomicBool::new(false), |_| {})
+            .unwrap();
         let mut scanner = DirectoryScanner::new(patterns);
         scanner.batch_limits.max_items = 2;
         let batches = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&batches);
 
-        let active_patterns = scanner.scan_in_batches(
-            &request,
-            &AtomicBool::new(false),
-            |_| {},
-            move |batch| sink.lock().unwrap().push(batch),
-        );
+        let active_patterns = scanner
+            .scan_in_batches(
+                &request,
+                &AtomicBool::new(false),
+                |_| {},
+                move |batch| sink.lock().unwrap().push(batch),
+            )
+            .unwrap();
 
         let batches = std::mem::take(&mut *batches.lock().unwrap());
         assert!(batches.len() > 1 && batches.iter().all(|batch| batch.len() <= 2));
