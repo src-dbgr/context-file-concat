@@ -15,7 +15,20 @@ The crate reads the file system and never writes to it. It keeps no state and kn
 | Count          | `token_counter::{prepare, count_tokens}`                                  |
 | Text or binary | `file_detection::is_binary`, the one rule all of the above apply          |
 
-Errors are `CoreError`. The scan and the generation are `async` and need a Tokio runtime (their file IO runs on its blocking pool); everything else is synchronous. Long operations are cancelled through an `AtomicBool` the caller raises.
+Errors are `CoreError`. Every operation is a plain function that blocks until it is done: the crate needs no async runtime. The long ones (scan, generation, content search, token count) use threads of their own, have ended all of their work when they return, and are cancelled through an `AtomicBool` the caller raises.
+
+## Features
+
+| Feature | Default | What it adds                                                                                             |
+| ------- | ------- | -------------------------------------------------------------------------------------------------------- |
+| `tokio` | off     | `DirectoryScanner::scan_async`, `DirectoryScanner::scan_in_batches_async`, `FileHandler::generate_async` |
+
+The async variants run the blocking functions on Tokio's blocking pool and hold no logic of their own. On top of them a panic of the work is an error (`CoreError::WorkerFailed`) instead of a panic of the caller, and a future that is dropped (its task was aborted, a `select!` went another way) cancels its work: what has not begun is not started, what runs ends at its next cancellation point. Without the feature the crate does not depend on Tokio (`cargo tree -p cfc-core -e normal`).
+
+```toml
+cfc-core = { path = "crates/cfc-core" }                       # blocking only
+cfc-core = { path = "crates/cfc-core", features = ["tokio"] } # with the async variants
+```
 
 ## Use
 
@@ -34,8 +47,11 @@ cargo run --release -p cfc-core --example concat -- path/to/project output.txt -
 ## Tests
 
 ```sh
-cargo test -p cfc-core
+cargo test -p cfc-core                    # the core, without an async runtime
+cargo test -p cfc-core --features tokio   # and the async variants
 ```
+
+In the workspace the application switches the feature on, so `cargo test` in the root and `cargo test --workspace` run both.
 
 The vocabulary of the token count is a file of this crate (`src/token_counter/cl100k_base.vocab`, from OpenAI's `tiktoken`, MIT, see `cl100k_base.vocab.LICENSE` beside it). The tests compare it with the reference token by token. To write it anew from the reference, from the workspace root:
 
