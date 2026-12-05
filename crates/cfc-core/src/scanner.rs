@@ -2015,19 +2015,33 @@ mod tests {
             max_items: 1000,
             max_age: Duration::from_millis(20),
         };
-        // The walk takes its time before the fourth entry (the root comes first).
+        // The walk takes its time before the fourth file (the root comes first): it
+        // goes on only once the batch has been handed over by its age. Waiting for
+        // the delivery instead of sleeping keeps a slow machine from merging the
+        // two halves.
+        let (delivered_tx, delivered_rx) = std::sync::mpsc::channel();
+        let batches = Mutex::new(Vec::new());
         let mut seen = 0;
         let walker = observing_each_entry(sorted_walk(project.path()), |_| {
             seen += 1;
             if seen == 5 {
-                std::thread::sleep(Duration::from_millis(60));
+                let _ = delivered_rx.recv_timeout(Duration::from_secs(30));
             }
         });
 
-        let batches = batches_of_walk(walker, &walk_settings(&cancel_flag, limits), |_| {});
+        stream_walker_results(
+            walker,
+            &walk_settings(&cancel_flag, limits),
+            |_| {},
+            &|batch: Vec<FileItem>| {
+                let _ = delivered_tx.send(());
+                batches.lock().unwrap().push(batch);
+            },
+        );
+        let batches = batches.into_inner().unwrap();
 
-        // The pause splits the walk (usually into 3 + 3; a machine that stalls
-        // elsewhere too may split it further). Nothing is lost or reordered.
+        // The pause splits the walk (3 + 3, or further on a machine that stalls
+        // elsewhere too). Nothing is lost or reordered.
         assert!(batches.len() >= 2, "{} batch(es)", batches.len());
         assert!(batches.iter().all(|batch| !batch.is_empty()));
         let names: Vec<String> = batches
