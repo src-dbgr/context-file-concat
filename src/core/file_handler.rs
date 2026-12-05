@@ -1,9 +1,11 @@
 //! Handles file content operations like reading, previewing, and concatenation.
 //!
-//! Content generation is split into three concerns:
+//! Content generation is split into four concerns:
 //! - [`OutputDocument`] formats the output document (pure, no IO),
-//! - `load_selected_entry` and its helpers read and decode files (blocking IO),
-//! - [`FileHandler::generate_concatenated_content_simple`] orchestrates both, keeping
+//! - [`SelectedEntries`] reads and decodes the selected files (blocking IO),
+//! - [`ReadAhead`] runs that on several threads, a bounded amount ahead of the
+//!   document, and hands the files out in the order of the selection,
+//! - [`FileHandler::generate_concatenated_content_simple`] orchestrates them, keeping
 //!   the blocking work off the async runtime and honouring cancellation. What to
 //!   generate is described by a [`GenerationRequest`]; a [`GenerationObserver`] can
 //!   follow the progress.
@@ -11,6 +13,7 @@
 //! How large a document will be can be told beforehand, without IO, from the sizes
 //! the scan has recorded: [`FileHandler::estimate_output_size`].
 
+use super::read_ahead::{Limits, Probed, ReadAhead, Source};
 #[cfg(test)]
 use super::MAX_FILE_SIZE;
 use super::{CoreError, FileItem, TreeGenerator};
@@ -118,40 +121,61 @@ fn display_path(
     Ok(shown.display().to_string())
 }
 
-/// Loads the body for a selected path. Returns `None` for directories, which are
-/// silently skipped by the generation.
+/// The entries of a selection as the output document embeds them: the body of each
+/// file, `None` for a directory (which the generation skips silently).
 ///
-/// Performs blocking IO; must not be called directly on the async runtime.
-fn load_selected_entry(file_path: &Path, max_file_size: u64) -> Option<String> {
-    if file_path.is_dir() {
-        return None;
-    }
-    Some(read_file_body(file_path, max_file_size))
+/// This is what the generation reads ahead of the document it builds (see
+/// [`ReadAhead`]). Both steps perform blocking IO.
+///
+/// An entry never fails: a file that cannot be read (e.g. deleted since the scan)
+/// yields an inline marker, so that a single bad file does not abort the whole
+/// generation.
+struct SelectedEntries {
+    paths: Vec<PathBuf>,
+    /// Files larger than this many bytes yield a marker instead of their content.
+    max_file_size: u64,
 }
 
-/// Reads the body of a file for the output document.
-///
-/// Never fails: a file that cannot be read (e.g. deleted since the scan) yields an
-/// inline marker, so that a single bad file does not abort the whole generation.
-fn read_file_body(file_path: &Path, max_file_size: u64) -> String {
-    try_read_file_body(file_path, max_file_size).unwrap_or_else(|error| {
-        tracing::warn!(
-            "Skipping unreadable file {}: {}",
-            file_path.display(),
-            error
-        );
-        format!("[FILE UNREADABLE: {error} - CONTENT SKIPPED]")
-    })
+impl Source for SelectedEntries {
+    type Entry = Option<String>;
+
+    fn len(&self) -> usize {
+        self.paths.len()
+    }
+
+    /// Settles everything that needs no content: directories, files that cannot be
+    /// looked at, and files beyond the size limit, which are not read at all to
+    /// prevent excessive memory usage.
+    fn probe(&self, index: usize) -> Probed<Self::Entry> {
+        let file_path = &self.paths[index];
+        match fs::metadata(file_path) {
+            Ok(metadata) if metadata.is_dir() => Probed::Settled(None),
+            Ok(metadata) if metadata.len() > self.max_file_size => Probed::Settled(Some(format!(
+                "[FILE TOO LARGE: {} bytes - CONTENT SKIPPED]",
+                metadata.len()
+            ))),
+            Ok(metadata) => Probed::Weighs(metadata.len()),
+            Err(error) => Probed::Settled(Some(unreadable_marker(file_path, &error))),
+        }
+    }
+
+    fn load(&self, index: usize) -> Self::Entry {
+        let file_path = &self.paths[index];
+        Some(match fs::read(file_path) {
+            Ok(bytes) => decode_file_bytes(file_path, bytes),
+            Err(error) => unreadable_marker(file_path, &error),
+        })
+    }
 }
 
-/// Reads a file once, with safeguards for large or binary files.
-fn try_read_file_body(file_path: &Path, max_file_size: u64) -> io::Result<String> {
-    // Skip files that exceed the size limit to prevent excessive memory usage.
-    let size = fs::metadata(file_path)?.len();
-    if size > max_file_size {
-        return Ok(format!("[FILE TOO LARGE: {size} bytes - CONTENT SKIPPED]"));
-    }
-    Ok(decode_file_bytes(file_path, fs::read(file_path)?))
+/// What the document shows instead of the content of a file that cannot be read.
+fn unreadable_marker(file_path: &Path, error: &io::Error) -> String {
+    tracing::warn!(
+        "Skipping unreadable file {}: {}",
+        file_path.display(),
+        error
+    );
+    format!("[FILE UNREADABLE: {error} - CONTENT SKIPPED]")
 }
 
 /// Turns raw file bytes into the text to embed (pure, no IO): the decoded text, or a
@@ -250,12 +274,45 @@ fn decode_windows_1252(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Runs [`load_selected_entry`] on the blocking thread pool.
-async fn load_selected_entry_off_runtime(
-    file_path: PathBuf,
-    max_file_size: u64,
-) -> Result<Option<String>, CoreError> {
-    Ok(tokio::task::spawn_blocking(move || load_selected_entry(&file_path, max_file_size)).await?)
+/// The most threads the selected files are read on.
+///
+/// Reading a file that is in the page cache is mostly opening it, which the kernel
+/// does not do much faster on many threads than on a few. Measured on a 16-core
+/// machine (macOS, warm cache): the time a generation spends waiting for the contents
+/// of the Linux kernel tree (97,000 files, 1.7 GB):
+///
+/// | threads | waiting for the files |
+/// |---------|-----------------------|
+/// | 1       | 2.47 s                |
+/// | 2       | 1.13 s                |
+/// | 4       | 0.68 s                |
+/// | 6       | 0.76 s                |
+/// | 8       | 0.80 s                |
+const MAX_READ_THREADS: usize = 4;
+
+/// The most files that are being read or waiting to be appended beyond those the
+/// document already holds. This is also the most a generation reads in vain when it
+/// ends early (cancelled, or the document would become too large).
+///
+/// Putting the document together is faster than reading the files, so a small lead
+/// is enough to keep all threads busy; a larger one was not faster in the
+/// measurement above, it only held more memory.
+const READ_AHEAD_FILES: usize = 64;
+
+/// The most file content that is held beyond what the document already holds, in
+/// bytes (plus the one file that is due, whatever its size). It bounds the memory a
+/// generation needs on top of the document itself.
+const READ_AHEAD_BYTES: u64 = 16 * 1024 * 1024;
+
+/// How far the generation reads ahead of the document.
+fn read_ahead_limits() -> Limits {
+    Limits {
+        workers: std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(MAX_READ_THREADS),
+        max_entries_ahead: READ_AHEAD_FILES,
+        max_bytes_ahead: READ_AHEAD_BYTES,
+    }
 }
 
 /// The most a preview reads of a file, however long its lines are. A file whose
@@ -371,6 +428,11 @@ impl FileHandler {
     /// content blocks for each selected file. This operation is cancellable between
     /// files. File IO runs on the blocking thread pool, not on the async runtime.
     ///
+    /// The files are read on several threads, a bounded amount ahead of the document
+    /// ([`READ_AHEAD_FILES`], [`READ_AHEAD_BYTES`]). The document is the same as if
+    /// they were read one after the other, and so is what the observer is told. When
+    /// the generation returns, successfully or not, it reads no file any more.
+    ///
     /// Files that cannot be read get an inline marker instead of aborting the generation.
     /// A document never grows beyond `max_output_size`: the generation ends with
     /// [`CoreError::OutputTooLarge`] before the part is appended that would exceed it.
@@ -378,6 +440,17 @@ impl FileHandler {
         request: GenerationRequest<'_>,
         cancel_flag: Arc<AtomicBool>,
         observer: &impl GenerationObserver,
+    ) -> Result<String, CoreError> {
+        Self::generate_reading_ahead(request, cancel_flag, observer, read_ahead_limits()).await
+    }
+
+    /// [`Self::generate_concatenated_content_simple`], reading `limits` ahead of the
+    /// document. The document does not depend on them.
+    async fn generate_reading_ahead(
+        request: GenerationRequest<'_>,
+        cancel_flag: Arc<AtomicBool>,
+        observer: &impl GenerationObserver,
+        limits: Limits,
     ) -> Result<String, CoreError> {
         let GenerationRequest {
             selected_files,
@@ -416,29 +489,43 @@ impl FileHandler {
         // The list has served its purpose; the files that follow can use the memory.
         drop(items_for_tree);
 
-        for file_path in selected_files {
-            // Check for cancellation at the start of each file processing step.
-            // `SeqCst` provides the strongest memory ordering guarantee, ensuring that
-            // changes to the flag from other threads are immediately visible.
-            if cancel_flag.load(Ordering::SeqCst) {
-                return Err(CoreError::Cancelled);
-            }
+        // The files are read ahead of the document, on several threads; the document
+        // is put together here, in the order of the selection.
+        let mut entries = ReadAhead::start(
+            SelectedEntries {
+                paths: selected_files.to_vec(),
+                max_file_size,
+            },
+            limits,
+        );
+        let appended = async {
+            for file_path in selected_files {
+                // Check for cancellation at the start of each file processing step.
+                // `SeqCst` provides the strongest memory ordering guarantee, ensuring
+                // that changes to the flag from other threads are immediately visible.
+                if cancel_flag.load(Ordering::SeqCst) {
+                    return Err(CoreError::Cancelled);
+                }
 
-            // Directories in the selection list are silently skipped.
-            let Some(body) =
-                load_selected_entry_off_runtime(file_path.clone(), max_file_size).await?
-            else {
-                continue;
-            };
+                // Directories in the selection list are silently skipped.
+                let Some(body) = entries.next().await?.flatten() else {
+                    continue;
+                };
 
-            let display_path = display_path(file_path, root_path, use_relative_paths)?;
-            let block_len = OutputDocument::file_block_len(&display_path, &body);
-            if !fits(document.len(), block_len) {
-                return Err(too_large());
+                let display_path = display_path(file_path, root_path, use_relative_paths)?;
+                let block_len = OutputDocument::file_block_len(&display_path, &body);
+                if !fits(document.len(), block_len) {
+                    return Err(too_large());
+                }
+                document.push_file(&display_path, &body);
+                observer.file_appended(file_path);
             }
-            document.push_file(&display_path, &body);
-            observer.file_appended(file_path);
+            Ok(())
         }
+        .await;
+        // However the generation ends, no file is read once it has returned.
+        entries.stop().await;
+        appended?;
         Ok(document.finish())
     }
 
@@ -1557,6 +1644,267 @@ mod tests {
         .await;
 
         assert!(matches!(result, Err(CoreError::Cancelled)));
+    }
+
+    /// Records the files a generation appends and requests cancellation once
+    /// `cancel_after` of them have been appended (never, if `None`).
+    #[derive(Default)]
+    struct Recorder {
+        appended: std::sync::Mutex<Vec<PathBuf>>,
+        cancel_after: Option<usize>,
+        cancel_flag: Arc<AtomicBool>,
+    }
+
+    impl GenerationObserver for Recorder {
+        fn file_appended(&self, file_path: &Path) {
+            let mut appended = self.appended.lock().unwrap();
+            appended.push(file_path.to_path_buf());
+            if Some(appended.len()) == self.cancel_after {
+                self.cancel_flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Reads one file after the other, as the generation did before it read ahead.
+    const ONE_BY_ONE: Limits = Limits {
+        workers: 1,
+        max_entries_ahead: 1,
+        max_bytes_ahead: 0,
+    };
+
+    /// Reads on many threads, far ahead.
+    const FAR_AHEAD: Limits = Limits {
+        workers: 8,
+        max_entries_ahead: 512,
+        max_bytes_ahead: u64::MAX,
+    };
+
+    /// A selection of every kind of entry, many times over: text of various
+    /// lengths (with and without a final line end, empty), a legacy encoding,
+    /// binary content, a file beyond the size limit of [`mixed_request`], a
+    /// directory and a file that does not exist.
+    fn mixed_selection(root: &Path, rounds: usize) -> Vec<PathBuf> {
+        let mut selected = Vec::new();
+        for round in 0..rounds {
+            let dir = root.join(format!("mixed/{round:03}"));
+            fs::create_dir_all(&dir).unwrap();
+            let mut add = |name: &str, content: &[u8]| {
+                let path = dir.join(name);
+                fs::write(&path, content).unwrap();
+                selected.push(path);
+            };
+            add("short.txt", format!("file {round}").as_bytes());
+            add("lines.txt", "line\n".repeat(round * 7 % 50).as_bytes());
+            add("empty.txt", b"");
+            add(
+                "long.txt",
+                "0123456789abcdef".repeat(round * 131).as_bytes(),
+            );
+            add("latin1.txt", b"caf\xE9 au lait\n");
+            add("data.bin", &[0x00, 0xFF, 0xFE, 0xFD]);
+            add("too_large.txt", "x".repeat(40_000).as_bytes());
+            selected.push(dir.clone());
+            selected.push(dir.join("missing.txt"));
+        }
+        selected
+    }
+
+    /// The files that [`mixed_selection`] has a block for: all but the directories.
+    fn files_of(selected: &[PathBuf]) -> Vec<PathBuf> {
+        selected.iter().filter(|p| !p.is_dir()).cloned().collect()
+    }
+
+    fn mixed_request<'a>(selected: &'a [PathBuf], root: &'a Path) -> GenerationRequest<'a> {
+        GenerationRequest {
+            max_file_size: 30_000,
+            ..request(selected, root, false, vec![], HashSet::new(), true)
+        }
+    }
+
+    /// The document without its first line, which holds the time of the generation.
+    fn without_date(document: &str) -> &str {
+        document.split_once('\n').unwrap().1
+    }
+
+    #[tokio::test]
+    async fn document_does_not_depend_on_how_far_is_read_ahead() {
+        let (_dir, root) = setup_test_environment();
+        let selected = mixed_selection(&root, 40);
+        let never = || Arc::new(AtomicBool::new(false));
+
+        let one_by_one = FileHandler::generate_reading_ahead(
+            mixed_request(&selected, &root),
+            never(),
+            &(),
+            ONE_BY_ONE,
+        )
+        .await
+        .unwrap();
+
+        // The blocks are those of the selection, in its order, each kind as expected.
+        let block_starts: Vec<&str> = one_by_one
+            .lines()
+            .zip(one_by_one.lines().skip(1))
+            .filter(|(_, next)| *next == "===FILE-START===")
+            .map(|(path, _)| path)
+            .collect();
+        let expected_paths: Vec<String> = files_of(&selected)
+            .iter()
+            .map(|path| display_path(path, &root, true).unwrap())
+            .collect();
+        assert_eq!(block_starts, expected_paths);
+        let sep = std::path::MAIN_SEPARATOR;
+        let body = |name: &str| file_block_body(&one_by_one, &format!("039{sep}{name}"));
+        assert_eq!(body("short.txt"), "file 39\n");
+        assert_eq!(body("latin1.txt"), "café au lait\n");
+        assert_eq!(body("data.bin"), format!("{BINARY_CONTENT_MARKER}\n"));
+        assert_eq!(
+            body("too_large.txt"),
+            "[FILE TOO LARGE: 40000 bytes - CONTENT SKIPPED]\n"
+        );
+        assert!(body("missing.txt").starts_with("[FILE UNREADABLE: "));
+
+        let tight = Limits {
+            max_bytes_ahead: 10_000,
+            ..FAR_AHEAD
+        };
+        for limits in [FAR_AHEAD, tight, read_ahead_limits()] {
+            let read_ahead = FileHandler::generate_reading_ahead(
+                mixed_request(&selected, &root),
+                never(),
+                &(),
+                limits,
+            )
+            .await
+            .unwrap();
+            assert!(
+                without_date(&read_ahead) == without_date(&one_by_one),
+                "The document differs when read with {limits:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn observer_hears_of_the_files_in_the_order_of_the_selection_when_reading_ahead() {
+        let (_dir, root) = setup_test_environment();
+        let selected = mixed_selection(&root, 40);
+        let observer = Recorder::default();
+
+        FileHandler::generate_reading_ahead(
+            mixed_request(&selected, &root),
+            Arc::new(AtomicBool::new(false)),
+            &observer,
+            FAR_AHEAD,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(*observer.appended.lock().unwrap(), files_of(&selected));
+    }
+
+    /// The files read ahead do not get into the document, and nobody hears of them,
+    /// once the generation is cancelled.
+    #[tokio::test]
+    async fn cancellation_takes_effect_between_two_files_however_far_is_read_ahead() {
+        let (_dir, root) = setup_test_environment();
+        let selected = mixed_selection(&root, 40);
+
+        for limits in [ONE_BY_ONE, FAR_AHEAD, read_ahead_limits()] {
+            let observer = Recorder {
+                cancel_after: Some(11),
+                ..Recorder::default()
+            };
+            let result = FileHandler::generate_reading_ahead(
+                mixed_request(&selected, &root),
+                observer.cancel_flag.clone(),
+                &observer,
+                limits,
+            )
+            .await;
+
+            assert!(matches!(result, Err(CoreError::Cancelled)), "{result:?}");
+            assert_eq!(
+                *observer.appended.lock().unwrap(),
+                files_of(&selected)[..11],
+                "{limits:?}"
+            );
+        }
+    }
+
+    /// The limit is checked for every file in turn: what was read ahead neither gets
+    /// into the document nor counts towards its size.
+    #[tokio::test]
+    async fn size_limit_ends_the_generation_at_the_same_file_however_far_is_read_ahead() {
+        let (_dir, root) = setup_test_environment();
+        let selected: Vec<PathBuf> = (0..200)
+            .map(|i| {
+                let path = root.join(format!("part_{i:03}.txt"));
+                fs::write(&path, "b".repeat(100)).unwrap();
+                path
+            })
+            .collect();
+        // The document of the first 100 files is the limit: the 101st does not fit.
+        // (100 and 200: the headers, which name the number of files, weigh the same.)
+        let limit = FileHandler::generate_reading_ahead(
+            request_with_limit(&selected[..100], &root, u64::MAX),
+            Arc::new(AtomicBool::new(false)),
+            &(),
+            ONE_BY_ONE,
+        )
+        .await
+        .unwrap()
+        .len() as u64;
+
+        for limits in [ONE_BY_ONE, FAR_AHEAD, read_ahead_limits()] {
+            let observer = Recorder::default();
+            let result = FileHandler::generate_reading_ahead(
+                request_with_limit(&selected, &root, limit),
+                Arc::new(AtomicBool::new(false)),
+                &observer,
+                limits,
+            )
+            .await;
+
+            assert!(
+                matches!(result, Err(CoreError::OutputTooLarge { limit: l }) if l == limit),
+                "{result:?}"
+            );
+            assert_eq!(
+                *observer.appended.lock().unwrap(),
+                selected[..100],
+                "{limits:?}"
+            );
+        }
+    }
+
+    /// What the generation reads ahead is settled by `probe` and `load` together as
+    /// a file read in one go would be.
+    #[test]
+    fn selected_entries_settle_without_reading_what_needs_no_content() {
+        let (_dir, root) = setup_test_environment();
+        let entries = SelectedEntries {
+            paths: vec![
+                root.join("README.md"),
+                root.join("src"),
+                root.join("huge_file.log"),
+                root.join("does_not_exist.txt"),
+            ],
+            max_file_size: MAX_FILE_SIZE,
+        };
+
+        assert!(matches!(entries.probe(0), Probed::Weighs(24)));
+        assert_eq!(entries.load(0).as_deref(), Some("This is the main readme."));
+        assert!(matches!(entries.probe(1), Probed::Settled(None)));
+        assert!(matches!(
+            entries.probe(2),
+            Probed::Settled(Some(marker)) if marker.starts_with("[FILE TOO LARGE: 22020096 bytes")
+        ));
+        assert!(matches!(
+            entries.probe(3),
+            Probed::Settled(Some(marker)) if marker.starts_with("[FILE UNREADABLE: ")
+        ));
+        // A file that vanishes between the two steps is unreadable, not an error.
+        assert!(entries.load(3).unwrap().starts_with("[FILE UNREADABLE: "));
     }
 
     /// A line that is not valid UTF-8 is shown the way the generation embeds it:
