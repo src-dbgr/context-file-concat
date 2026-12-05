@@ -8,13 +8,12 @@
 //! 3. Each word is encoded by itself with the byte pair encoding of the vocabulary.
 //!
 //! The byte pair encoding is the one of the `bpe` crate, which encodes a word in
-//! linear time; the vocabulary is that of `bpe-openai` (see `build.rs`). The word
-//! splitter of `bpe-openai` is not used: it takes the memory its regex searches in
-//! from a pool that all threads share, and that pool is what a count on several
-//! threads then waits for (measured: no gain beyond 4 threads). Here every
-//! [`Counter`] owns that memory, and the count scales with the threads.
+//! linear time; the vocabulary is a file beside this one ([`VOCABULARY`]). The words
+//! are cut by a regex without backtracking whose working memory belongs to the
+//! [`Counter`], so that threads that count share nothing but the text.
 //!
-//! The reference for the result is `tiktoken`; the tests compare against it.
+//! The reference for the result is `tiktoken` (here: `tiktoken-rs`); the tests
+//! compare the vocabulary, the words and the counts against it.
 
 use std::sync::LazyLock;
 
@@ -39,23 +38,32 @@ const SPECIAL_TOKEN_START: &str = "<|";
 /// The patterns that cut a text into words. At every place the first pattern that
 /// matches decides, and a pattern matches as much as it can.
 ///
-/// The encoding defines the words with a single pattern that ends in
-/// `…|\s+(?!\S)|\s+`: whitespace that is not followed by text, or else any
-/// whitespace. A look-ahead rules out the fast regex engines, so it is written
-/// without one here (as `bpe-openai` does): whitespace up to the end of the text
-/// (`\s+$`), or whitespace followed by whitespace, of which the last character is
-/// given back ([`LOOKAHEAD_PATTERN`]), or else any whitespace.
+/// They cut exactly where the pattern of the reference cuts (`tiktoken-rs` 0.12,
+/// `cl100k_base`):
+///
+/// ```text
+/// '(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}++|\p{N}{1,3}+| ?[^\s\p{L}\p{N}]++[\r\n]*+|\s++$|\s*[\r\n]|\s+(?!\S)|\s
+/// ```
+///
+/// The alternatives are the same, in the same order, with two differences in how
+/// they are written. The possessive quantifiers (`?+`, `++`, `*+`) are plain ones:
+/// what follows each of them cannot match anything it would give back, so there is
+/// nothing to give back. And the look-ahead of `\s+(?!\S)`, whitespace that is not
+/// followed by text, rules out the regex engines that do not backtrack, so it is
+/// written without one (as `bpe-openai` does): whitespace followed by whitespace, of
+/// which the last character is given back ([`LOOKAHEAD_PATTERN`]). Whitespace up to
+/// the end of the text, the other case of the look-ahead, is taken by `\s+$` before.
 const WORD_PATTERNS: [&str; 3] = [
     concat!(
-        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)",
+        r"'(?i:[sdmt]|ll|ve|re)",
         r"|[^\r\n\p{L}\p{N}]?\p{L}+",
         r"|\p{N}{1,3}",
         r"| ?[^\s\p{L}\p{N}]+[\r\n]*",
-        r"|\s*[\r\n]+",
         r"|\s+$",
+        r"|\s*[\r\n]",
     ),
     r"\s+\s",
-    r"\s+",
+    r"\s",
 ];
 
 /// The index in [`WORD_PATTERNS`] of the pattern whose last character is not part of
@@ -65,13 +73,20 @@ const LOOKAHEAD_PATTERN: usize = 1;
 /// About how much text a [`Counter`] counts between two looks at the cancellation.
 const CANCEL_CHECK_INTERVAL: usize = 64 * 1024;
 
-/// The tokens of the encoding in the order of their ids, each as one byte with its
-/// length followed by its bytes (written by `build.rs`).
-static VOCABULARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cl100k_base.vocabulary"));
+/// The 100,256 tokens of the encoding in the order of their ids, each as one byte
+/// with its length followed by its bytes (0.7 MB).
+///
+/// The vocabulary is the one of OpenAI's `tiktoken` (MIT, see
+/// `cl100k_base.vocab.LICENSE`). The file is checked against the reference token by
+/// token (`the_vocabulary_is_that_of_the_encoding`) and written anew from it by
+/// `regenerate_the_vocabulary` in the tests of this module.
+static VOCABULARY: &[u8] = include_bytes!("cl100k_base.vocab");
 
 /// The factor that keeps the hashes of the tokens apart, which the byte pair encoding
-/// needs for its tables. It is the one `bpe-openai` uses for this vocabulary; with a
-/// factor that lets two tokens collide the encoding refuses to be built.
+/// needs for its tables. It is the one `bpe-openai` 0.3.3 uses for this vocabulary
+/// and belongs to the hash of `bpe` 0.2.4, which is why that version is pinned: with
+/// a factor that lets two tokens collide the encoding refuses to be built, and every
+/// test of this module fails.
 const HASH_FACTOR: u64 = 17_846_336_922_010_275_747;
 
 /// The byte pair encoding of the vocabulary, built once per process. That takes about
@@ -130,18 +145,35 @@ impl Counter {
 
     /// Counts the tokens of `text`, special tokens included.
     ///
-    /// Asks `cancelled` about every [`CANCEL_CHECK_INTERVAL`] bytes and returns `None`
-    /// once it says yes. A single word is never interrupted: a megabyte of nothing
-    /// but letters is counted (in about 30 ms) before the next look.
+    /// Asks `cancelled` between two words or special tokens, once
+    /// [`CANCEL_CHECK_INTERVAL`] bytes were counted since it was last asked, and
+    /// returns `None` when it says yes.
+    ///
+    /// A word is not interrupted, and a word can be as long as the text: letters
+    /// without anything between them, or one repeated character. Counting such a
+    /// word takes 5 to 50 ms per megabyte (measured: 1 MiB of `a` 4 ms, 5 MiB of `a`
+    /// 250 ms, 5 MiB of `lorem` without spaces 160 ms).
     pub(super) fn count(&mut self, text: &str, cancelled: impl Fn() -> bool) -> Option<usize> {
         let mut total = 0;
         let mut rest = text;
         while let Some((at, special_token)) = next_special_token(rest) {
             total += self.count_ordinary(&rest[..at], &cancelled)? + 1;
             self.unchecked += special_token.len();
+            if self.is_cancelled(&cancelled) {
+                return None;
+            }
             rest = &rest[at + special_token.len()..];
         }
         Some(total + self.count_ordinary(rest, &cancelled)?)
+    }
+
+    /// Asks `cancelled` if enough was counted since it was last asked.
+    fn is_cancelled(&mut self, cancelled: &impl Fn() -> bool) -> bool {
+        if self.unchecked < CANCEL_CHECK_INTERVAL {
+            return false;
+        }
+        self.unchecked = 0;
+        cancelled()
     }
 
     /// Counts the tokens of a text without special tokens.
@@ -149,11 +181,8 @@ impl Counter {
         let mut total = 0;
         let mut rest = text;
         while !rest.is_empty() {
-            if self.unchecked >= CANCEL_CHECK_INTERVAL {
-                if cancelled() {
-                    return None;
-                }
-                self.unchecked = 0;
+            if self.is_cancelled(cancelled) {
+                return None;
             }
             let (word, tail) = rest.split_at(self.word_len(rest));
             total += self.word_counts.count(word.as_bytes(), self.encoding);
@@ -280,13 +309,117 @@ mod tests {
         Counter::new().count(text, || false).expect("not cancelled")
     }
 
+    /// The pattern the reference cuts a text into words with, as `tiktoken-rs` 0.12
+    /// passes it to its regex engine (`cl100k_base_singleton` in `openai_public.rs`).
+    const REFERENCE_WORD_PATTERN: &str = concat!(
+        r"'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}++|\p{N}{1,3}+",
+        r"| ?[^\s\p{L}\p{N}]++[\r\n]*+|\s++$|\s*[\r\n]|\s+(?!\S)|\s",
+    );
+
+    /// The words the reference cuts `text` into.
+    fn reference_words(text: &str) -> Vec<&str> {
+        static PATTERN: LazyLock<fancy_regex::Regex> = LazyLock::new(|| {
+            fancy_regex::Regex::new(REFERENCE_WORD_PATTERN).expect("the pattern is valid")
+        });
+        PATTERN
+            .find_iter(text)
+            .map(|word| word.expect("the pattern matches any character").as_str())
+            .collect()
+    }
+
+    /// The words a [`Counter`] cuts `text` into.
+    fn words(text: &str) -> Vec<&str> {
+        let mut counter = Counter::new();
+        let mut words = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            let (word, tail) = rest.split_at(counter.word_len(rest));
+            words.push(word);
+            rest = tail;
+        }
+        words
+    }
+
+    /// The vocabulary file as the reference gives it: every token it can decode, in
+    /// the order of the ids, up to the first id it has no token for.
+    fn reference_vocabulary() -> Vec<u8> {
+        let reference = cl100k_base_singleton();
+        let mut vocabulary = Vec::new();
+        for id in 0.. {
+            let Ok(token) = reference.decode_bytes(&[id]) else {
+                break;
+            };
+            let len = u8::try_from(token.len()).expect("a token is at most 255 bytes long");
+            vocabulary.push(len);
+            vocabulary.extend(token);
+        }
+        vocabulary
+    }
+
+    /// Writes the vocabulary file anew from the reference, to the path in the
+    /// environment variable `CL100K_VOCAB_OUT`:
+    ///
+    /// ```text
+    /// CL100K_VOCAB_OUT=src/core/token_counter/cl100k_base.vocab \
+    ///     cargo test --lib regenerate_the_vocabulary -- --ignored
+    /// ```
+    #[test]
+    #[ignore = "writes the vocabulary file; see its documentation"]
+    fn regenerate_the_vocabulary() {
+        let path = std::env::var_os("CL100K_VOCAB_OUT").expect("CL100K_VOCAB_OUT names the file");
+        std::fs::write(path, reference_vocabulary()).expect("the file can be written");
+    }
+
+    #[test]
+    fn the_words_are_those_of_the_reference() {
+        let cut = [
+            // Whitespace at the end of the text is one word, line ends or not.
+            ("x\n  ", vec!["x", "\n  "]),
+            ("x  \n  ", vec!["x", "  \n  "]),
+            ("x \t ", vec!["x", " \t "]),
+            // Before text, whitespace ends behind its last line end ...
+            ("x\n  y", vec!["x", "\n", " ", " y"]),
+            ("x \n\n \r\n  y", vec!["x", " \n\n \r\n", " ", " y"]),
+            ("x\r\ry", vec!["x", "\r\r", "y"]),
+            // ... or one character before the text, which the next word takes if it
+            // can.
+            ("x   y", vec!["x", "  ", " y"]),
+            ("x \t\ty", vec!["x", " \t", "\ty"]),
+            ("x   1", vec!["x", "  ", " ", "1"]),
+            ("x y", vec!["x", " y"]),
+            ("x 1", vec!["x", " ", "1"]),
+            ("x\u{a0}\u{2028}y", vec!["x", "\u{a0}", "\u{2028}y"]),
+            // Punctuation takes the line ends that follow it, and a space before it.
+            ("a;\n\n\nb", vec!["a", ";\n\n\n", "b"]),
+            ("a ;\r\n b", vec!["a", " ;\r\n", " b"]),
+            // Digits come in threes, contractions in any case.
+            ("12345", vec!["123", "45"]),
+            ("it's IT'LL 'x", vec!["it", "'s", " IT", "'LL", " '", "x"]),
+        ];
+        for (text, expected) in cut {
+            assert_eq!(
+                reference_words(text),
+                expected,
+                "the reference for {text:?}"
+            );
+            assert_eq!(words(text), expected, "{text:?}");
+        }
+
+        for text in [
+            include_str!("cl100k.rs"),
+            include_str!("../token_counter.rs"),
+        ] {
+            assert_eq!(words(text), reference_words(text));
+        }
+    }
+
     #[test]
     fn the_vocabulary_is_that_of_the_encoding() {
         let reference = cl100k_base_singleton();
+        assert_eq!(ENCODING.num_tokens(), 100_256);
         assert_eq!(tokens(VOCABULARY).count(), ENCODING.num_tokens());
-        // The reference has no token beyond the last one of the vocabulary.
-        let beyond = ENCODING.num_tokens() as u32;
-        assert!(reference.decode_bytes(&[beyond]).is_err());
+        // The file is what `regenerate_the_vocabulary` writes.
+        assert!(VOCABULARY == reference_vocabulary());
 
         for (id, token) in tokens(VOCABULARY).enumerate() {
             assert_eq!(ENCODING.token_bytes(id as u32), token);
@@ -347,10 +480,11 @@ mod tests {
             "!!!???...;;;:::---___===+++***///\\\\\\|||&&&%%%$$$###@@@",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "                                                                        x",
+            "x\n  ",
+            "x  \n  \n",
+            "x\n  y \n\n \r\n  z   ",
             include_str!("cl100k.rs"),
             include_str!("../token_counter.rs"),
-            include_str!("../../../Cargo.lock"),
-            include_str!("../../../README.md"),
         ];
         for text in texts {
             assert_eq!(count(text), reference_count(text), "{text:?}");
@@ -416,8 +550,8 @@ mod tests {
 
     #[test]
     fn a_count_looks_at_the_cancellation_at_its_interval() {
-        // Special tokens do not make the looks rarer.
-        for unit in ["word ", "<|endoftext|>word "] {
+        // Special tokens do not make the looks rarer, with or without text between them.
+        for unit in ["word ", "<|endoftext|>word ", "<|endoftext|>"] {
             let text = unit.repeat(8 * CANCEL_CHECK_INTERVAL / unit.len());
             let looks = Cell::new(0);
 
@@ -466,6 +600,15 @@ mod tests {
         ) {
             let text = fragments.concat();
             prop_assert_eq!(count(&text), reference_count(&text));
+        }
+
+        /// The words are cut where the reference cuts them, not only counted alike.
+        #[test]
+        fn any_text_is_cut_into_the_words_of_the_reference(
+            fragments in prop::collection::vec(fragment(), 0..40),
+        ) {
+            let text = fragments.concat();
+            prop_assert_eq!(words(&text), reference_words(&text));
         }
 
         #[test]

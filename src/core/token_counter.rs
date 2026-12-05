@@ -20,8 +20,8 @@ const PIECE_SIZE: usize = 1024 * 1024;
 /// The most threads a count uses.
 ///
 /// The threads share nothing but the text, so the count scales with them: measured
-/// for 330 MB of source code (on 12 performance and 4 efficiency cores), 1 thread
-/// takes 4.0 s, 2 take 2.2 s, 4 take 1.0 s, 8 take 0.55 s and 16 take 0.4 s. Beyond
+/// for the sources of VS Code, 330 MB (on 12 performance and 4 efficiency cores), 1
+/// thread takes 4.0 s, 2 take 2.2 s, 4 take 1.0 s, 8 take 0.5 s and 16 take 0.4 s. Beyond
 /// eight threads there is little left to gain, a count of that size is the rare
 /// case, and what the count takes is missing elsewhere: the application reads files
 /// and searches on all cores as well.
