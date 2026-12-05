@@ -63,7 +63,7 @@ fi
 
 print_status "Preparing release v$VERSION"
 
-# Update version in Cargo.toml
+# Update version in Cargo.toml (the tests and the build below bring Cargo.lock along)
 if [ "$DRY_RUN" = false ]; then
     print_status "Updating Cargo.toml version to $VERSION"
     sed -i.bak "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
@@ -109,7 +109,7 @@ fi
 # Commit version changes
 if [ "$DRY_RUN" = false ]; then
     print_status "Committing version bump"
-    git add Cargo.toml
+    git add Cargo.toml Cargo.lock
     if [ -f "CHANGELOG.md" ]; then
         git add CHANGELOG.md
     fi

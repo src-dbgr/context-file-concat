@@ -11,7 +11,7 @@
 //!    the file, and it covers the formats whose first bytes can pass for text (a PDF
 //!    starts with a line of ASCII).
 //! 2. Every other file is what its content says: binary if its first
-//!    [`SAMPLE_SIZE`] bytes hold a NUL byte or many control characters, text
+//!    1024 bytes hold a NUL byte or many control characters, text
 //!    otherwise.
 //!
 //! An extension never makes a file text. A list of "text extensions" would have to
@@ -57,11 +57,11 @@ const BINARY_EXTENSIONS: &[&str] = &[
 ];
 
 /// How many leading bytes of a file decide whether its content is text.
-pub const SAMPLE_SIZE: usize = 1024;
+pub(crate) const SAMPLE_SIZE: usize = 1024;
 
 /// True if the extension of `path` names a format that is certainly binary. Does not
 /// touch the file system. The case of the extension does not matter.
-pub fn has_binary_extension(path: &Path) -> bool {
+pub(crate) fn has_binary_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {
@@ -72,7 +72,7 @@ pub fn has_binary_extension(path: &Path) -> bool {
 }
 
 /// The rule that tells text from binary (pure, no IO): `path` is the name of the file,
-/// `content` its content or any prefix of it that holds the first [`SAMPLE_SIZE`]
+/// `content` its content or any prefix of it that holds the first 1024
 /// bytes (or the whole content, if that is shorter). See the module documentation.
 ///
 /// The verdict depends on nothing but the extension and those leading bytes. It does
@@ -113,7 +113,7 @@ fn is_text_file_with<R: Read>(
 
 /// Reads the bytes [`is_binary`] looks at from the start of `reader`: the first
 /// [`SAMPLE_SIZE`] bytes, or everything if there is less.
-pub fn read_sample(reader: impl Read) -> io::Result<Vec<u8>> {
+pub(crate) fn read_sample(reader: impl Read) -> io::Result<Vec<u8>> {
     let mut sample = Vec::with_capacity(SAMPLE_SIZE);
     reader.take(SAMPLE_SIZE as u64).read_to_end(&mut sample)?;
     Ok(sample)
@@ -123,7 +123,7 @@ pub fn read_sample(reader: impl Read) -> io::Result<Vec<u8>> {
 ///
 /// Only the first [`SAMPLE_SIZE`] bytes are inspected, so the verdict is the same for
 /// the whole content of a file and for the sample read from it.
-pub fn is_text_content(bytes: &[u8]) -> bool {
+pub(crate) fn is_text_content(bytes: &[u8]) -> bool {
     let sample = &bytes[..bytes.len().min(SAMPLE_SIZE)];
     if sample.is_empty() {
         return true;
