@@ -8,7 +8,7 @@ The crate reads the file system and never writes to it. It keeps no state and kn
 
 | Step           | API                                                                       |
 | -------------- | ------------------------------------------------------------------------- |
-| Scan           | `DirectoryScanner`, `ScanRequest`, `ScanProgress`, `FileItem`             |
+| Scan           | `DirectoryScanner`, `ScanRequest`, `ScanProgress`, `ScanListing`, `FileItem` |
 | Ignore         | `IgnoreRules` (gitignore syntax, negations win)                           |
 | Filter         | `FileNameMatcher`, `SearchEngine`, `ContentSearch`, `is_blank`            |
 | Generate       | `FileHandler`, `GenerationRequest`, `GenerationObserver`, `TreeGenerator` |

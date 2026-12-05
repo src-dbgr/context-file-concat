@@ -13,7 +13,7 @@
 //!
 //! | Step      | Types                                                                 |
 //! | --------- | --------------------------------------------------------------------- |
-//! | Scan      | [`DirectoryScanner`], [`ScanRequest`], [`ScanProgress`], [`FileItem`] |
+//! | Scan      | [`DirectoryScanner`], [`ScanRequest`], [`ScanProgress`], [`ScanListing`], [`FileItem`] |
 //! | Ignore    | [`IgnoreRules`] (gitignore syntax, negations win)                     |
 //! | Filter    | [`FileNameMatcher`], [`SearchEngine`], [`ContentSearch`], [`is_blank`] |
 //! | Generate  | [`FileHandler`], [`GenerationRequest`], [`GenerationObserver`], [`TreeGenerator`] |
@@ -67,8 +67,9 @@
 //!     // Scan: `.gitignore` files are respected, `*.log` is ignored on top of them.
 //!     let ignore_patterns = HashSet::from(["*.log".to_string()]);
 //!     let scanner = DirectoryScanner::new(ignore_patterns).with_max_file_size(max_file_size);
-//!     let (items, _active_patterns) =
-//!         scanner.scan(&ScanRequest::project(&root, None), &cancel, |_progress| {});
+//!     let items = scanner
+//!         .scan(&ScanRequest::project(&root, None), &cancel, |_progress| {})?
+//!         .items;
 //!
 //!     // Select: every text file, in the order of the scan.
 //!     let selected: Vec<PathBuf> = items
@@ -158,6 +159,6 @@ pub struct FileItem {
 pub use error::CoreError;
 pub use file_handler::{FileHandler, GenerationObserver, GenerationRequest};
 pub use ignore_rules::IgnoreRules;
-pub use scanner::{DirectoryScanner, ScanProgress, ScanRequest};
+pub use scanner::{DirectoryScanner, ScanListing, ScanProgress, ScanRequest};
 pub use search::{is_blank, ContentSearch, ContentSearchRequest, FileNameMatcher, SearchEngine};
 pub use tree_generator::TreeGenerator;

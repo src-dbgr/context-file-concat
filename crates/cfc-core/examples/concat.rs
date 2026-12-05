@@ -47,7 +47,9 @@ fn run(
 
     let started = Instant::now();
     let scanner = DirectoryScanner::new(HashSet::new()).with_max_file_size(max_file_size);
-    let (items, _) = scanner.scan(&ScanRequest::project(&root, None), &cancel, |_| {});
+    let items = scanner
+        .scan(&ScanRequest::project(&root, None), &cancel, |_| {})?
+        .items;
     let scanned = started.elapsed();
 
     let is_selected = |item: &&cfc_core::FileItem| !item.is_directory && !item.is_binary;

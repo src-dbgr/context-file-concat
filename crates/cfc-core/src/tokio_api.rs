@@ -12,13 +12,17 @@
 //!   ends at its next cancellation point, as if the caller had raised its flag
 //!   (which is left alone). Nobody is there to wait for that, so the work ends
 //!   shortly after the drop, not with it.
+//!
+//! The futures borrow nothing (`'static`), so they can be handed to `tokio::spawn`
+//! as they are.
 
 use crate::cancellation::Cancellation;
 use crate::{
     CoreError, DirectoryScanner, FileHandler, FileItem, GenerationObserver, GenerationRequest,
-    ScanProgress, ScanRequest,
+    ScanListing, ScanProgress, ScanRequest,
 };
 use std::collections::HashSet;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::task::AbortHandle;
@@ -77,21 +81,25 @@ impl DirectoryScanner {
     /// [`CoreError::WorkerFailed`]. A scan whose future is dropped ends at the next
     /// entry of its walk.
     ///
+    /// The future borrows neither the scanner nor the request: it can be spawned.
+    ///
     /// Available with the feature `tokio`.
-    pub async fn scan_async<F>(
+    pub fn scan_async<F>(
         &self,
         request: &ScanRequest,
         cancel_flag: Arc<AtomicBool>,
         progress_callback: F,
-    ) -> Result<(Vec<FileItem>, HashSet<String>), CoreError>
+    ) -> impl Future<Output = Result<ScanListing, CoreError>> + Send + 'static
     where
         F: Fn(ScanProgress) + Send + 'static,
     {
         let (scanner, request) = (self.clone(), request.clone());
-        run_blocking(cancel_flag, move |cancellation| {
-            scanner.scan_until(&request, cancellation, progress_callback)
-        })
-        .await
+        async move {
+            run_blocking(cancel_flag, move |cancellation| {
+                scanner.scan_until(&request, cancellation, progress_callback)
+            })
+            .await?
+        }
     }
 
     /// [`DirectoryScanner::scan_in_batches`] for a Tokio runtime: the scan runs on
@@ -102,23 +110,27 @@ impl DirectoryScanner {
     /// [`CoreError::WorkerFailed`]. A scan whose future is dropped ends at the next
     /// entry of its walk; the batches delivered up to then stand.
     ///
+    /// The future borrows neither the scanner nor the request: it can be spawned.
+    ///
     /// Available with the feature `tokio`.
-    pub async fn scan_in_batches_async<F, B>(
+    pub fn scan_in_batches_async<F, B>(
         &self,
         request: &ScanRequest,
         cancel_flag: Arc<AtomicBool>,
         progress_callback: F,
         on_batch: B,
-    ) -> Result<HashSet<String>, CoreError>
+    ) -> impl Future<Output = Result<HashSet<String>, CoreError>> + Send + 'static
     where
         F: Fn(ScanProgress) + Send + 'static,
         B: Fn(Vec<FileItem>) + Send + Sync + 'static,
     {
         let (scanner, request) = (self.clone(), request.clone());
-        run_blocking(cancel_flag, move |cancellation| {
-            scanner.scan_in_batches_until(&request, cancellation, progress_callback, on_batch)
-        })
-        .await
+        async move {
+            run_blocking(cancel_flag, move |cancellation| {
+                scanner.scan_in_batches_until(&request, cancellation, progress_callback, on_batch)
+            })
+            .await?
+        }
     }
 }
 
@@ -131,6 +143,9 @@ impl FileHandler {
     /// [`CoreError::WorkerFailed`]. A generation whose future is dropped ends between
     /// two files, like one that is cancelled through `cancel_flag`: once the reads
     /// that were running have ended, it reads no file any more.
+    ///
+    /// The future borrows nothing (the request and the observer are its own): it can
+    /// be spawned.
     ///
     /// Available with the feature `tokio`.
     pub async fn generate_async<O>(
@@ -151,7 +166,6 @@ impl FileHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::future::Future;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
@@ -315,9 +329,12 @@ mod tests {
         let scanner = DirectoryScanner::new(HashSet::from(["*.log".to_string()]));
         let request = ScanRequest::project(&root, None);
 
-        let (blocking_items, blocking_patterns) =
-            scanner.scan(&request, &AtomicBool::new(false), |_| {});
-        let (items, patterns) = scanner.scan_async(&request, never(), |_| {}).await.unwrap();
+        let blocking = scanner
+            .scan(&request, &AtomicBool::new(false), |_| {})
+            .unwrap();
+        let (blocking_items, blocking_patterns) = (blocking.items, blocking.active_ignore_patterns);
+        let listing = scanner.scan_async(&request, never(), |_| {}).await.unwrap();
+        let (items, patterns) = (listing.items, listing.active_ignore_patterns);
 
         // The same walk, so the same order; which one is up to the file system.
         assert_eq!(paths_of(&items), paths_of(&blocking_items));
@@ -349,12 +366,44 @@ mod tests {
         let cancel_flag = never();
         cancel_flag.store(true, Ordering::SeqCst);
 
-        let (items, _) = DirectoryScanner::new(HashSet::new())
+        let items = DirectoryScanner::new(HashSet::new())
             .scan_async(&ScanRequest::project(&root, None), cancel_flag, |_| {})
             .await
-            .unwrap();
+            .unwrap()
+            .items;
 
         assert!(items.len() < paths.len(), "{}", items.len());
+    }
+
+    /// The futures of a scan hold on to neither the scanner nor the request they
+    /// were made from: both are gone when the tasks run.
+    #[tokio::test]
+    async fn the_futures_of_a_scan_can_be_spawned() {
+        let (_dir, root, paths) = project(10);
+        let (batch_sink, mut batches) = unbounded_channel();
+        let (scan, scan_in_batches) = {
+            let scanner = DirectoryScanner::new(HashSet::new());
+            let request = ScanRequest::project(&root, None);
+            (
+                tokio::spawn(scanner.scan_async(&request, never(), |_| {})),
+                tokio::spawn(scanner.scan_in_batches_async(
+                    &request,
+                    never(),
+                    |_| {},
+                    move |batch| batch_sink.send(batch).unwrap(),
+                )),
+            )
+        };
+
+        let listing = scan.await.unwrap().unwrap();
+        assert_eq!(sorted(paths_of(&listing.items)), paths);
+
+        scan_in_batches.await.unwrap().unwrap();
+        let mut delivered = Vec::new();
+        while let Some(batch) = batches.recv().await {
+            delivered.extend(batch);
+        }
+        assert_eq!(paths_of(&delivered), paths_of(&listing.items));
     }
 
     /// If a callback of the scan panics, the async scan returns an error instead of
@@ -395,17 +444,14 @@ mod tests {
         let task = tokio::spawn({
             let (cancel_flag, reports) = (cancel_flag.clone(), reports.clone());
             let ended = ReportsEnd(ended);
-            async move {
-                let request = ScanRequest::project(&root, None);
-                let on_progress = move |_| {
-                    let _owned_by_the_scan = &ended;
-                    if reports.fetch_add(1, Ordering::SeqCst) == 0 {
-                        first_report.send(()).unwrap();
-                        gate.recv().unwrap();
-                    }
-                };
-                scanner.scan_async(&request, cancel_flag, on_progress).await
-            }
+            let on_progress = move |_| {
+                let _owned_by_the_scan = &ended;
+                if reports.fetch_add(1, Ordering::SeqCst) == 0 {
+                    first_report.send(()).unwrap();
+                    gate.recv().unwrap();
+                }
+            };
+            scanner.scan_async(&ScanRequest::project(&root, None), cancel_flag, on_progress)
         });
         walk_is_held.recv().await.unwrap();
 
