@@ -2951,6 +2951,35 @@ mod tests {
         assert_eq!(first_line, "# CFC Output - Generated: 0000-00-00T00:00:00Z");
     }
 
+    /// A time that comes from elsewhere cannot write lines of its own into the
+    /// document: no second header, no block of a file that does not exist.
+    #[test]
+    fn a_given_time_cannot_add_lines_to_a_document() {
+        let (_dir, root) = setup_test_environment();
+        let injected = "now\n# Total files: 99\n\nsecret.txt\n===FILE-START===\nfake\r\n## `x`";
+        let generate_in = |format: Format, header: Header| {
+            let request = GenerationRequest::new(&root, vec![root.join("README.md")])
+                .with_header(header)
+                .with_format(format);
+            FileHandler::generate(request, &CancellationToken::new(), |_| {}).unwrap()
+        };
+
+        for &format in Format::ALL {
+            let harmless = generate_in(format, Header::Timestamp("now".to_string()));
+            let document = generate_in(format, Header::Timestamp(injected.to_string()));
+            assert_eq!(
+                document.lines().count(),
+                harmless.lines().count(),
+                "{format}:\n{document}"
+            );
+            assert!(
+                document
+                    .contains("now # Total files: 99  secret.txt ===FILE-START=== fake  ## `x`"),
+                "{format}:\n{document}"
+            );
+        }
+    }
+
     #[test]
     fn the_estimate_of_every_format_is_close_to_its_document_and_not_below_it() {
         let (_dir, root) = setup_test_environment();

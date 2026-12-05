@@ -20,8 +20,11 @@ pub enum Header {
     /// feature.
     #[default]
     Now,
-    /// The header with this text as the time. The text is shown as it is (the
-    /// format [`Xml`](crate::Format::Xml) escapes it); it should be one line.
+    /// The header with this text as the time. The text is kept on its line: every
+    /// line break and every other control character in it is shown as a space, so
+    /// that a text from elsewhere cannot add lines to the header or begin a part of
+    /// the document. Apart from that it is shown as it is (the format
+    /// [`Xml`](crate::Format::Xml) escapes it as an attribute value).
     Timestamp(String),
     /// No header: the document begins with its tree or its first file.
     None,
@@ -45,9 +48,21 @@ impl Header {
     pub(crate) fn generated_at(&self) -> Option<Cow<'_, str>> {
         match self {
             Header::Now => Some(Cow::Owned(utc_timestamp(SystemTime::now()))),
-            Header::Timestamp(text) => Some(Cow::Borrowed(text)),
+            Header::Timestamp(text) => Some(on_one_line(text)),
             Header::None => None,
         }
+    }
+}
+
+/// `text` with a space for everything that would end its line or is not to be seen:
+/// control characters (line feed, carriage return, tab, escape, ...) and the Unicode
+/// line and paragraph separators.
+fn on_one_line(text: &str) -> Cow<'_, str> {
+    let breaks_line = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    if text.contains(breaks_line) {
+        Cow::Owned(text.replace(breaks_line, " "))
+    } else {
+        Cow::Borrowed(text)
     }
 }
 
@@ -163,6 +178,24 @@ mod tests {
             before <= now && now <= after,
             "{before} <= {now} <= {after}"
         );
+    }
+
+    #[test]
+    fn a_given_time_stays_on_its_line() {
+        let shown = |text: &str| {
+            Header::Timestamp(text.to_string())
+                .generated_at()
+                .unwrap()
+                .into_owned()
+        };
+        assert_eq!(shown("2026-01-02 03:04:05"), "2026-01-02 03:04:05");
+        assert_eq!(shown("morgen früh ☕"), "morgen früh ☕");
+        assert_eq!(shown("a\nb\r\nc\td"), "a b  c d");
+        assert_eq!(shown("a\u{1b}[31mb\u{0}\u{7f}\u{85}c"), "a [31mb   c");
+        assert_eq!(shown("a\u{2028}b\u{2029}c"), "a b c");
+        // What needs no change is not copied.
+        let plain = Header::Timestamp("then".to_string());
+        assert!(matches!(plain.generated_at(), Some(Cow::Borrowed("then"))));
     }
 
     #[cfg(feature = "local-time")]
