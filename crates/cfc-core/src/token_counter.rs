@@ -5,12 +5,13 @@
 //! encoder is built once per process and the text is only borrowed.
 //!
 //! A long text is counted in pieces, on several threads. This changes nothing about
-//! the result (see `pieces`). The count is cancellable: the cancellation flag is
-//! looked at before every piece and many times within one, so a count nobody waits
+//! the result (see `pieces`). The count is cancellable: the cancellation token is
+//! asked before every piece and many times within one, so a count nobody waits
 //! for any more ends within milliseconds instead of running through the whole text.
 
 mod cl100k;
 
+use crate::CancellationToken;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// About how much text a thread takes at a time. Small enough that the threads end
@@ -41,32 +42,32 @@ pub fn prepare() {
 
 /// Counts the tokens of `text`.
 ///
-/// Returns `None` if `cancel_flag` was raised before the count was complete. Blocks
+/// Returns `None` if `cancel` was cancelled before the count was complete. Blocks
 /// for the time the count takes (roughly 10 ms per megabyte on one thread), so it
 /// must not be called on the async runtime.
-pub fn count_tokens(text: &str, cancel_flag: &AtomicBool) -> Option<usize> {
+pub fn count_tokens(text: &str, cancel: &CancellationToken) -> Option<usize> {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     count_pieces(
         &pieces(text, PIECE_SIZE),
         workers_for(cores),
-        cancel_flag,
+        cancel,
         || {
             let mut counter = cl100k::Counter::new();
-            move |piece: &str| counter.count(piece, || cancel_flag.load(Ordering::SeqCst))
+            move |piece: &str| counter.count(piece, || cancel.is_cancelled())
         },
     )
 }
 
 /// Adds up the counts of `pieces` on up to `workers` threads, or returns `None` once
-/// `cancel_flag` is raised.
+/// `cancel` is cancelled.
 ///
 /// Each thread counts with a counter of its own, made by `new_counter`. It looks at
-/// the flag before it takes a piece; a counter that notices the cancellation within
+/// the token before it takes a piece; a counter that notices the cancellation within
 /// a piece returns `None` for it.
 fn count_pieces<C>(
     pieces: &[&str],
     workers: usize,
-    cancel_flag: &AtomicBool,
+    cancel: &CancellationToken,
     new_counter: impl Fn() -> C + Sync,
 ) -> Option<usize>
 where
@@ -77,7 +78,7 @@ where
     let incomplete = AtomicBool::new(false);
     let work = || {
         let mut count = new_counter();
-        while !cancel_flag.load(Ordering::SeqCst) {
+        while !cancel.is_cancelled() {
             let Some(piece) = pieces.get(next.fetch_add(1, Ordering::SeqCst)) else {
                 return;
             };
@@ -101,7 +102,7 @@ where
         });
     }
 
-    let complete = !incomplete.into_inner() && !cancel_flag.load(Ordering::SeqCst);
+    let complete = !incomplete.into_inner() && !cancel.is_cancelled();
     complete.then(|| total.into_inner())
 }
 
@@ -180,7 +181,7 @@ mod tests {
         count_pieces(
             &pieces(text, piece_size),
             workers,
-            &AtomicBool::new(false),
+            &CancellationToken::new(),
             || {
                 let mut counter = cl100k::Counter::new();
                 move |piece: &str| counter.count(piece, || false)
@@ -190,7 +191,7 @@ mod tests {
 
     #[test]
     fn counts_the_tokens_of_a_text() {
-        let never = AtomicBool::new(false);
+        let never = CancellationToken::new();
         assert_eq!(count_tokens("", &never), Some(0));
         assert_eq!(count_tokens("hello world", &never), Some(2));
         // Special tokens count as the one token they are.
@@ -221,7 +222,7 @@ mod tests {
 
         let whole = count_whole(&text);
         assert_eq!(count_in_pieces(&text, 64 * 1024), whole);
-        assert_eq!(count_tokens(&text, &AtomicBool::new(false)), Some(whole));
+        assert_eq!(count_tokens(&text, &CancellationToken::new()), Some(whole));
         for workers in [1, 3, 8] {
             assert_eq!(
                 count_tokens_in_pieces(&text, 64 * 1024, workers),
@@ -278,13 +279,13 @@ mod tests {
             let whole = count_whole(&text);
             prop_assert_eq!(count_in_pieces(&text, piece_size), whole);
             prop_assert_eq!(count_tokens_in_pieces(&text, piece_size, 2), Some(whole));
-            prop_assert_eq!(count_tokens(&text, &AtomicBool::new(false)), Some(whole));
+            prop_assert_eq!(count_tokens(&text, &CancellationToken::new()), Some(whole));
         }
     }
 
     #[test]
     fn a_cancelled_count_has_no_result_and_counts_nothing() {
-        let cancelled = AtomicBool::new(true);
+        let cancelled = CancellationToken::cancelled();
         let counted = AtomicUsize::new(0);
         let pieces = ["a\n"; 100];
 
@@ -303,15 +304,15 @@ mod tests {
     #[test]
     fn cancelling_stops_a_count_between_two_pieces() {
         for workers in [1, 4] {
-            let cancel_flag = AtomicBool::new(false);
+            let cancel = CancellationToken::new();
             let counted = AtomicUsize::new(0);
             let pieces = ["a\n"; 1000];
 
             // The third piece is the one during which the count is cancelled.
-            let result = count_pieces(&pieces, workers, &cancel_flag, || {
+            let result = count_pieces(&pieces, workers, &cancel, || {
                 |_: &str| {
                     if counted.fetch_add(1, Ordering::SeqCst) == 2 {
-                        cancel_flag.store(true, Ordering::SeqCst);
+                        cancel.cancel();
                     }
                     Some(1)
                 }
@@ -342,13 +343,13 @@ mod tests {
     fn pieces_are_counted_once_each_by_any_number_of_threads() {
         let pieces: Vec<&str> = (0..257).map(|_| "piece\n").collect();
         for workers in [0, 1, 2, 8, 1000] {
-            let result = count_pieces(&pieces, workers, &AtomicBool::new(false), || {
+            let result = count_pieces(&pieces, workers, &CancellationToken::new(), || {
                 |piece: &str| Some(piece.len())
             });
             assert_eq!(result, Some(257 * 6), "{workers} threads");
         }
         assert_eq!(
-            count_pieces(&[], 8, &AtomicBool::new(false), || |_: &str| Some(1)),
+            count_pieces(&[], 8, &CancellationToken::new(), || |_: &str| Some(1)),
             Some(0)
         );
     }
@@ -358,7 +359,7 @@ mod tests {
         let pieces = ["a\n"; 1000];
         let counters = AtomicUsize::new(0);
 
-        let result = count_pieces(&pieces, 4, &AtomicBool::new(false), || {
+        let result = count_pieces(&pieces, 4, &CancellationToken::new(), || {
             counters.fetch_add(1, Ordering::SeqCst);
             |_: &str| Some(1)
         });
@@ -374,7 +375,7 @@ mod tests {
             let counted = AtomicUsize::new(0);
 
             // The third piece is the one whose counter notices the cancellation.
-            let result = count_pieces(&pieces, workers, &AtomicBool::new(false), || {
+            let result = count_pieces(&pieces, workers, &CancellationToken::new(), || {
                 |_: &str| (counted.fetch_add(1, Ordering::SeqCst) != 2).then_some(1)
             });
 
@@ -387,18 +388,18 @@ mod tests {
         // One line, so one piece, however long it is.
         let line = "word ".repeat(1024 * 1024);
         assert_eq!(pieces(&line, PIECE_SIZE).len(), 1);
-        let cancel_flag = AtomicBool::new(false);
+        let cancel = CancellationToken::new();
         let looks = AtomicUsize::new(0);
 
-        let result = count_pieces(&pieces(&line, PIECE_SIZE), 4, &cancel_flag, || {
+        let result = count_pieces(&pieces(&line, PIECE_SIZE), 4, &cancel, || {
             let mut counter = cl100k::Counter::new();
-            let (cancel_flag, looks) = (&cancel_flag, &looks);
+            let (cancel, looks) = (&cancel, &looks);
             move |piece: &str| {
                 counter.count(piece, || {
                     // Cancelled while the piece is being counted.
                     looks.fetch_add(1, Ordering::SeqCst);
-                    cancel_flag.store(true, Ordering::SeqCst);
-                    cancel_flag.load(Ordering::SeqCst)
+                    cancel.cancel();
+                    cancel.is_cancelled()
                 })
             }
         });

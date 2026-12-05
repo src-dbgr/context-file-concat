@@ -7,13 +7,12 @@
 //! ```
 
 use cfc_core::{
-    token_counter, DirectoryScanner, FileHandler, GenerationRequest, ScanRequest,
-    DEFAULT_MAX_FILE_SIZE,
+    select_files, token_counter, CancellationToken, DirectoryScanner, FileHandler, Format,
+    GenerationRequest, ScanRequest, DEFAULT_MAX_FILE_SIZE,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 fn main() -> ExitCode {
@@ -42,8 +41,8 @@ fn run(
 ) -> Result<String, Box<dyn std::error::Error>> {
     let root = project.canonicalize()?;
     let max_file_size = DEFAULT_MAX_FILE_SIZE;
-    // Nothing raises the flag here; an application shares it with whatever cancels.
-    let cancel = AtomicBool::new(false);
+    // Nothing cancels here; an application keeps a clone and cancels from elsewhere.
+    let cancel = CancellationToken::new();
 
     let started = Instant::now();
     let scanner = DirectoryScanner::new(HashSet::new()).with_max_file_size(max_file_size);
@@ -52,34 +51,23 @@ fn run(
         .items;
     let scanned = started.elapsed();
 
-    let is_selected = |item: &&cfc_core::FileItem| !item.is_directory && !item.is_binary;
-    let selected: Vec<PathBuf> = items
-        .iter()
-        .filter(is_selected)
-        .map(|item| item.path.clone())
-        .collect();
+    // Every text file, in the order of a document.
+    let selected = select_files(&items, |item| !item.is_binary);
     let expected_output_size = FileHandler::estimate_output_size(
-        items.iter().filter(is_selected),
+        items
+            .iter()
+            .filter(|item| !item.is_directory && !item.is_binary),
         Some(&items),
         max_file_size,
+        Format::Plain,
     );
 
     let files = selected.len();
-    let document = FileHandler::generate(
-        GenerationRequest {
-            selected_files: selected,
-            root_path: root,
-            include_tree: true,
-            items_for_tree: items,
-            tree_ignore_patterns: HashSet::new(),
-            use_relative_paths: true,
-            max_file_size,
-            max_output_size: u64::MAX,
-            expected_output_size,
-        },
-        &cancel,
-        &(),
-    )?;
+    let request = GenerationRequest::new(root, selected)
+        .with_tree(items, HashSet::new())
+        .with_max_file_size(max_file_size)
+        .with_expected_output_size(expected_output_size);
+    let document = FileHandler::generate(request, &cancel, |_| {})?;
     let generated = started.elapsed();
     std::fs::write(&output, &document)?;
 

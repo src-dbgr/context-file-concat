@@ -1,0 +1,69 @@
+---
+source: crates/cfc-core/src/file_handler.rs
+expression: portable_paths(&document)
+---
+# CFC Output
+
+- Generated: 2026-01-02 03:04:05
+- Total files: 8
+
+## Directory tree
+
+```
+[PROJECT_NAME]/
+├── 📁 assets
+│   └── 📄 data.bin
+├── 📁 docs
+│   └── 📄 fences.md
+├── 📁 src
+│   ├── 📄 cdata.rs
+│   └── 📄 main.rs
+└── 📄 README.md
+```
+
+## `[PROJECT_NAME]/README.md`
+
+```md
+This is the main readme.
+```
+
+## `[PROJECT_NAME]/src/main.rs`
+
+```rs
+fn main() {
+    println!("Hello, world!");
+}
+```
+
+## `[PROJECT_NAME]/src/cdata.rs`
+
+```rs
+let a = b[c[0]]>d; // ]]>
+```
+
+## `[PROJECT_NAME]/docs/fences.md`
+
+`````md
+```rust
+fn a() {}
+```
+````
+`````
+
+## `[PROJECT_NAME]/assets/data.bin`
+
+```bin
+[BINARY OR NON-UTF8 FILE - CONTENT SKIPPED]
+```
+
+## `[PROJECT_NAME]/huge_file.log`
+
+```log
+[FILE TOO LARGE: 22020096 bytes - CONTENT SKIPPED]
+```
+
+## `[PROJECT_NAME]/missing.txt`
+
+```txt
+[FILE UNREADABLE: [OS ERROR] - CONTENT SKIPPED]
+```

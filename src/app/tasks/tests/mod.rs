@@ -7,8 +7,6 @@ use crate::app::view_model::generate_ui_state;
 use cfc_core::DEFAULT_MAX_FILE_SIZE;
 #[cfg(unix)] // Only the permission-based tests need it.
 use cfc_test_support::running_as_root;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use tempfile::tempdir;
 use tokio::sync::oneshot;

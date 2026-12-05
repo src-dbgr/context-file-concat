@@ -180,7 +180,12 @@ async fn failed_preview_read_is_reported() {
         path.clone(),
         harness.proxy.clone(),
         harness.state.clone(),
-        |path: &Path| Err(CoreError::Io("denied".to_string(), path.to_path_buf())),
+        |path: &Path| {
+            Err(CoreError::Io {
+                message: "denied".to_string(),
+                path: path.to_path_buf(),
+            })
+        },
     )
     .await
     .unwrap();

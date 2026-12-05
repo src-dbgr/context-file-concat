@@ -2,17 +2,18 @@
 
 use crate::cancellation::Cancellation;
 use crate::file_detection::is_text_file;
-use crate::{CoreError, FileItem, IgnoreRules, DEFAULT_MAX_FILE_SIZE};
-use serde::{Deserialize, Serialize};
+use crate::{CancellationToken, CoreError, FileItem, IgnoreRules, DEFAULT_MAX_FILE_SIZE};
 use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Represents the progress of a directory scan.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+///
+/// With the feature `serde` it can be serialized and deserialized.
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ScanProgress {
     /// How many entries (files and directories) the walk has visited so far.
     pub files_scanned: usize,
@@ -22,14 +23,30 @@ pub struct ScanProgress {
     pub current_scanning_path: String,
 }
 
-/// What a scan has listed ([`DirectoryScanner::scan`]).
+/// What a scan has listed ([`DirectoryScanner::scan`]). More fields may follow.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct ScanListing {
     /// The files and directories, in the order of the walk.
     pub items: Vec<FileItem>,
     /// Those of the scanner's custom ignore patterns that were active: each of them
     /// decided about at least one entry of this scan.
     pub active_ignore_patterns: HashSet<String>,
+    /// The files that are not among the items because they are larger than the size
+    /// limit of the scanner, in the order of the walk. Whether they are binary has
+    /// not been looked at (`is_binary` is `false`).
+    pub too_large: Vec<FileItem>,
+}
+
+/// What a scan that delivers its items in batches has to say at its end
+/// ([`DirectoryScanner::scan_in_batches`]). More fields may follow.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct ScanSummary {
+    /// See [`ScanListing::active_ignore_patterns`].
+    pub active_ignore_patterns: HashSet<String>,
+    /// See [`ScanListing::too_large`].
+    pub too_large: Vec<FileItem>,
 }
 
 const PROGRESS_UPDATE_THROTTLE: Duration = Duration::from_millis(100);
@@ -89,7 +106,7 @@ impl ScanRequest {
                     start_depth += 1;
                 }
                 // `..`, and whatever else is no name.
-                _ => return Err(CoreError::OutsideProject(directory)),
+                _ => return Err(CoreError::OutsideProject { path: directory }),
             }
         }
         Ok(Self {
@@ -415,6 +432,8 @@ struct WalkSettings<'a> {
 /// goes on, see [`classify_alongside`]; a batch is delivered when that is known for
 /// all of its entries, so every item that leaves the scan is final.
 ///
+/// Returns the files the walk left out for their size.
+///
 /// [`CoreError::WorkerFailed`] if the thread that watches the age of the batches
 /// cannot be started; nothing is walked then.
 fn stream_walker_results<F>(
@@ -422,9 +441,9 @@ fn stream_walker_results<F>(
     settings: &WalkSettings,
     progress_callback: F,
     on_batch: &(dyn Fn(Vec<FileItem>) + Sync),
-) -> Result<(), CoreError>
+) -> Result<Vec<FileItem>, CoreError>
 where
-    F: Fn(ScanProgress),
+    F: FnMut(ScanProgress),
 {
     let max_age = settings.batch_limits.max_age;
     classify_alongside(
@@ -444,12 +463,16 @@ where
                         hand_over_aged_batches(&open_batch, max_age, &walk_ended)
                     })
                     .map_err(|error| {
-                        CoreError::WorkerFailed(format!(
+                        CoreError::worker_failed(format!(
                             "no thread could be started to watch the age of the batches: {error}"
                         ))
                     })?;
-                walk_entries(walker, settings, progress_callback, &open_batch);
-                Ok(())
+                Ok(walk_entries(
+                    walker,
+                    settings,
+                    progress_callback,
+                    &open_batch,
+                ))
             })
         },
     )
@@ -546,23 +569,25 @@ fn hand_over_aged_batches(open_batch: &Mutex<OpenBatch>, max_age: Duration, walk
 /// The loop of a scan: lists the entries of `walker` in its order, reports the
 /// progress and stops when the scan is cancelled. The entries are added to
 /// `open_batch`, which hands them over in batches (see [`BatchLimits`]);
-/// `FileItem::is_binary` is left `false` here.
+/// `FileItem::is_binary` is left `false` here. Returns the files that were left out
+/// because they are larger than the size limit.
 fn walk_entries<F>(
     walker: impl Iterator<Item = Result<ignore::DirEntry, ignore::Error>>,
     settings: &WalkSettings,
-    progress_callback: F,
+    mut progress_callback: F,
     open_batch: &Mutex<OpenBatch>,
-) where
-    F: Fn(ScanProgress),
+) -> Vec<FileItem>
+where
+    F: FnMut(ScanProgress),
 {
-    let mut large_files_skipped = 0;
+    let mut too_large = Vec::new();
     let mut files_scanned = 0;
     let mut last_update = Instant::now();
 
     for result in walker {
         if settings.cancellation.is_cancelled() {
             // What has not been handed over yet is not going to be looked at either.
-            return;
+            return too_large;
         }
 
         let entry = match result {
@@ -592,7 +617,7 @@ fn walk_entries<F>(
             let path_str = entry.path().to_string_lossy().into_owned();
             progress_callback(ScanProgress {
                 files_scanned,
-                large_files_skipped,
+                large_files_skipped: too_large.len(),
                 current_scanning_path: path_str,
             });
             last_update = Instant::now();
@@ -612,25 +637,27 @@ fn walk_entries<F>(
             }
         };
 
-        if !metadata.is_dir() && metadata.len() > settings.max_file_size {
-            large_files_skipped += 1;
+        let item = FileItem {
+            path: entry.path().to_path_buf(),
+            is_directory: metadata.is_dir(),
+            // Entered once the content has been looked at.
+            is_binary: false,
+            size: metadata.len(),
+            depth: entry.depth(),
+            parent: entry.path().parent().map(PathBuf::from),
+        };
+        if !item.is_directory && item.size > settings.max_file_size {
+            too_large.push(item);
             continue;
         }
 
         lock(open_batch).push(ListedEntry {
-            item: FileItem {
-                path: entry.path().to_path_buf(),
-                is_directory: metadata.is_dir(),
-                // Entered once the content has been looked at.
-                is_binary: false,
-                size: metadata.len(),
-                depth: entry.depth(),
-                parent: entry.path().parent().map(PathBuf::from),
-            },
+            item,
             kind: ContentKind::of(&metadata),
         });
     }
     lock(open_batch).close();
+    too_large
 }
 
 impl DirectoryScanner {
@@ -666,21 +693,21 @@ impl DirectoryScanner {
     /// [`DirectoryScanner::scan_in_batches`] with the batches collected; see there
     /// for how the scan works and when it fails.
     ///
-    /// The call blocks until the scan has ended. A scan that is cancelled (by raising
-    /// `cancel_flag`, from another thread or from `progress_callback`) is no error:
+    /// The call blocks until the scan has ended. A scan that is cancelled (through
+    /// `cancel`, from another thread or from `progress_callback`) is no error:
     /// it returns what it had delivered up to then.
     pub fn scan<F>(
         &self,
         request: &ScanRequest,
-        cancel_flag: &AtomicBool,
+        cancel: &CancellationToken,
         progress_callback: F,
     ) -> Result<ScanListing, CoreError>
     where
-        F: Fn(ScanProgress),
+        F: FnMut(ScanProgress),
     {
         self.scan_until(
             request,
-            Cancellation::requested_by(cancel_flag),
+            Cancellation::requested_by(cancel),
             progress_callback,
         )
     }
@@ -693,10 +720,10 @@ impl DirectoryScanner {
         progress_callback: F,
     ) -> Result<ScanListing, CoreError>
     where
-        F: Fn(ScanProgress),
+        F: FnMut(ScanProgress),
     {
         let collected = Mutex::new(Vec::new());
-        let active_ignore_patterns =
+        let summary =
             self.scan_in_batches_until(request, cancellation, progress_callback, |batch| {
                 lock(&collected).extend(batch);
             })?;
@@ -705,15 +732,17 @@ impl DirectoryScanner {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(ScanListing {
             items,
-            active_ignore_patterns,
+            active_ignore_patterns: summary.active_ignore_patterns,
+            too_large: summary.too_large,
         })
     }
 
     /// Performs the scan described by `request` and delivers what it lists while it
     /// runs: `on_batch` is called with one batch of finished items after the other,
     /// in the order of the walk, every item exactly once. Progress is reported via
-    /// `progress_callback`. The result is the set of custom ignore patterns that
-    /// were active.
+    /// `progress_callback`. The result ([`ScanSummary`]) is what the batches do not
+    /// say: the custom ignore patterns that were active, and the files that were
+    /// left out for their size.
     ///
     /// The call blocks until the scan has ended; no async runtime is involved (with
     /// the feature `tokio` there are `scan_async` and `scan_in_batches_async` for
@@ -723,7 +752,7 @@ impl DirectoryScanner {
     /// batch on. How the walk is cut into batches is described at `BatchLimits`.
     /// When the scan returns, none of its work is still running.
     ///
-    /// Raising `cancel_flag` ends the scan early: the walk stops at its next entry
+    /// Cancelling `cancel` ends the scan early: the walk stops at its next entry
     /// and no further file is opened. The batches delivered so far are a correct but
     /// partial listing, and the scan returns `Ok` like one that ran to its end. A
     /// panic of one of the callbacks is passed on to the caller.
@@ -745,17 +774,17 @@ impl DirectoryScanner {
     pub fn scan_in_batches<F, B>(
         &self,
         request: &ScanRequest,
-        cancel_flag: &AtomicBool,
+        cancel: &CancellationToken,
         progress_callback: F,
         on_batch: B,
-    ) -> Result<HashSet<String>, CoreError>
+    ) -> Result<ScanSummary, CoreError>
     where
-        F: Fn(ScanProgress),
+        F: FnMut(ScanProgress),
         B: Fn(Vec<FileItem>) + Sync,
     {
         self.scan_in_batches_until(
             request,
-            Cancellation::requested_by(cancel_flag),
+            Cancellation::requested_by(cancel),
             progress_callback,
             on_batch,
         )
@@ -768,9 +797,9 @@ impl DirectoryScanner {
         cancellation: Cancellation<'_>,
         progress_callback: F,
         on_batch: B,
-    ) -> Result<HashSet<String>, CoreError>
+    ) -> Result<ScanSummary, CoreError>
     where
-        F: Fn(ScanProgress),
+        F: FnMut(ScanProgress),
         B: Fn(Vec<FileItem>) + Sync,
     {
         let mut walker_builder = ignore::WalkBuilder::new(request.project_root());
@@ -816,9 +845,11 @@ impl DirectoryScanner {
 
         let walker = walker_builder.build();
 
-        stream_walker_results(walker, &settings, progress_callback, &on_batch)?;
-
-        Ok(rules.matched_patterns())
+        let too_large = stream_walker_results(walker, &settings, progress_callback, &on_batch)?;
+        Ok(ScanSummary {
+            active_ignore_patterns: rules.matched_patterns(),
+            too_large,
+        })
     }
 }
 
@@ -853,17 +884,17 @@ mod tests {
         walker: impl Iterator<Item = Result<ignore::DirEntry, ignore::Error>>,
         start_depth: usize,
         max_file_size: u64,
-        cancel_flag: Arc<AtomicBool>,
+        cancel: CancellationToken,
         progress_callback: F,
         progress_throttle: Duration,
     ) -> Vec<FileItem>
     where
-        F: Fn(ScanProgress),
+        F: FnMut(ScanProgress),
     {
         let settings = WalkSettings {
             start_depth,
             max_file_size,
-            cancellation: Cancellation::requested_by(&cancel_flag),
+            cancellation: Cancellation::requested_by(&cancel),
             progress_throttle,
             batch_limits: BATCH_LIMITS,
         };
@@ -877,7 +908,7 @@ mod tests {
         progress_callback: F,
     ) -> Vec<Vec<FileItem>>
     where
-        F: Fn(ScanProgress),
+        F: FnMut(ScanProgress),
     {
         let batches = Mutex::new(Vec::new());
         stream_walker_results(walker, settings, progress_callback, &|batch| {
@@ -891,7 +922,7 @@ mod tests {
     use std::fs;
     use std::panic;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
     use tempfile::TempDir;
 
@@ -927,7 +958,7 @@ mod tests {
         let ScanListing { items: files, .. } = scanner
             .scan(
                 &ScanRequest::project(&root, None),
-                &AtomicBool::new(false),
+                &CancellationToken::new(),
                 |_| {},
             )
             .unwrap();
@@ -955,7 +986,7 @@ mod tests {
         let ScanListing { items: files, .. } = scanner
             .scan(
                 &ScanRequest::project(&root, Some(1)),
-                &AtomicBool::new(false),
+                &CancellationToken::new(),
                 |_| {},
             )
             .unwrap();
@@ -991,9 +1022,9 @@ mod tests {
             fs::write(root.join(format!("file_{i}.txt")), "data").unwrap();
         }
 
-        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
         let (tx, rx) = std::sync::mpsc::channel::<()>();
-        let task_cancel_flag = cancel_flag.clone();
+        let task_cancel = cancel.clone();
         let walker = ignore::WalkBuilder::new(&root).require_git(false).build();
 
         // A small delay per entry makes sure the cancellation happens mid-scan.
@@ -1006,7 +1037,7 @@ mod tests {
                 walker,
                 0,
                 DEFAULT_MAX_FILE_SIZE,
-                task_cancel_flag,
+                task_cancel,
                 move |progress| {
                     if progress.files_scanned > 20 {
                         let _ = tx.send(());
@@ -1021,7 +1052,7 @@ mod tests {
             .expect("No signal: the test timed out, or the scan ended without sending");
 
         // Now, cancel the operation.
-        cancel_flag.store(true, Ordering::SeqCst);
+        cancel.cancel();
         let files = handle.join().expect("Scan task panicked");
 
         // What was delivered are the batches that were complete by then (possibly
@@ -1061,7 +1092,7 @@ mod tests {
             walker,
             0,
             DEFAULT_MAX_FILE_SIZE,
-            Arc::new(AtomicBool::new(false)),
+            CancellationToken::new(),
             move |progress| {
                 updates_clone.lock().unwrap().push(progress);
             },
@@ -1093,10 +1124,11 @@ mod tests {
         let ScanListing {
             items: files,
             active_ignore_patterns: active_patterns,
+            ..
         } = scanner
             .scan(
                 &ScanRequest::project(&root, None),
-                &AtomicBool::new(false),
+                &CancellationToken::new(),
                 |_| {},
             )
             .unwrap();
@@ -1146,10 +1178,11 @@ mod tests {
         let ScanListing {
             items: files,
             active_ignore_patterns: active_patterns,
+            ..
         } = DirectoryScanner::new(patterns.clone())
             .scan(
                 &ScanRequest::project(&root, None),
-                &AtomicBool::new(false),
+                &CancellationToken::new(),
                 |_| {},
             )
             .unwrap();
@@ -1198,7 +1231,7 @@ mod tests {
         let ScanListing { items: files, .. } = scanner
             .scan(
                 &ScanRequest::project(root, None),
-                &AtomicBool::new(false),
+                &CancellationToken::new(),
                 |_| {},
             )
             .unwrap();
@@ -1218,10 +1251,11 @@ mod tests {
         let ScanListing {
             items: files,
             active_ignore_patterns: active_patterns,
+            ..
         } = scanner
             .scan(
                 &ScanRequest::project(&root, None),
-                &AtomicBool::new(false),
+                &CancellationToken::new(),
                 |_| {},
             )
             .unwrap();
@@ -1242,10 +1276,11 @@ mod tests {
         let ScanListing {
             items: files,
             active_ignore_patterns: active_patterns,
+            ..
         } = scanner
             .scan(
                 &ScanRequest::project(&root, None),
-                &AtomicBool::new(false),
+                &CancellationToken::new(),
                 |_| {},
             )
             .unwrap();
@@ -1286,7 +1321,7 @@ mod tests {
         let ScanListing { items: files, .. } = scanner
             .scan(
                 &ScanRequest::project(root, None),
-                &AtomicBool::new(false),
+                &CancellationToken::new(),
                 |_| {},
             )
             .unwrap();
@@ -1331,7 +1366,7 @@ mod tests {
             walker,
             0,
             DEFAULT_MAX_FILE_SIZE,
-            Arc::new(AtomicBool::new(false)),
+            CancellationToken::new(),
             |_| {},
             PROGRESS_UPDATE_THROTTLE,
         );
@@ -1360,10 +1395,10 @@ mod tests {
         }
 
         let walker = ignore::WalkBuilder::new(root).build();
-        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
         let files_processed_count = Arc::new(AtomicUsize::new(0));
 
-        let hook_cancel_flag = cancel_flag.clone();
+        let hook_cancel_flag = cancel.clone();
         let hook_files_processed = files_processed_count.clone();
 
         let walker = observing_each_entry(walker, move |entry: &ignore::DirEntry| {
@@ -1371,7 +1406,7 @@ mod tests {
                 // Skip counting the root directory itself.
                 let count = hook_files_processed.fetch_add(1, Ordering::SeqCst);
                 if count == 5 {
-                    hook_cancel_flag.store(true, Ordering::SeqCst);
+                    hook_cancel_flag.cancel();
                 }
             }
         });
@@ -1380,7 +1415,7 @@ mod tests {
             walker,
             0,
             DEFAULT_MAX_FILE_SIZE,
-            cancel_flag,
+            cancel,
             |_| {},
             PROGRESS_UPDATE_THROTTLE,
         );
@@ -1407,7 +1442,7 @@ mod tests {
         let panic = panic::catch_unwind(|| {
             scanner.scan(
                 &ScanRequest::project(&root, None),
-                &AtomicBool::new(false),
+                &CancellationToken::new(),
                 |_progress: ScanProgress| panic!("Deliberate panic in callback"),
             )
         })
@@ -1432,7 +1467,7 @@ mod tests {
         let ScanListing { items: files, .. } = scanner
             .scan(
                 &ScanRequest::project(&root, None),
-                &AtomicBool::new(false),
+                &CancellationToken::new(),
                 |_| {
                     assert_eq!(std::thread::current().id(), caller);
                     reports.set(reports.get() + 1);
@@ -1453,11 +1488,11 @@ mod tests {
             fs::write(root.join(format!("file_{i:04}.txt")), "data").unwrap();
         }
         let scanner = DirectoryScanner::new_with_throttle(HashSet::new(), Duration::ZERO);
-        let cancel_flag = AtomicBool::new(false);
+        let cancel = CancellationToken::new();
 
         let ScanListing { items: files, .. } = scanner
-            .scan(&ScanRequest::project(root, None), &cancel_flag, |_| {
-                cancel_flag.store(true, Ordering::SeqCst);
+            .scan(&ScanRequest::project(root, None), &cancel, |_| {
+                cancel.cancel();
             })
             .unwrap();
 
@@ -1495,7 +1530,7 @@ mod tests {
             walker,
             0,
             DEFAULT_MAX_FILE_SIZE,
-            Arc::new(AtomicBool::new(false)),
+            CancellationToken::new(),
             |_| {},
             PROGRESS_UPDATE_THROTTLE,
         );
@@ -1556,7 +1591,7 @@ mod tests {
         setup_test_logging();
         let (_temp_dir, root) = setup_project_with_ignored_entries_in_subdirectory();
         let scanner = DirectoryScanner::new(HashSet::from(["/src/generated/".to_string()]));
-        let no_cancel = || Arc::new(AtomicBool::new(false));
+        let no_cancel = CancellationToken::new;
 
         let ScanListing { items: full, .. } = scanner
             .scan(&ScanRequest::project(&root, None), &no_cancel(), |_| {})
@@ -1596,10 +1631,11 @@ mod tests {
         let ScanListing {
             items,
             active_ignore_patterns: active_patterns,
+            ..
         } = scanner
             .scan(
                 &ScanRequest::directory_level(&root, root.join("src")).unwrap(),
-                &AtomicBool::new(false),
+                &CancellationToken::new(),
                 |_| {},
             )
             .unwrap();
@@ -1635,10 +1671,11 @@ mod tests {
         let ScanListing {
             items,
             active_ignore_patterns: active_patterns,
+            ..
         } = scanner
             .scan(
                 &ScanRequest::directory_level(&root, root.join("src/core")).unwrap(),
-                &AtomicBool::new(false),
+                &CancellationToken::new(),
                 |_| {},
             )
             .unwrap();
@@ -1659,7 +1696,7 @@ mod tests {
         let ScanListing { items, .. } = scanner
             .scan(
                 &ScanRequest::directory_level(&root, root.join("src/build_out")).unwrap(),
-                &AtomicBool::new(false),
+                &CancellationToken::new(),
                 |_| {},
             )
             .unwrap();
@@ -1671,7 +1708,7 @@ mod tests {
     fn directory_level_request_rejects_directory_outside_project() {
         let result = ScanRequest::directory_level("/project", "/elsewhere/src");
 
-        assert!(matches!(result, Err(CoreError::PathStrip(_))));
+        assert!(matches!(result, Err(CoreError::PathStrip { .. })));
     }
 
     /// The request is the boundary: nothing gets past it that is not the project
@@ -1692,7 +1729,7 @@ mod tests {
         ] {
             let result = ScanRequest::directory_level("/project", outside);
             assert!(
-                matches!(result, Err(CoreError::OutsideProject(_))),
+                matches!(result, Err(CoreError::OutsideProject { .. })),
                 "{outside}: {result:?}"
             );
         }
@@ -1700,7 +1737,7 @@ mod tests {
         for sibling in ["/project-two", "/projects/src", "/projec", "/"] {
             let result = ScanRequest::directory_level("/project", sibling);
             assert!(
-                matches!(result, Err(CoreError::PathStrip(_))),
+                matches!(result, Err(CoreError::PathStrip { .. })),
                 "{sibling}: {result:?}"
             );
         }
@@ -1756,17 +1793,20 @@ mod tests {
         let skipped = Arc::new(AtomicUsize::new(0));
         let skipped_by_scan = skipped.clone();
 
-        let ScanListing { items: files, .. } =
-            DirectoryScanner::new_with_throttle(HashSet::new(), Duration::ZERO)
-                .with_max_file_size(5)
-                .scan(
-                    &ScanRequest::project(&root, None),
-                    &AtomicBool::new(false),
-                    move |progress| {
-                        skipped_by_scan.fetch_max(progress.large_files_skipped, Ordering::SeqCst);
-                    },
-                )
-                .unwrap();
+        let ScanListing {
+            items: files,
+            too_large,
+            ..
+        } = DirectoryScanner::new_with_throttle(HashSet::new(), Duration::ZERO)
+            .with_max_file_size(5)
+            .scan(
+                &ScanRequest::project(&root, None),
+                &CancellationToken::new(),
+                move |progress| {
+                    skipped_by_scan.fetch_max(progress.large_files_skipped, Ordering::SeqCst);
+                },
+            )
+            .unwrap();
 
         let mut names: Vec<String> = files
             .iter()
@@ -1774,18 +1814,26 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, vec!["dir", "fits.txt"], "Directories have no size");
+        // What was left out is named, with its size.
+        let left_out: Vec<(&Path, u64, usize)> = too_large
+            .iter()
+            .map(|item| (item.path.as_path(), item.size, item.depth))
+            .collect();
+        assert_eq!(left_out, [(root.join("too_big.txt").as_path(), 6, 1)]);
 
         let ScanListing {
             items: default_files,
+            too_large,
             ..
         } = DirectoryScanner::new(HashSet::new())
             .scan(
                 &ScanRequest::project(&root, None),
-                &AtomicBool::new(false),
+                &CancellationToken::new(),
                 |_| {},
             )
             .unwrap();
         assert_eq!(default_files.len(), 3);
+        assert!(too_large.is_empty());
     }
 
     // =========================================================================
@@ -1803,7 +1851,7 @@ mod tests {
             walker,
             0,
             DEFAULT_MAX_FILE_SIZE,
-            Arc::new(AtomicBool::new(false)),
+            CancellationToken::new(),
             |_| {},
             PROGRESS_UPDATE_THROTTLE,
         )
@@ -1815,7 +1863,7 @@ mod tests {
     fn classify_content(
         items: &mut Vec<FileItem>,
         kinds: &[ContentKind],
-        cancel_flag: &AtomicBool,
+        cancel: &CancellationToken,
         is_text: &(impl Fn(&Path) -> io::Result<bool> + Sync),
     ) {
         let mut entries: Vec<ListedEntry> = std::mem::take(items)
@@ -1825,7 +1873,7 @@ mod tests {
             .collect();
         let delivered = Mutex::new(Vec::new());
         classify_alongside(
-            Cancellation::requested_by(cancel_flag),
+            Cancellation::requested_by(cancel),
             is_text,
             &|batch| delivered.lock().unwrap().extend(batch),
             |hand_over| {
@@ -1903,7 +1951,7 @@ mod tests {
             }
         };
 
-        classify_content(&mut items, &kinds, &AtomicBool::new(false), &is_text);
+        classify_content(&mut items, &kinds, &CancellationToken::new(), &is_text);
 
         let verdicts: Vec<bool> = items.iter().map(|item| item.is_binary).collect();
         assert_eq!(verdicts, [false, false, true, true, false, false]);
@@ -1922,16 +1970,16 @@ mod tests {
         const FILES: usize = 20_000;
         let mut items = file_items(FILES);
         let kinds = vec![ContentKind::File; FILES];
-        let cancel_flag = AtomicBool::new(false);
+        let cancel = CancellationToken::new();
         let asked = AtomicUsize::new(0);
         // The first file that is looked at cancels the scan.
         let is_text = |_: &Path| {
             asked.fetch_add(1, Ordering::SeqCst);
-            cancel_flag.store(true, Ordering::SeqCst);
+            cancel.cancel();
             Ok(false)
         };
 
-        classify_content(&mut items, &kinds, &cancel_flag, &is_text);
+        classify_content(&mut items, &kinds, &cancel, &is_text);
 
         // Only the files the worker threads had begun with at that moment got through.
         let asked = asked.load(Ordering::SeqCst);
@@ -1961,7 +2009,7 @@ mod tests {
             .collect();
 
         let delivered_during_the_walk = classify_alongside(
-            Cancellation::requested_by(&AtomicBool::new(false)),
+            Cancellation::requested_by(&CancellationToken::new()),
             &is_text,
             &|batch| {
                 let _ = delivered_tx.lock().unwrap().send(batch.len());
@@ -1990,7 +2038,7 @@ mod tests {
         let delivered = Mutex::new(Vec::new());
 
         classify_alongside(
-            Cancellation::requested_by(&AtomicBool::new(false)),
+            Cancellation::requested_by(&CancellationToken::new()),
             &is_text,
             &|batch| delivered.lock().unwrap().push(batch[0].path.clone()),
             |hand_over| {
@@ -2012,11 +2060,11 @@ mod tests {
         assert_eq!(delivered.into_inner().unwrap(), expected);
     }
 
-    fn walk_settings(cancel_flag: &AtomicBool, batch_limits: BatchLimits) -> WalkSettings<'_> {
+    fn walk_settings(cancel: &CancellationToken, batch_limits: BatchLimits) -> WalkSettings<'_> {
         WalkSettings {
             start_depth: 0,
             max_file_size: DEFAULT_MAX_FILE_SIZE,
-            cancellation: Cancellation::requested_by(cancel_flag),
+            cancellation: Cancellation::requested_by(cancel),
             progress_throttle: PROGRESS_UPDATE_THROTTLE,
             batch_limits,
         }
@@ -2044,7 +2092,7 @@ mod tests {
     #[test]
     fn test_a_walk_is_cut_into_batches_by_count() {
         let project = flat_project(25);
-        let cancel_flag = AtomicBool::new(false);
+        let cancel = CancellationToken::new();
         let limits = BatchLimits {
             max_items: 10,
             max_age: Duration::from_secs(3600),
@@ -2052,7 +2100,7 @@ mod tests {
 
         let batches = batches_of_walk(
             sorted_walk(project.path()),
-            &walk_settings(&cancel_flag, limits),
+            &walk_settings(&cancel, limits),
             |_| {},
         );
 
@@ -2079,7 +2127,7 @@ mod tests {
     #[test]
     fn test_an_aged_batch_is_delivered_while_the_walk_is_stuck() {
         let project = flat_project(6);
-        let cancel_flag = AtomicBool::new(false);
+        let cancel = CancellationToken::new();
         let limits = BatchLimits {
             max_items: 1000,
             max_age: Duration::from_millis(20),
@@ -2098,7 +2146,7 @@ mod tests {
 
         stream_walker_results(
             walker,
-            &walk_settings(&cancel_flag, limits),
+            &walk_settings(&cancel, limits),
             |_| {},
             &|batch: Vec<FileItem>| {
                 let _ = delivered_tx.send(batch.len());
@@ -2119,7 +2167,7 @@ mod tests {
     #[test]
     fn test_a_slow_walk_delivers_batches_by_age() {
         let project = flat_project(6);
-        let cancel_flag = AtomicBool::new(false);
+        let cancel = CancellationToken::new();
         let limits = BatchLimits {
             max_items: 1000,
             max_age: Duration::from_millis(20),
@@ -2140,7 +2188,7 @@ mod tests {
 
         stream_walker_results(
             walker,
-            &walk_settings(&cancel_flag, limits),
+            &walk_settings(&cancel, limits),
             |_| {},
             &|batch: Vec<FileItem>| {
                 let _ = delivered_tx.send(());
@@ -2173,7 +2221,7 @@ mod tests {
     #[test]
     fn test_a_cancelled_walk_has_delivered_a_prefix_in_whole_batches() {
         let project = flat_project(25);
-        let cancel_flag = AtomicBool::new(false);
+        let cancel = CancellationToken::new();
         let limits = BatchLimits {
             max_items: 10,
             max_age: Duration::from_secs(3600),
@@ -2189,13 +2237,13 @@ mod tests {
                 delivered_rx
                     .recv_timeout(Duration::from_secs(30))
                     .expect("the first batch is delivered during the walk");
-                cancel_flag.store(true, Ordering::SeqCst);
+                cancel.cancel();
             }
         });
 
         stream_walker_results(
             walker,
-            &walk_settings(&cancel_flag, limits),
+            &walk_settings(&cancel, limits),
             |_| {},
             &|batch: Vec<FileItem>| {
                 batches.lock().unwrap().push(batch);
@@ -2223,8 +2271,9 @@ mod tests {
         let ScanListing {
             items: expected,
             active_ignore_patterns: expected_patterns,
+            ..
         } = DirectoryScanner::new(patterns.clone())
-            .scan(&request, &AtomicBool::new(false), |_| {})
+            .scan(&request, &CancellationToken::new(), |_| {})
             .unwrap();
         let mut scanner = DirectoryScanner::new(patterns);
         scanner.batch_limits.max_items = 2;
@@ -2234,11 +2283,12 @@ mod tests {
         let active_patterns = scanner
             .scan_in_batches(
                 &request,
-                &AtomicBool::new(false),
+                &CancellationToken::new(),
                 |_| {},
                 move |batch| sink.lock().unwrap().push(batch),
             )
-            .unwrap();
+            .unwrap()
+            .active_ignore_patterns;
 
         let batches = std::mem::take(&mut *batches.lock().unwrap());
         assert!(batches.len() > 1 && batches.iter().all(|batch| batch.len() <= 2));
@@ -2268,7 +2318,7 @@ mod tests {
                 Ok(number.is_multiple_of(2))
             };
 
-            classify_content(&mut items, &kinds, &AtomicBool::new(false), &is_text);
+            classify_content(&mut items, &kinds, &CancellationToken::new(), &is_text);
 
             let verdicts: Vec<bool> = items.iter().map(|item| item.is_binary).collect();
             let expected: Vec<bool> = (0..count).map(|number| number % 2 == 1).collect();
@@ -2291,7 +2341,7 @@ mod tests {
         classify_content(
             &mut items,
             &[ContentKind::File],
-            &AtomicBool::new(false),
+            &CancellationToken::new(),
             &is_text,
         );
     }
@@ -2302,7 +2352,12 @@ mod tests {
         let kinds = vec![ContentKind::File; 100];
         let is_text = |path: &Path| -> io::Result<bool> { panic!("{path:?} was looked at") };
 
-        classify_content(&mut items, &kinds, &AtomicBool::new(true), &is_text);
+        classify_content(
+            &mut items,
+            &kinds,
+            &CancellationToken::cancelled(),
+            &is_text,
+        );
 
         assert!(items.iter().all(|item| !item.is_binary));
     }
