@@ -17,10 +17,17 @@ name = "cfc_core"
 # Nothing of a user interface belongs here (no tao, wry, rfd) and nothing of the
 # application (its state, its configuration): the application depends on this crate,
 # never the other way round.
+# The core blocks and needs no async runtime. What depends on one is optional:
+[features]
+default = []
+# `scan_async`, `scan_in_batches_async` and `generate_async`: the scan and the
+# generation run on Tokio's blocking pool (src/tokio_api.rs, the only file that names
+# Tokio).
+tokio = ["dep:tokio"]
+
 [dependencies]
-# The async entry points (scan, generation) run their blocking work on Tokio's
-# blocking pool.
-tokio = { workspace = true, features = ["rt", "sync"] }
+# The blocking pool, for the feature `tokio` only.
+tokio = { workspace = true, features = ["rt"], optional = true }
 # `FileItem` and `ScanProgress` can be serialized.
 serde.workspace = true
 # The directory walk and the gitignore semantics.
@@ -37,7 +44,8 @@ memchr.workspace = true
 
 [dev-dependencies]
 cfc-test-support.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+# For the tests of the feature `tokio`; nothing else in the tests uses a runtime.
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 insta.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
