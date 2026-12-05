@@ -7,6 +7,7 @@ use context_file_concat::app::window_geometry::{
     GeometryStore, Rect, SaveDebounce, GEOMETRY_SAVE_DELAY, MIN_WINDOW_SIZE,
 };
 use context_file_concat::config::{settings, AppConfig, ConfigStore};
+use context_file_concat::core::token_counter;
 use std::sync::Arc;
 use std::time::Instant;
 use tao::{
@@ -30,6 +31,9 @@ mod web_assets;
 async fn main() {
     // Initialize logging
     tracing_subscriber::fmt::init();
+
+    // The token count of the first output does not wait for its encoder (about 0.2 s).
+    tokio::task::spawn_blocking(token_counter::prepare);
 
     // Create the event loop and window
     // The loop itself only carries payload-free wake tokens; the actual UI events wait
