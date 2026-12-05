@@ -96,19 +96,7 @@ impl ScanRequest {
         directory: impl Into<PathBuf>,
     ) -> Result<Self, CoreError> {
         let project_root = project_root.into();
-        let directory = directory.into();
-        let mut start_dir = project_root.clone();
-        let mut start_depth = 0;
-        for component in directory.strip_prefix(&project_root)?.components() {
-            match component {
-                std::path::Component::Normal(name) => {
-                    start_dir.push(name);
-                    start_depth += 1;
-                }
-                // `..`, and whatever else is no name.
-                _ => return Err(CoreError::OutsideProject { path: directory }),
-            }
-        }
+        let (start_dir, start_depth) = path_below(&project_root, &directory.into())?;
         Ok(Self {
             project_root,
             start_dir,
@@ -144,10 +132,39 @@ impl ScanRequest {
     }
 }
 
+/// `path` as a path of the project at `project_root`, and its depth below the root:
+/// the root followed by the names `path` adds to it, and by nothing else.
+///
+/// This is the one rule for "inside the project", decided on the path as it is
+/// written (see [`ScanRequest::directory_level`]): a path that does not begin with
+/// the root is refused ([`CoreError::PathStrip`]), and so is one that leaves it on
+/// its way ([`CoreError::OutsideProject`]).
+pub(crate) fn path_below(project_root: &Path, path: &Path) -> Result<(PathBuf, usize), CoreError> {
+    let mut below = project_root.to_path_buf();
+    let mut depth = 0;
+    for component in path.strip_prefix(project_root)?.components() {
+        match component {
+            std::path::Component::Normal(name) => {
+                below.push(name);
+                depth += 1;
+            }
+            // `..`, and whatever else is no name.
+            _ => {
+                return Err(CoreError::OutsideProject {
+                    path: path.to_path_buf(),
+                })
+            }
+        }
+    }
+    Ok((below, depth))
+}
+
 /// Scans a directory for files and subdirectories, respecting ignore patterns.
 #[derive(Debug, Clone)]
 pub struct DirectoryScanner {
     ignore_patterns: HashSet<String>,
+    /// Whether the ignore files of the project and of the user decide as well.
+    respect_ignore_files: bool,
     /// Files larger than this many bytes are not listed.
     max_file_size: u64,
     /// The minimum time between two progress reports.
@@ -666,10 +683,21 @@ impl DirectoryScanner {
     pub fn new(ignore_patterns: HashSet<String>) -> Self {
         Self {
             ignore_patterns,
+            respect_ignore_files: true,
             max_file_size: DEFAULT_MAX_FILE_SIZE,
             progress_throttle: PROGRESS_UPDATE_THROTTLE,
             batch_limits: BATCH_LIMITS,
         }
+    }
+
+    /// Whether the scan respects ignore files: the `.gitignore` and `.ignore` files
+    /// of the project, `.git/info/exclude` and the global gitignore of the user.
+    /// `true` by default. With `false` only the patterns the scanner was created
+    /// with hide anything: the scan lists what is on disk, the content of `.git`
+    /// and of build directories included.
+    pub fn with_ignore_files(mut self, respect: bool) -> Self {
+        self.respect_ignore_files = respect;
+        self
     }
 
     /// Replaces the size limit: files larger than `max_file_size` bytes are not listed.
@@ -813,9 +841,10 @@ impl DirectoryScanner {
             .max_depth(request.max_depth_from_project_root())
             .hidden(false)
             .parents(false)
-            .git_global(true)
-            .git_ignore(true)
-            .git_exclude(true)
+            .ignore(self.respect_ignore_files)
+            .git_global(self.respect_ignore_files)
+            .git_ignore(self.respect_ignore_files)
+            .git_exclude(self.respect_ignore_files)
             .require_git(false) // CRITICAL: Don't require a .git repo to exist.
             .follow_links(false);
 
@@ -1778,6 +1807,66 @@ mod tests {
         assert_eq!(
             ScanRequest::directory_level("/project", "/project").unwrap(),
             request
+        );
+    }
+
+    /// The ignore files of a project are respected unless the scanner is told not
+    /// to; its own patterns decide either way.
+    #[test]
+    fn ignore_files_are_respected_on_request_only() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path().to_path_buf();
+        fs::create_dir_all(root.join("target")).unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        fs::write(root.join(".ignore"), "*.tmp\n").unwrap();
+        fs::write(root.join("sub/.gitignore"), "local.txt\n").unwrap();
+        fs::write(root.join("target/out.bin"), "built").unwrap();
+        fs::write(root.join("a.tmp"), "scratch").unwrap();
+        fs::write(root.join("sub/local.txt"), "mine").unwrap();
+        fs::write(root.join("sub/kept.txt"), "ours").unwrap();
+        fs::write(root.join("notes.log"), "log").unwrap();
+        let names = |scanner: DirectoryScanner| {
+            let listing = scanner
+                .scan(
+                    &ScanRequest::project(&root, None),
+                    &CancellationToken::new(),
+                    |_| {},
+                )
+                .unwrap();
+            let mut names: Vec<String> = listing
+                .items
+                .iter()
+                .filter(|item| !item.is_directory)
+                .map(|item| {
+                    let relative = item.path.strip_prefix(&root).unwrap();
+                    relative.to_string_lossy().replace('\\', "/")
+                })
+                .collect();
+            names.sort();
+            names
+        };
+        let patterns = || HashSet::from(["*.log".to_string()]);
+
+        assert_eq!(
+            names(DirectoryScanner::new(patterns())),
+            [".gitignore", ".ignore", "sub/.gitignore", "sub/kept.txt"]
+        );
+        assert_eq!(
+            names(DirectoryScanner::new(patterns()).with_ignore_files(true)),
+            names(DirectoryScanner::new(patterns()))
+        );
+        assert_eq!(
+            names(DirectoryScanner::new(patterns()).with_ignore_files(false)),
+            [
+                ".gitignore",
+                ".ignore",
+                "a.tmp",
+                "sub/.gitignore",
+                "sub/kept.txt",
+                "sub/local.txt",
+                "target/out.bin"
+            ]
         );
     }
 
