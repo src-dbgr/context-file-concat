@@ -6,7 +6,7 @@ use crate::app::tracked::Tracked;
 use crate::app::tree_index::{IndexedList, TreeIndex, TreeIndexCache};
 use crate::app::view_model::TreeViewState;
 use crate::config::{AppConfig, ConfigSnapshot, ConfigStore};
-use crate::core::{is_blank, FileItem, FileNameMatcher, ScanProgress};
+use cfc_core::{is_blank, FileItem, FileNameMatcher, ScanProgress};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1642,7 +1642,7 @@ impl AppState {
             return;
         }
         self.invalidate_file_list();
-        let rules = crate::core::IgnoreRules::new(&self.current_path, &self.config.ignore_patterns);
+        let rules = cfc_core::IgnoreRules::new(&self.current_path, &self.config.ignore_patterns);
 
         let path_info: std::collections::HashMap<_, _> = self
             .full_file_list()

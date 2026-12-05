@@ -81,7 +81,7 @@ Besides, a command can refuse what a well-formed message asks for (a blank ignor
 
 ### Filter texts
 
-One rule decides whether a filter text is set, for `searchQuery`, `extensionFilter` and `contentSearchQuery` alike: a text that is empty or consists of whitespace only is **not set**. It is ignored entirely: it does not filter, it starts no content search, and the UI does not show the "no results for filter" message for it. A text that is set is matched exactly as typed; it is not trimmed. The rule lives in `core::is_blank` on the host; the UI mirrors it in `hasActiveFilters` (`FileTree.svelte`).
+One rule decides whether a filter text is set, for `searchQuery`, `extensionFilter` and `contentSearchQuery` alike: a text that is empty or consists of whitespace only is **not set**. It is ignored entirely: it does not filter, it starts no content search, and the UI does not show the "no results for filter" message for it. A text that is set is matched exactly as typed; it is not trimmed. The rule lives in `cfc_core::is_blank` on the host; the UI mirrors it in `hasActiveFilters` (`FileTree.svelte`).
 
 The payload has a type on the host (`UpdateFiltersPayload` in `commands.rs`): the three texts, each optional (a text that is left out is empty), and nothing else.
 
@@ -122,7 +122,7 @@ What a change of the ignore patterns does (`addIgnorePattern`, `removeIgnorePatt
 
 #### Ignore pattern semantics
 
-One type decides what the ignore patterns hide: `core::IgnoreRules` (`src/core/ignore_rules.rs`). The scan, the local application of a changed pattern set and the generated tree (`tree_ignore_patterns`) all ask it, so they cannot disagree. The patterns use the `.gitignore` syntax and are anchored at the loaded directory:
+One type decides what the ignore patterns hide: `cfc_core::IgnoreRules` (`crates/cfc-core/src/ignore_rules.rs`). The scan, the local application of a changed pattern set and the generated tree (`tree_ignore_patterns`) all ask it, so they cannot disagree. The patterns use the `.gitignore` syntax and are anchored at the loaded directory:
 
 | Pattern         | Hides                                                          |
 | --------------- | -------------------------------------------------------------- |
@@ -258,14 +258,14 @@ Errors are reported as plain strings through `showError`; there is no error-code
 
 ### File content
 
-Whether a file is text or binary is decided by one rule (`is_binary` in `src/utils/file_detection.rs`), for the scan (`is_binary` of a tree node), the file preview, the content search and the generated output alike, so they never disagree about a file:
+Whether a file is text or binary is decided by one rule (`is_binary` in `crates/cfc-core/src/file_detection.rs`), for the scan (`is_binary` of a tree node), the file preview, the content search and the generated output alike, so they never disagree about a file:
 
 - A file is binary if its extension names a format that is certainly binary: images (not SVG), audio and video, archives and packages, executables, shared libraries and compiler output that is never text (`exe`, `dll`, `so`, `dylib`, `o`, `a`, `class`, `wasm`, ...), PDF and the zipped office formats, SQLite databases, fonts. The case of the extension does not matter.
 - Every other file is what its content says: binary if its first kilobyte holds a NUL byte or, where it is not valid UTF-8, more than 5 % control characters; text otherwise. An empty file is text.
 
 An extension never makes a file text, and extensions that are merely often binary or that text formats share with binary ones (`dat`, `bin`, `db`, `obj` (Wavefront models), `pdb` (Protein Data Bank), `lib`, `tmp`, `bak`, `cache`, `d`, `snap`, `raw`, ...) are left to the content: a Wavefront `model.obj` is embedded, a compiled `main.obj` is recognised by the NUL bytes of its header. A symbolic link is judged by the name it is listed under and the content of the file it points to; a link that leads to no file is not binary (its preview and its block in the output report it as unreadable).
 
-The text of a file is decoded by one rule as well (`decode_text` in `src/core/file_handler.rs`), for the file preview (`showPreviewContent`), the generated output (`showGeneratedContent`) and the content search:
+The text of a file is decoded by one rule as well (`decode_text` in `crates/cfc-core/src/file_handler.rs`), for the file preview (`showPreviewContent`), the generated output (`showGeneratedContent`) and the content search:
 
 1. Binary content (by the rule above) is not decoded.
 2. Valid UTF-8 is used as it is.
@@ -295,7 +295,7 @@ Why these numbers: the output is handed to the WebView as one string and shown b
 
 The limit is enforced a second time while the document is built: should it grow beyond 200 MiB all the same (files have grown since the scan), the generation ends with `showError("The output would be larger than 200 MiB. Select fewer files.")` (`CoreError::OutputTooLarge`).
 
-The tokens of the output (`tokenCount`, the `cl100k_base` encoding) are counted on the blocking thread pool, from the document itself (it is shared, not copied), in pieces of about 1 MiB on up to four threads (`src/core/token_counter.rs`). The pieces end where the encoding splits the text in any case (behind a line end that is followed by text), so the count is the count of the whole text. Between two pieces the count looks at the cancellation flag of its generation: `cancelGeneration`, a new generation or closing the directory end it within a piece. A piece cannot end inside a line, so a line that is longer than 1 MiB (a minified bundle, a dump on one line) is one piece however long it is: it is counted on one thread and cannot be cancelled before it is done, which takes about 50 ms per megabyte (1 s for a line of 20 MiB, the most a single file holds with the default limit).
+The tokens of the output (`tokenCount`, the `cl100k_base` encoding) are counted on the blocking thread pool, from the document itself (it is shared, not copied), in pieces of about 1 MiB on half of the cores, at most eight threads (`crates/cfc-core/src/token_counter.rs`; the encoding itself is `crates/cfc-core/src/token_counter/cl100k.rs`). The pieces end where the encoding splits the text in any case (behind a line end that is followed by text), so the count is the count of the whole text: exactly the number `tiktoken` gives for it, which the tests compare against. The threads share nothing but the text, so the count scales with them. Measured on an M3 Max (12 performance and 4 efficiency cores) for the 330 MB of the sources of VS Code: 4.0 s on one thread and 0.55 s on eight; with the previous encoder (`tiktoken-rs`) 17 s on one thread and 6.8 s on its four. The count looks at the cancellation flag of its generation before every piece and, within a piece, between two words once 64 KiB were counted since the last look: `cancelGeneration`, a new generation or closing the directory end it within milliseconds. A piece cannot end inside a line, so a line that is longer than 1 MiB (a minified bundle, a dump on one line) is one piece however long it is: it is counted on one thread (0.25 s for a line of 20 MiB of source code, the most a single file holds with the default limit) and can be cancelled like any other piece. What cannot be interrupted is a single word, and the encoding takes letters without anything between them, or one repeated character, as one word however long it is: such a word takes 5 to 50 ms per megabyte (measured: 5 MiB of `a` 250 ms), so a file of 20 MiB that is one such word delays the cancellation by up to a second.
 
 **The host keeps the document.** A finished generation stores its document in the state (`AppState::complete_generation`, `GeneratedDocument` in `src/app/state.rs`) under the id of its run and sends it with that id: `showGeneratedContent(content, tokenCount, documentId)`. The document stays until the next one replaces it, also while a newer generation is running or after one was cancelled, because the UI still shows it during that time. It is given up exactly where the UI stops showing it: when a file preview is shown (`showPreviewContent`) and when the preview is cleared (`clearPreviewState`). Opening another directory (a drop, the directory dialog, reopening the same directory, an import) does **not** give it up: the output stays in the editor then, and can still be saved. Closing the directory (`clearDirectory`) empties the editor, and the UI reports that with `clearPreviewState` like any other clearing.
 

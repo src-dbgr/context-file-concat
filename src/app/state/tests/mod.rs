@@ -1,7 +1,7 @@
 //! Tests of the application state, grouped by topic in the files beside this one.
 
 use super::*;
-use crate::core::FileItem;
+use cfc_core::FileItem;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 

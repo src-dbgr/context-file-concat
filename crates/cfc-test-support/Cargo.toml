@@ -1,0 +1,16 @@
+[package]
+name = "cfc-test-support"
+description = "What the tests of the workspace share. A dev-dependency only: no part of the application or of cfc-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

@@ -1,3 +1,4 @@
+use cfc_core::token_counter;
 use context_file_concat::app;
 use context_file_concat::app::file_dialog::NativeDialogService;
 use context_file_concat::app::proxy::EventProxy;
@@ -30,6 +31,9 @@ mod web_assets;
 async fn main() {
     // Initialize logging
     tracing_subscriber::fmt::init();
+
+    // The token count of the first output does not wait for its encoder (about 0.2 s).
+    tokio::task::spawn_blocking(token_counter::prepare);
 
     // Create the event loop and window
     // The loop itself only carries payload-free wake tokens; the actual UI events wait
