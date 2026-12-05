@@ -66,6 +66,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "aneubeck-daachorse"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a902604543851c9ccc59d6252eb77502a9e01d6bf7205dd2ab4b543bd22cbda3"
+
+[[package]]
 name = "anyhow"
 version = "1.0.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -382,6 +388,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "bpe"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0a4c0c2e85f628f6cff974e2f4d5cccc1f9ad721c95069bf52ce7a6d1c31506"
+dependencies = [
+ "aneubeck-daachorse",
+ "fnv",
+ "itertools",
+ "serde",
+]
+
+[[package]]
 name = "bstr"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -519,11 +537,14 @@ name = "context-file-concat"
 version = "0.4.0"
 dependencies = [
  "anyhow",
+ "bpe",
  "chrono",
  "directories",
+ "fancy-regex",
  "ignore",
  "insta",
  "libc",
+ "memchr",
  "mime_guess",
  "objc2",
  "objc2-app-kit",
@@ -531,6 +552,7 @@ dependencies = [
  "open",
  "proptest",
  "rayon",
+ "regex-automata",
  "rfd",
  "rust-embed",
  "serde",
@@ -686,7 +708,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 2.0.104",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -1699,6 +1721,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "itertools"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
+dependencies = [
+ "either",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1994,7 +2025,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
