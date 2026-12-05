@@ -159,6 +159,31 @@ pub(crate) fn path_below(project_root: &Path, path: &Path) -> Result<(PathBuf, u
     Ok((below, depth))
 }
 
+/// The first directory on the way from `project_root` down to `path` that is a
+/// symbolic link, if there is one. `path` is a path of the project
+/// ([`path_below`]); neither the root nor `path` itself is looked at.
+///
+/// A scan does not follow links, so nothing below a linked directory is part of a
+/// project, wherever the link leads. Whoever takes a path of the project that the
+/// scan has not listed asks this before reading it.
+pub(crate) fn linked_directory_above(project_root: &Path, path: &Path) -> Option<PathBuf> {
+    let relative = path.strip_prefix(project_root).ok()?;
+    let mut directory = project_root.to_path_buf();
+    let mut names = relative.components().peekable();
+    while let Some(name) = names.next() {
+        if names.peek().is_none() {
+            break;
+        }
+        directory.push(name);
+        let is_link = std::fs::symlink_metadata(&directory)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink());
+        if is_link {
+            return Some(directory);
+        }
+    }
+    None
+}
+
 /// Scans a directory for files and subdirectories, respecting ignore patterns.
 #[derive(Debug, Clone)]
 pub struct DirectoryScanner {
