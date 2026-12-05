@@ -1,0 +1,45 @@
+[package]
+name = "cfc-core"
+description = "The core of the Context File Concatenator: scan a project, select files, concatenate them into one document for an LLM and count its tokens"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+publish = false
+
+[lib]
+name = "cfc_core"
+
+# Nothing of a user interface belongs here (no tao, wry, rfd) and nothing of the
+# application (its state, its configuration): the application depends on this crate,
+# never the other way round.
+[dependencies]
+# The async entry points (scan, generation) run their blocking work on Tokio's
+# blocking pool.
+tokio = { workspace = true, features = ["rt", "sync"] }
+# `FileItem` and `ScanProgress` can be serialized.
+serde.workspace = true
+# The directory walk and the gitignore semantics.
+ignore.workspace = true
+tracing.workspace = true
+# The local time in the header of a generated document.
+chrono.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+# Token count, see the workspace manifest.
+bpe.workspace = true
+regex-automata.workspace = true
+memchr.workspace = true
+
+[dev-dependencies]
+cfc-test-support.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+insta.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+tiktoken-rs.workspace = true
+fancy-regex.workspace = true

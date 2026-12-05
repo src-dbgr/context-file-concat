@@ -30,13 +30,11 @@ use super::state::{
 };
 use crate::config::{AppConfig, ConfigSnapshot};
 
-use crate::core::file_handler::GenerationRequest;
-use crate::core::scanner::ScanRequest;
-use crate::core::{
-    is_blank, token_counter, ContentSearch, ContentSearchRequest, CoreError, DirectoryScanner,
-    FileHandler, FileItem, ScanProgress, SearchEngine,
-};
 use crate::utils::language::language_of;
+use cfc_core::{
+    is_blank, token_counter, ContentSearch, ContentSearchRequest, CoreError, DirectoryScanner,
+    FileHandler, FileItem, GenerationRequest, ScanProgress, ScanRequest, SearchEngine,
+};
 
 //================================================================================================//
 //|                                     SERVICE TRAITS                                           |//

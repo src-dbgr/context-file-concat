@@ -12,7 +12,7 @@ use super::{generate_ui_state, LocatedRow, UiState, Viewport};
 use crate::app::selection::SelectionState;
 use crate::app::state::{AppState, StatusNotice};
 use crate::config::AppConfig;
-use crate::core::FileItem;
+use cfc_core::FileItem;
 use std::collections::HashSet;
 use std::path::PathBuf;
 

@@ -14,7 +14,7 @@
 //! index must only ever be used together with that exact list. [`TreeIndexCache`]
 //! guarantees this by keying the index on the list's revision.
 
-use crate::core::FileItem;
+use cfc_core::FileItem;
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};

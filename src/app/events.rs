@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use super::snapshot::Snapshot;
 use super::state::GeneratedDocument;
-use crate::core::ScanProgress;
+use cfc_core::ScanProgress;
 
 /// Events sent from the Rust backend to the WebView (UI thread).
 ///

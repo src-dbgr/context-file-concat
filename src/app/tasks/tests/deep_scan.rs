@@ -443,7 +443,7 @@ async fn perf_scan_of_a_large_tree() {
     let root = PathBuf::from(std::env::var("CFC_PERF_TREE").expect("CFC_PERF_TREE"));
     let real = |cancel_flag| RealScanner {
         ignore_patterns: HashSet::new(),
-        max_file_size: MAX_FILE_SIZE,
+        max_file_size: DEFAULT_MAX_FILE_SIZE,
         cancel_flag,
     };
     for round in 0..3 {
