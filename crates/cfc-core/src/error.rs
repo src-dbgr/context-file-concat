@@ -52,6 +52,24 @@ pub enum CoreError {
         path: PathBuf,
     },
 
+    /// A path that was to be a file is a directory.
+    #[error("Not a file: {}", .path.display())]
+    NotAFile {
+        /// The path that was refused.
+        path: PathBuf,
+    },
+
+    /// A pattern (of the gitignore syntax) is not a valid glob. Only where patterns
+    /// are checked ([`IgnoreRules::try_new`](crate::IgnoreRules::try_new), the
+    /// facade); elsewhere such a pattern is no rule and matches nothing.
+    #[error("Invalid pattern `{pattern}`: {message}")]
+    InvalidPattern {
+        /// The pattern as it was written.
+        pattern: String,
+        /// What is wrong with it.
+        message: String,
+    },
+
     /// The operation was cancelled (see [`CancellationToken`](crate::CancellationToken)).
     #[error("Operation was cancelled by the user")]
     Cancelled,
