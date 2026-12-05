@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `cfc-core` no longer needs an async runtime: scan and generation are blocking functions (`DirectoryScanner::scan`, `scan_in_batches`, `FileHandler::generate`) that read ahead on threads of their own and have ended all of their work when they return. The async variants (`scan_async`, `scan_in_batches_async`, `generate_async`) are a thin layer behind the new feature `tokio`, which is off by default and which the application switches on. Output, token count and speed are unchanged.
+- `FileHandler::generate_concatenated_content_simple` is now `FileHandler::generate`; `GenerationRequest` owns its paths; `CoreError::Join` is now `CoreError::WorkerFailed` and no longer tied to Tokio.
+- A scan whose task is aborted now stops its walk as well: dropping the future of an async scan or generation cancels the blocking work behind it, also without the cancellation flag.
+
 ## [0.5.0] - 2026-12-05
 
 ### Highlights
