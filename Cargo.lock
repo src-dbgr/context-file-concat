@@ -466,7 +466,7 @@ checksum = "6d43a04d8753f35258c91f8ec639f792891f748a1edbd759cf1dcea3382ad83c"
 
 [[package]]
 name = "cfc-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bpe",
  "cfc-test-support",
@@ -488,7 +488,7 @@ dependencies = [
 
 [[package]]
 name = "cfc-test-support"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "libc",
  "tracing-subscriber",
@@ -564,7 +564,7 @@ dependencies = [
 
 [[package]]
 name = "context-file-concat"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "cfc-core",
