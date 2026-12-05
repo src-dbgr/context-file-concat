@@ -3,6 +3,7 @@
 //! those of earlier versions byte by byte.
 
 use super::{missing_line_end, Overhead, Part, Renderer, Summary};
+use crate::SkipReason;
 
 /// What precedes the directory tree.
 const TREE_SECTION_START: &str = "# DIRECTORY TREE\n=====================\n";
@@ -42,7 +43,13 @@ impl Renderer for Plain {
             .with(TREE_SECTION_END)
     }
 
-    fn file<'a>(&self, display_path: &'a str, body: &'a str) -> Part<'a> {
+    /// A file that was skipped looks like any other: its marker is its body.
+    fn file<'a>(
+        &self,
+        display_path: &'a str,
+        body: &'a str,
+        _skipped: Option<&SkipReason>,
+    ) -> Part<'a> {
         Part::new()
             .with(display_path)
             .with(FILE_BLOCK_START)
@@ -86,12 +93,18 @@ mod tests {
             "# DIRECTORY TREE\n=====================\nproject/\n└── 📄 a.txt\n=====================\n\n"
         );
         assert_eq!(
-            Plain.file("project/a.txt", "line\n").text(),
+            Plain.file("project/a.txt", "line\n", None).text(),
             "project/a.txt\n===FILE-START===\nline\n---FILE-END-----\n\n"
         );
         assert_eq!(
-            Plain.file("project/b.txt", "no line end").text(),
+            Plain.file("project/b.txt", "no line end", None).text(),
             "project/b.txt\n===FILE-START===\nno line end\n---FILE-END-----\n\n"
+        );
+        assert_eq!(
+            Plain
+                .file("project/c.png", "[MARKER]", Some(&SkipReason::Binary))
+                .text(),
+            "project/c.png\n===FILE-START===\n[MARKER]\n---FILE-END-----\n\n"
         );
         assert_eq!(Plain.closing(), "");
     }

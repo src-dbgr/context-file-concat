@@ -15,6 +15,7 @@ mod markdown;
 mod plain;
 mod xml;
 
+use crate::SkipReason;
 use std::borrow::Cow;
 use std::fmt;
 use std::str::FromStr;
@@ -26,6 +27,10 @@ use std::str::FromStr;
 /// | `Plain`    | two `#` lines                | between `=====` lines | path, `===FILE-START===`, content, `---FILE-END-----` |
 /// | `Markdown` | `# CFC Output` and a list    | fenced code block     | `## path` and a fenced code block      |
 /// | `Xml`      | attributes of `<cfc_output>` | `<directory_tree>`    | `<file path="…">`, content as CDATA   |
+///
+/// A file whose content is not embedded (see [`SkipReason`]) is still a file of the
+/// document. `Plain` and `Markdown` show a marker line in the place of the content
+/// (`[BINARY OR NON-UTF8 FILE - CONTENT SKIPPED]`); `Xml` says it in attributes.
 ///
 /// # Plain
 ///
@@ -40,7 +45,8 @@ use std::str::FromStr;
 ///   than the longest run of backticks in the content, so that no line of the content
 ///   can close it. The info string of the fence is the extension of the file if that
 ///   is made of ASCII letters, digits, `+`, `-` and `_` only (at most 16 of them),
-///   otherwise there is none.
+///   otherwise there is none. The block of a file that was skipped holds the marker
+///   and has no info string: a marker is not code of that language.
 /// - The delimiter of the code span is one backtick more than the longest run of
 ///   backticks in the path, and the path is padded with a space on either side if it
 ///   begins or ends with a backtick or a space. A line break in a path is shown as a
@@ -50,8 +56,31 @@ use std::str::FromStr;
 ///
 /// # Xml
 ///
-/// A well-formed XML 1.0 document in UTF-8 with the root element `<cfc_output>`.
+/// A well-formed XML 1.0 document in UTF-8:
 ///
+/// ```xml
+/// <?xml version="1.0" encoding="UTF-8"?>
+/// <cfc_output generated="2026-12-05T14:03:11Z" total_files="4">
+/// <directory_tree><![CDATA[project/
+/// └── 📄 main.rs
+/// ]]></directory_tree>
+/// <file path="project/main.rs"><![CDATA[fn main() {}
+/// ]]></file>
+/// <file path="project/logo.png" skipped="binary"/>
+/// <file path="project/dump.sql" skipped="too_large" size="52428800"/>
+/// <file path="project/gone.txt" skipped="unreadable" reason="No such file or directory (os error 2)"/>
+/// </cfc_output>
+/// ```
+///
+/// - The root element `<cfc_output>` has the attributes `generated` and
+///   `total_files` if the document has a header, and none otherwise. Its children
+///   are at most one `<directory_tree>` and then one `<file>` per file, in the order
+///   of the selection; each child is followed by a line feed.
+/// - `<file>` always has `path`. With content it has nothing else, and the content
+///   is its text. Without content it is empty and has `skipped`, the
+///   [name of the reason](SkipReason::name): `binary`, `too_large` (with `size`, in
+///   bytes) or `unreadable` (with `reason`, what the operating system said). A
+///   reader should take an unknown value of `skipped` as "no content".
 /// - Content (of a file, and the tree) is one CDATA section, so code stays readable.
 ///   Where the content contains `]]>`, the section is ended and a new one begun
 ///   between `]]` and `>`; a parser yields the content as it was.
@@ -181,9 +210,15 @@ pub(crate) trait Renderer: Sync {
     /// The directory tree.
     fn tree<'a>(&self, tree: &'a str) -> Part<'a>;
 
-    /// The block of one file: the path it is shown under and what is embedded for it
-    /// (its text, or a marker).
-    fn file<'a>(&self, display_path: &'a str, body: &'a str) -> Part<'a>;
+    /// The block of one file: the path it is shown under and what is embedded for
+    /// it. `body` is its text, or, if `skipped` names a reason, the marker that
+    /// stands in for it.
+    fn file<'a>(
+        &self,
+        display_path: &'a str,
+        body: &'a str,
+        skipped: Option<&SkipReason>,
+    ) -> Part<'a>;
 
     /// What the document ends with.
     fn closing(&self) -> &'static str;
@@ -315,9 +350,14 @@ mod tests {
                 ("project/src/a.rs", "no line end"),
                 ("project/a.longextension1", ""),
             ] {
-                let added = renderer.file(path, body).len() - path.len() - body.len();
+                let added = renderer.file(path, body, None).len() - path.len() - body.len();
                 assert!(added as u64 <= overhead.file, "{format}: file {added}");
             }
+            // A marker is what the estimate counts for a file that is skipped.
+            let marker = "[BINARY OR NON-UTF8 FILE - CONTENT SKIPPED]";
+            let skipped = renderer.file("project/a.png", marker, Some(&SkipReason::Binary));
+            let estimated = "project/a.png".len() + marker.len() + overhead.file as usize;
+            assert!(skipped.len() <= estimated, "{format}: skipped file");
         }
     }
 }
