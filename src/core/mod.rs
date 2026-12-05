@@ -8,6 +8,7 @@
 pub mod error;
 pub mod file_handler;
 pub mod ignore_rules;
+mod read_ahead;
 pub mod scanner;
 pub mod search;
 pub mod token_counter;
