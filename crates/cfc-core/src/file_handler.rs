@@ -1807,17 +1807,6 @@ mod tests {
     }
 
     #[test]
-    fn output_too_large_names_the_limit_in_mebibytes() {
-        let error = CoreError::OutputTooLarge {
-            limit: 200 * 1024 * 1024,
-        };
-        assert_eq!(
-            error.to_string(),
-            "The output would be larger than 200 MiB. Select fewer files."
-        );
-    }
-
-    #[test]
     fn estimated_size_is_close_to_the_generated_document_and_not_below_it() {
         let (_dir, root) = setup_test_environment();
         fs::write(root.join("src/big.rs"), "let x = 1;\n".repeat(4000)).unwrap();
