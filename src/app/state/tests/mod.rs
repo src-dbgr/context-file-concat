@@ -2,7 +2,6 @@
 
 use super::*;
 use cfc_core::FileItem;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 mod configuration;

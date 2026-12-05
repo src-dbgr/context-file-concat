@@ -80,7 +80,7 @@ async fn proactive_scan_cancellation_during_deep_scan_aborts_task() {
     scanner.set_results(vec![FileItem::default()], vec![]);
     let (has_started_deep_scan, unblock_deep_scan) = scanner.prepare_for_cancellation();
     let token = harness.state.lock().begin_scan();
-    let cancel_flag = token.cancel_flag();
+    let cancellation = token.cancellation();
 
     let proxy_clone = harness.proxy.clone();
     let task_state = harness.state.clone();
@@ -98,7 +98,7 @@ async fn proactive_scan_cancellation_during_deep_scan_aborts_task() {
         .await;
     });
     has_started_deep_scan.await.unwrap();
-    cancel_flag.store(true, Ordering::SeqCst);
+    cancellation.cancel();
     unblock_deep_scan.send(()).unwrap();
     let _ = task_handle.await;
 
@@ -120,7 +120,10 @@ async fn proactive_scan_task_handles_shallow_scan_error() {
     // Arrange
     let mut harness = TestHarness::new();
     let scanner = MockScanner::new();
-    let scan_error = CoreError::Io("Permission denied".to_string(), harness.root_path.clone());
+    let scan_error = CoreError::Io {
+        message: "Permission denied".to_string(),
+        path: harness.root_path.clone(),
+    };
 
     // Configure the mock scanner to fail the shallow scan
     *scanner.shallow_result.lock().unwrap() = Err(scan_error.clone());
@@ -165,7 +168,10 @@ async fn proactive_scan_task_handles_deep_scan_error() {
     // Arrange
     let mut harness = TestHarness::new();
     let scanner = MockScanner::new();
-    let scan_error = CoreError::Io("Disk full".to_string(), harness.root_path.clone());
+    let scan_error = CoreError::Io {
+        message: "Disk full".to_string(),
+        path: harness.root_path.clone(),
+    };
 
     // Shallow scan succeeds, deep scan fails
     let shallow_files = vec![FileItem {
@@ -240,7 +246,7 @@ async fn proactive_scan_task_cancels_between_phases() {
     *scanner.deep_result.lock().unwrap() = Ok((vec![], HashSet::new()));
 
     let token = harness.state.lock().begin_scan();
-    let cancel_flag = token.cancel_flag();
+    let cancellation = token.cancellation();
     let proxy_clone = harness.proxy.clone();
     let state_clone = harness.state.clone();
     let path_clone = harness.root_path.clone();
@@ -264,7 +270,7 @@ async fn proactive_scan_task_cancels_between_phases() {
         .expect("Mock scanner should signal that shallow scan finished");
 
     // 2. Now that the task is paused, set the cancellation flag.
-    cancel_flag.store(true, Ordering::SeqCst);
+    cancellation.cancel();
 
     // 3. Unblock the task, which will now immediately see the cancel flag and exit.
     allow_deep_scan_to_proceed.send(()).unwrap();

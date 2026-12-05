@@ -88,7 +88,10 @@ async fn generation_task_io_error_sends_error_event_and_resets_state() {
     // Arrange
     let mut harness = TestHarness::new();
     let generator = MockContentGenerator::new();
-    let io_error = CoreError::Io("File not found".to_string(), PathBuf::from("a/b/c.txt"));
+    let io_error = CoreError::Io {
+        message: "File not found".to_string(),
+        path: PathBuf::from("a/b/c.txt"),
+    };
     generator.set_result(Err(io_error));
     let token = harness.state.lock().begin_generation();
 
@@ -167,7 +170,10 @@ async fn generation_task_handles_generator_error() {
     // Arrange
     let mut harness = TestHarness::new();
     let generator = MockContentGenerator::new();
-    let gen_error = CoreError::Io("Failed to read file".to_string(), PathBuf::from("test.txt"));
+    let gen_error = CoreError::Io {
+        message: "Failed to read file".to_string(),
+        path: PathBuf::from("test.txt"),
+    };
     generator.set_result(Err(gen_error.clone()));
     let tokenizer = MockTokenizer { token_count: 0 };
     let token = harness.state.lock().begin_generation();
@@ -521,9 +527,9 @@ async fn generation_cancelled_during_the_token_count_shows_nothing() {
 #[tokio::test]
 async fn real_tokenizer_counts_shared_text_and_stops_when_cancelled() {
     let text = Arc::new("hello world\n".repeat(1000));
-    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancellation = CancellationToken::new();
     let tokenizer = RealTokenizer {
-        cancel_flag: cancel_flag.clone(),
+        cancellation: cancellation.clone(),
     };
 
     // "hello", " world" and the line end, a thousand times.
@@ -531,7 +537,7 @@ async fn real_tokenizer_counts_shared_text_and_stops_when_cancelled() {
     // The text was borrowed for the count, not kept.
     assert_eq!(Arc::strong_count(&text), 1);
 
-    cancel_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    cancellation.cancel();
     assert_eq!(tokenizer.count_tokens(text).await, None);
 }
 
@@ -579,7 +585,7 @@ async fn generation_task_with_real_generator_cancels_gracefully() {
     let outcome = Arc::new(Mutex::new(None));
     let generator = OutcomeRecorder {
         inner: RealContentGenerator {
-            cancel_flag: token.cancel_flag(),
+            cancellation: token.cancellation(),
             max_file_size: DEFAULT_MAX_FILE_SIZE,
             max_output_size: MAX_OUTPUT_SIZE,
             expected_output_size: 0,
@@ -633,7 +639,7 @@ async fn real_generator_applies_its_file_size_limit() {
     let file_path = harness.root_path.join("file.txt");
     std::fs::write(&file_path, "123456").unwrap();
     let generator = RealContentGenerator {
-        cancel_flag: Arc::new(AtomicBool::new(false)),
+        cancellation: CancellationToken::new(),
         max_file_size: 5,
         max_output_size: MAX_OUTPUT_SIZE,
         expected_output_size: 0,

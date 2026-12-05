@@ -6,10 +6,9 @@ use crate::app::tracked::Tracked;
 use crate::app::tree_index::{IndexedList, TreeIndex, TreeIndexCache};
 use crate::app::view_model::TreeViewState;
 use crate::config::{AppConfig, ConfigSnapshot, ConfigStore};
-use cfc_core::{is_blank, FileItem, FileNameMatcher, ScanProgress};
+use cfc_core::{is_blank, CancellationToken, FileItem, FileNameMatcher, ScanProgress};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::task::JoinHandle;
 
@@ -17,16 +16,16 @@ use tokio::task::JoinHandle;
 #[derive(Debug, Clone)]
 struct RunTicket {
     id: u64,
-    cancel_flag: Arc<AtomicBool>,
+    cancellation: CancellationToken,
 }
 
 impl RunTicket {
-    fn cancel_flag(&self) -> Arc<AtomicBool> {
-        self.cancel_flag.clone()
+    fn cancellation(&self) -> CancellationToken {
+        self.cancellation.clone()
     }
 
     fn is_cancelled(&self) -> bool {
-        self.cancel_flag.load(Ordering::SeqCst)
+        self.cancellation.is_cancelled()
     }
 }
 
@@ -56,7 +55,7 @@ impl RunSlot {
         self.last_id += 1;
         let ticket = RunTicket {
             id: self.last_id,
-            cancel_flag: Arc::new(AtomicBool::new(false)),
+            cancellation: CancellationToken::new(),
         };
         self.active = Some(ActiveRun {
             ticket: ticket.clone(),
@@ -94,13 +93,13 @@ impl RunSlot {
         true
     }
 
-    /// Stops the active run: raises its cancellation flag and aborts its task.
+    /// Stops the active run: cancels its cancellation token and aborts its task.
     /// Returns `false` if there was no active run.
     fn cancel(&mut self) -> bool {
         let Some(run) = self.active.take() else {
             return false;
         };
-        run.ticket.cancel_flag.store(true, Ordering::SeqCst);
+        run.ticket.cancellation.cancel();
         if let Some(task) = run.task {
             task.abort();
         }
@@ -123,9 +122,9 @@ impl RunSlot {
 pub struct ScanToken(RunTicket);
 
 impl ScanToken {
-    /// The cancellation flag owned by this scan, to be handed to the scanner.
-    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
-        self.0.cancel_flag()
+    /// The cancellation token owned by this scan, to be handed to the scanner.
+    pub fn cancellation(&self) -> CancellationToken {
+        self.0.cancellation()
     }
 
     /// `true` once this scan has been cancelled or superseded by a newer scan.
@@ -143,9 +142,9 @@ impl ScanToken {
 pub struct GenerationToken(RunTicket);
 
 impl GenerationToken {
-    /// The cancellation flag owned by this generation, to be handed to the generator.
-    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
-        self.0.cancel_flag()
+    /// The cancellation token owned by this generation, to be handed to the generator.
+    pub fn cancellation(&self) -> CancellationToken {
+        self.0.cancellation()
     }
 
     /// `true` once this generation has been cancelled or superseded by a newer one.
@@ -209,10 +208,10 @@ impl std::fmt::Debug for GeneratedDocument {
 pub struct ContentSearchToken(RunTicket);
 
 impl ContentSearchToken {
-    /// The cancellation flag owned by this search, to be handed to the searcher so that
+    /// The cancellation token owned by this search, to be handed to the searcher so that
     /// it stops reading files nobody is waiting for any more.
-    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
-        self.0.cancel_flag()
+    pub fn cancellation(&self) -> CancellationToken {
+        self.0.cancellation()
     }
 
     /// `true` once this search has been superseded by a newer one or cleared.
@@ -269,24 +268,24 @@ fn no_scan_progress() -> ScanProgress {
 /// Handed out by [`AppState::begin_lazy_load`]. The token goes stale as soon as the file
 /// list is replaced wholesale (new scan, directory reset) or the rules deciding what
 /// belongs into it change (ignore patterns applied). From then on the lazy load is told
-/// to stop via its cancellation flag, and whatever it still produces must be discarded
+/// to stop via its cancellation token, and whatever it still produces must be discarded
 /// instead of being merged into a list it was not computed for.
 #[derive(Debug, Clone)]
 pub struct LazyLoadToken {
     file_list_generation: u64,
-    cancel_flag: Arc<AtomicBool>,
+    cancellation: CancellationToken,
 }
 
 impl LazyLoadToken {
-    /// The cancellation flag of this lazy load, to be handed to the scanner.
-    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
-        self.cancel_flag.clone()
+    /// The cancellation token of this lazy load, to be handed to the scanner.
+    pub fn cancellation(&self) -> CancellationToken {
+        self.cancellation.clone()
     }
 
     /// `true` once the file list this lazy load was started for has been replaced.
     #[cfg(test)]
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.cancel_flag.load(Ordering::SeqCst)
+        self.cancellation.is_cancelled()
     }
 }
 
@@ -504,9 +503,9 @@ pub struct AppState {
     /// directory is reset) or pruned by new ignore patterns. Lets background tasks detect
     /// that their results are outdated.
     file_list_generation: u64,
-    /// Shared by all lazy loads started for the current file list; raised when that list
+    /// Shared by all lazy loads started for the current file list; cancelled when that list
     /// is replaced, so that those loads stop instead of scanning for nothing.
-    lazy_load_cancel_flag: Arc<AtomicBool>,
+    lazy_load_cancellation: CancellationToken,
     /// The directory scan that is currently in progress, if any.
     scan: RunSlot,
     /// Set while the walk of the current scan fills the file list, see
@@ -583,7 +582,7 @@ impl AppState {
             is_fully_scanned: false,
             patterns_need_rescan: false,
             file_list_generation: 0,
-            lazy_load_cancel_flag: Arc::new(AtomicBool::new(false)),
+            lazy_load_cancellation: CancellationToken::new(),
             scan: RunSlot::default(),
             ahead_of_walk: None,
             levels_before_walk: None,
@@ -607,8 +606,8 @@ impl AppState {
 
     /// Starts a new scan run and returns the token identifying it.
     ///
-    /// Any scan that is still active is superseded: its task is aborted, its cancellation
-    /// flag is raised and its token becomes stale. The returned token is the only key
+    /// Any scan that is still active is superseded: its task is aborted, its work is
+    /// cancelled and its token becomes stale. The returned token is the only key
     /// that allows a scan task to modify the scanning state from now on. Because the scan
     /// is going to replace the file list, pending lazy loads are cancelled as well.
     pub fn begin_scan(&mut self) -> ScanToken {
@@ -781,7 +780,7 @@ impl AppState {
     pub fn begin_lazy_load(&self) -> LazyLoadToken {
         LazyLoadToken {
             file_list_generation: self.file_list_generation,
-            cancel_flag: self.lazy_load_cancel_flag.clone(),
+            cancellation: self.lazy_load_cancellation.clone(),
         }
     }
 
@@ -795,11 +794,9 @@ impl AppState {
     /// lazy loads started for it go stale and are told to stop.
     fn invalidate_file_list(&mut self) {
         self.file_list_generation += 1;
-        let obsolete_flag = std::mem::replace(
-            &mut self.lazy_load_cancel_flag,
-            Arc::new(AtomicBool::new(false)),
-        );
-        obsolete_flag.store(true, Ordering::SeqCst);
+        let obsolete =
+            std::mem::replace(&mut self.lazy_load_cancellation, CancellationToken::new());
+        obsolete.cancel();
     }
 
     /// `true` if the concatenated output is currently being generated.
@@ -810,7 +807,7 @@ impl AppState {
     /// Starts a new generation run and returns the token identifying it.
     ///
     /// A generation that is still active is superseded: its task is aborted, its
-    /// cancellation flag is raised and its token becomes stale.
+    /// work is cancelled and its token becomes stale.
     pub fn begin_generation(&mut self) -> GenerationToken {
         GenerationToken(self.generation.begin())
     }

@@ -398,7 +398,7 @@ async fn perf_scan_of_a_large_tree() {
     async fn run<S: Scanner + 'static>(
         label: &str,
         root: &Path,
-        make: impl Fn(Arc<AtomicBool>) -> S,
+        make: impl Fn(CancellationToken) -> S,
     ) {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let proxy = TestEventProxy::new(tx);
@@ -406,7 +406,7 @@ async fn perf_scan_of_a_large_tree() {
         app_state.current_path = root.to_string_lossy().to_string();
         let state = SharedState::new(app_state);
         let token = state.lock().begin_scan();
-        let scanner = make(token.cancel_flag());
+        let scanner = make(token.cancellation());
         let started = std::time::Instant::now();
         let task = tokio::spawn(proactive_scan_task(
             proxy,
@@ -441,10 +441,10 @@ async fn perf_scan_of_a_large_tree() {
     }
 
     let root = PathBuf::from(std::env::var("CFC_PERF_TREE").expect("CFC_PERF_TREE"));
-    let real = |cancel_flag| RealScanner {
+    let real = |cancellation| RealScanner {
         ignore_patterns: HashSet::new(),
         max_file_size: DEFAULT_MAX_FILE_SIZE,
-        cancel_flag,
+        cancellation,
     };
     for round in 0..3 {
         run(&format!("[{round}] at the end "), &root, |flag| {

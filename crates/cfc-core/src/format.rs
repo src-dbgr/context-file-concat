@@ -1,0 +1,323 @@
+//! The layouts of an output document.
+//!
+//! A document is made of the same parts in every layout: an opening (with the header,
+//! if it has one), the directory tree (if it has one), one block per file, and a
+//! closing. What the parts look like is the business of a [`Renderer`], one per
+//! [`Format`]; the generation (`file_handler`) decides which parts there are, in which
+//! order, and where the document ends, and knows no layout.
+//!
+//! A new layout is a renderer in a module of its own below this one, a new variant
+//! of [`Format`], and the two lines that make it known ([`Format::ALL`],
+//! [`Format::renderer`]). Nothing else changes: neither the generation nor the other
+//! layouts.
+
+mod markdown;
+mod plain;
+mod xml;
+
+use std::borrow::Cow;
+use std::fmt;
+use std::str::FromStr;
+
+/// The layout of an output document.
+///
+/// | Format     | Header                       | Tree                  | File                                  |
+/// | ---------- | ---------------------------- | --------------------- | ------------------------------------- |
+/// | `Plain`    | two `#` lines                | between `=====` lines | path, `===FILE-START===`, content, `---FILE-END-----` |
+/// | `Markdown` | `# CFC Output` and a list    | fenced code block     | `## path` and a fenced code block      |
+/// | `Xml`      | attributes of `<cfc_output>` | `<directory_tree>`    | `<file path="…">`, content as CDATA   |
+///
+/// # Plain
+///
+/// The layout of the desktop application, and the default. Content is embedded as it
+/// is; nothing is escaped, so a file that contains the line `---FILE-END-----` looks
+/// like the end of its block.
+///
+/// # Markdown
+///
+/// - A file is a level 2 heading with its path as a code span, followed by a fenced
+///   code block with its content. The fence is made of backticks: three, or one more
+///   than the longest run of backticks in the content, so that no line of the content
+///   can close it. The info string of the fence is the extension of the file if that
+///   is made of ASCII letters, digits, `+`, `-` and `_` only (at most 16 of them),
+///   otherwise there is none.
+/// - The delimiter of the code span is one backtick more than the longest run of
+///   backticks in the path, and the path is padded with a space on either side if it
+///   begins or ends with a backtick or a space. A line break in a path is shown as a
+///   space (a heading is one line).
+/// - The tree is a fenced code block below the heading `## Directory tree`, fenced by
+///   the same rule.
+///
+/// # Xml
+///
+/// A well-formed XML 1.0 document in UTF-8 with the root element `<cfc_output>`.
+///
+/// - Content (of a file, and the tree) is one CDATA section, so code stays readable.
+///   Where the content contains `]]>`, the section is ended and a new one begun
+///   between `]]` and `>`; a parser yields the content as it was.
+/// - A path is an attribute value: `&`, `<`, `>` and `"` are escaped as entities, tab
+///   and line breaks as character references.
+/// - Characters XML 1.0 cannot hold at all (control characters other than tab, line
+///   feed and carriage return; U+FFFE and U+FFFF) are replaced by U+FFFD. A parser
+///   normalizes line ends in content (`\r\n` and `\r` become `\n`), as XML demands.
+///
+/// More formats may follow: match with a wildcard arm. There is no JSON format; a
+/// caller that wants structured output serializes the report of a run (feature
+/// `serde`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "lowercase")
+)]
+pub enum Format {
+    /// Plain text with marker lines.
+    #[default]
+    Plain,
+    /// Markdown with fenced code blocks.
+    Markdown,
+    /// XML with CDATA sections.
+    Xml,
+}
+
+impl Format {
+    /// Every format, in the order of their declaration.
+    pub const ALL: &'static [Format] = &[Format::Plain, Format::Markdown, Format::Xml];
+
+    /// The name of the format: `plain`, `markdown` or `xml`. It is what
+    /// [`FromStr`] reads and what the feature `serde` writes.
+    pub fn name(self) -> &'static str {
+        self.renderer().name()
+    }
+
+    /// The extension a file with a document of this format usually has, without the
+    /// dot: `txt`, `md` or `xml`.
+    pub fn file_extension(self) -> &'static str {
+        self.renderer().file_extension()
+    }
+
+    /// What lays out a document of this format.
+    pub(crate) fn renderer(self) -> &'static dyn Renderer {
+        match self {
+            Format::Plain => &plain::Plain,
+            Format::Markdown => &markdown::Markdown,
+            Format::Xml => &xml::Xml,
+        }
+    }
+}
+
+impl fmt::Display for Format {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// A text that names no [`Format`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownFormat(String);
+
+impl fmt::Display for UnknownFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "unknown format `{}`, expected one of:", self.0)?;
+        for format in Format::ALL {
+            write!(f, " {format}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for UnknownFormat {}
+
+/// Reads a format from its [name](Format::name), in any ASCII case; `md` and `txt`
+/// are understood as well.
+impl FromStr for Format {
+    type Err = UnknownFormat;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Format::ALL
+            .iter()
+            .copied()
+            .find(|format| {
+                text.eq_ignore_ascii_case(format.name())
+                    || text.eq_ignore_ascii_case(format.file_extension())
+            })
+            .ok_or_else(|| UnknownFormat(text.to_string()))
+    }
+}
+
+/// What the header of a document says.
+pub(crate) struct Summary<'a> {
+    /// When the document was generated, as it is shown.
+    pub generated_at: &'a str,
+    /// The number of entries in the selection.
+    pub total_files: usize,
+}
+
+/// What a layout adds to the content, in bytes, for the estimate of the size of a
+/// document (`FileHandler::estimate_output_size`). On the high side for content
+/// that needs no escaping.
+pub(crate) struct Overhead {
+    /// The opening with a header, and the closing.
+    pub frame: u64,
+    /// Around the tree.
+    pub tree: u64,
+    /// Around the path and the content of a file, including the line end a content
+    /// without one gets.
+    pub file: u64,
+}
+
+/// Lays out the parts of a document in one format. Pure: no IO, no state.
+pub(crate) trait Renderer: Sync {
+    /// See [`Format::name`]: lower case, the name of the variant.
+    fn name(&self) -> &'static str;
+
+    /// See [`Format::file_extension`].
+    fn file_extension(&self) -> &'static str;
+
+    /// What the document begins with. Without `summary` it has no header.
+    fn opening(&self, summary: Option<&Summary<'_>>) -> String;
+
+    /// The directory tree.
+    fn tree<'a>(&self, tree: &'a str) -> Part<'a>;
+
+    /// The block of one file: the path it is shown under and what is embedded for it
+    /// (its text, or a marker).
+    fn file<'a>(&self, display_path: &'a str, body: &'a str) -> Part<'a>;
+
+    /// What the document ends with.
+    fn closing(&self) -> &'static str;
+
+    /// See [`Overhead`].
+    fn overhead(&self) -> Overhead;
+}
+
+/// A part of a document as a renderer has laid it out: pieces of text that follow
+/// each other. The pieces borrow what needs no change (the content of a file, above
+/// all), so laying a part out does not copy it, and its length is known before
+/// anything is written.
+pub(crate) struct Part<'a> {
+    pieces: [Cow<'a, str>; Part::MAX_PIECES],
+    used: usize,
+}
+
+impl<'a> Part<'a> {
+    /// The most pieces a part is made of.
+    const MAX_PIECES: usize = 5;
+
+    pub fn new() -> Self {
+        Self {
+            pieces: Default::default(),
+            used: 0,
+        }
+    }
+
+    /// Adds a piece. A part has room for [`Self::MAX_PIECES`] of them.
+    pub fn with(mut self, piece: impl Into<Cow<'a, str>>) -> Self {
+        self.pieces[self.used] = piece.into();
+        self.used += 1;
+        self
+    }
+
+    /// The pieces, in order.
+    pub fn pieces(&self) -> impl Iterator<Item = &str> {
+        self.pieces[..self.used].iter().map(|piece| &**piece)
+    }
+
+    /// The length of the part, in bytes.
+    pub fn len(&self) -> usize {
+        self.pieces().map(str::len).sum()
+    }
+
+    /// The part as one text.
+    #[cfg(test)]
+    pub fn text(&self) -> String {
+        self.pieces().collect()
+    }
+}
+
+/// The line end that `text` lacks: every block of content ends with one.
+fn missing_line_end(text: &str) -> &'static str {
+    if text.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_format_is_read_from_its_name_and_written_as_it() {
+        for &format in Format::ALL {
+            assert_eq!(format.to_string().parse(), Ok(format));
+            assert_eq!(format.name().to_uppercase().parse(), Ok(format));
+            assert_eq!(format.file_extension().parse(), Ok(format));
+        }
+        assert_eq!("md".parse(), Ok(Format::Markdown));
+        assert_eq!(Format::default(), Format::Plain);
+        let names: Vec<&str> = Format::ALL.iter().map(|format| format.name()).collect();
+        assert_eq!(names, ["plain", "markdown", "xml"]);
+    }
+
+    /// The name a format is serialized as is the name it has everywhere else.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn a_format_is_serialized_as_its_name() {
+        for &format in Format::ALL {
+            let json = serde_json::to_value(format).unwrap();
+            assert_eq!(json, serde_json::json!(format.name()));
+            assert_eq!(serde_json::from_value::<Format>(json).unwrap(), format);
+        }
+    }
+
+    #[test]
+    fn an_unknown_format_is_refused_with_the_names_of_the_known_ones() {
+        let error = "json".parse::<Format>().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unknown format `json`, expected one of: plain markdown xml"
+        );
+    }
+
+    #[test]
+    fn a_part_is_as_long_as_its_pieces() {
+        let owned = String::from("owned");
+        let part = Part::new().with("a").with(owned).with("").with("bc");
+        assert_eq!(part.text(), "aownedbc");
+        assert_eq!(part.len(), 8);
+        assert_eq!(Part::new().len(), 0);
+    }
+
+    /// Every renderer: the overhead it announces covers what it adds to content that
+    /// needs no escaping.
+    #[test]
+    fn the_overhead_of_a_format_is_not_below_what_it_adds() {
+        for &format in Format::ALL {
+            let renderer = format.renderer();
+            let overhead = renderer.overhead();
+
+            let summary = Summary {
+                generated_at: "2026-12-05T12:00:00Z",
+                total_files: 1_234_567,
+            };
+            let frame = renderer.opening(Some(&summary)).len() + renderer.closing().len();
+            assert!(frame as u64 <= overhead.frame, "{format}: frame {frame}");
+
+            let tree = "project/\n└── 📄 a.rs\n";
+            let added = renderer.tree(tree).len() - tree.len();
+            assert!(added as u64 <= overhead.tree, "{format}: tree {added}");
+
+            for (path, body) in [
+                ("project/src/a.rs", "fn a() {}\n"),
+                ("project/src/a.rs", "no line end"),
+                ("project/a.longextension1", ""),
+            ] {
+                let added = renderer.file(path, body).len() - path.len() - body.len();
+                assert!(added as u64 <= overhead.file, "{format}: file {added}");
+            }
+        }
+    }
+}
