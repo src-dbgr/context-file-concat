@@ -1,27 +1,31 @@
 //! Counts the tokens of a text.
 //!
-//! The count is the one of the `cl100k_base` encoding, special tokens included. The
-//! encoder is built once per process (building it takes longer than encoding a small
-//! document) and the text is only borrowed.
+//! The count is the one of the `cl100k_base` encoding, special tokens included (see
+//! [`cl100k`], which knows the encoding; this module shares the work out). The
+//! encoder is built once per process and the text is only borrowed.
 //!
 //! A long text is counted in pieces, on several threads. This changes nothing about
-//! the result (see [`pieces`]), but it is what makes the count cancellable: the
-//! cancellation flag is looked at between two pieces, so a count nobody waits for any
-//! more ends after about a megabyte instead of running through the whole text.
+//! the result (see [`pieces`]). The count is cancellable: the cancellation flag is
+//! looked at before every piece and many times within one, so a count nobody waits
+//! for any more ends within milliseconds instead of running through the whole text.
+
+mod cl100k;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use tiktoken_rs::cl100k_base_singleton;
 
-/// About how much text is counted between two looks at the cancellation flag.
+/// About how much text a thread takes at a time. Small enough that the threads end
+/// together, large enough that sharing the work out costs nothing.
 const PIECE_SIZE: usize = 1024 * 1024;
 
 /// The most threads a count uses.
 ///
-/// The encoder allocates per word, so the threads share the allocator and the count
-/// does not scale with the cores: measured for 50 MB of source code (on 12
-/// performance cores), 1 thread takes 2.5 s, 2 take 1.6 s, 4 take 1.0 s, 6 take 0.8 s
-/// and 8 take 1.0 s again. Four threads get most of what there is to get.
-const MAX_WORKERS: usize = 4;
+/// The threads share nothing but the text, so the count scales with them: measured
+/// for 330 MB of source code (on 12 performance and 4 efficiency cores), 1 thread
+/// takes 4.0 s, 2 take 2.2 s, 4 take 1.0 s, 8 take 0.55 s and 16 take 0.4 s. Beyond
+/// eight threads there is little left to gain, a count of that size is the rare
+/// case, and what the count takes is missing elsewhere: the application reads files
+/// and searches on all cores as well.
+const MAX_WORKERS: usize = 8;
 
 /// How many threads a count uses on a machine with `cores` cores: half of them, so
 /// that the rest of the application keeps running, and at most [`MAX_WORKERS`].
@@ -29,39 +33,60 @@ fn workers_for(cores: usize) -> usize {
     (cores / 2).clamp(1, MAX_WORKERS)
 }
 
+/// Builds the encoder, which the first count would otherwise wait for (about 0.2 s).
+/// Blocks for that time; has nothing to do once the encoder exists.
+pub fn prepare() {
+    cl100k::prepare();
+}
+
 /// Counts the tokens of `text`.
 ///
 /// Returns `None` if `cancel_flag` was raised before the count was complete. Blocks
-/// for the time the count takes (roughly 50 ms per megabyte on one thread), so it
+/// for the time the count takes (roughly 10 ms per megabyte on one thread), so it
 /// must not be called on the async runtime.
 pub fn count_tokens(text: &str, cancel_flag: &AtomicBool) -> Option<usize> {
-    let encoder = cl100k_base_singleton();
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     count_pieces(
         &pieces(text, PIECE_SIZE),
         workers_for(cores),
         cancel_flag,
-        |piece| encoder.encode_with_special_tokens(piece).len(),
+        || {
+            let mut counter = cl100k::Counter::new();
+            move |piece: &str| counter.count(piece, || cancel_flag.load(Ordering::SeqCst))
+        },
     )
 }
 
-/// Adds up `count` over `pieces` on up to `workers` threads, or returns `None` once
-/// `cancel_flag` is raised. Each thread looks at the flag before it takes a piece.
-fn count_pieces(
+/// Adds up the counts of `pieces` on up to `workers` threads, or returns `None` once
+/// `cancel_flag` is raised.
+///
+/// Each thread counts with a counter of its own, made by `new_counter`. It looks at
+/// the flag before it takes a piece; a counter that notices the cancellation within
+/// a piece returns `None` for it.
+fn count_pieces<C>(
     pieces: &[&str],
     workers: usize,
     cancel_flag: &AtomicBool,
-    count: impl Fn(&str) -> usize + Sync,
-) -> Option<usize> {
+    new_counter: impl Fn() -> C + Sync,
+) -> Option<usize>
+where
+    C: FnMut(&str) -> Option<usize>,
+{
     let next = AtomicUsize::new(0);
     let total = AtomicUsize::new(0);
+    let incomplete = AtomicBool::new(false);
     let work = || {
+        let mut count = new_counter();
         while !cancel_flag.load(Ordering::SeqCst) {
             let Some(piece) = pieces.get(next.fetch_add(1, Ordering::SeqCst)) else {
+                return;
+            };
+            let Some(tokens) = count(piece) else {
                 break;
             };
-            total.fetch_add(count(piece), Ordering::SeqCst);
+            total.fetch_add(tokens, Ordering::SeqCst);
         }
+        incomplete.store(true, Ordering::SeqCst);
     };
 
     let helpers = workers.min(pieces.len()).saturating_sub(1);
@@ -76,7 +101,8 @@ fn count_pieces(
         });
     }
 
-    (!cancel_flag.load(Ordering::SeqCst)).then(|| total.into_inner())
+    let complete = !incomplete.into_inner() && !cancel_flag.load(Ordering::SeqCst);
+    complete.then(|| total.into_inner())
 }
 
 /// Splits `text` into consecutive pieces of about `piece_size` bytes whose token
@@ -91,9 +117,9 @@ fn count_pieces(
 /// `piece_size` bytes; a text without one (a single long line) stays in one piece.
 ///
 /// A line is therefore never divided, however long it is: a line of 20 MiB is one
-/// piece, counted by one thread in about a second, and not cancellable meanwhile.
-/// Cutting inside a line would need the places where the encoding ends a word there,
-/// which only the encoding itself can tell.
+/// piece, counted by one thread (in about 0.25 s, and cancellable like any other
+/// piece). Cutting inside a line would need the places where the encoding ends a word
+/// there, which only the encoding itself can tell, by going through the line.
 fn pieces(text: &str, piece_size: usize) -> Vec<&str> {
     let mut pieces = Vec::with_capacity(text.len() / piece_size.max(1) + 1);
     let mut rest = text;
@@ -134,15 +160,32 @@ fn split_point(text: &str, from: usize) -> Option<usize> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use tiktoken_rs::cl100k_base_singleton;
 
+    /// The reference: the count of `tiktoken` for the text as a whole.
     fn count_whole(text: &str) -> usize {
         cl100k_base_singleton()
             .encode_with_special_tokens(text)
             .len()
     }
 
+    /// The count of the reference for the pieces of the text, which shows that the
+    /// text may be cut where it is cut, whatever counts the pieces.
     fn count_in_pieces(text: &str, piece_size: usize) -> usize {
         pieces(text, piece_size).into_iter().map(count_whole).sum()
+    }
+
+    /// What [`count_tokens`] does, with pieces of `piece_size`.
+    fn count_tokens_in_pieces(text: &str, piece_size: usize, workers: usize) -> Option<usize> {
+        count_pieces(
+            &pieces(text, piece_size),
+            workers,
+            &AtomicBool::new(false),
+            || {
+                let mut counter = cl100k::Counter::new();
+                move |piece: &str| counter.count(piece, || false)
+            },
+        )
     }
 
     #[test]
@@ -179,6 +222,13 @@ mod tests {
         let whole = count_whole(&text);
         assert_eq!(count_in_pieces(&text, 64 * 1024), whole);
         assert_eq!(count_tokens(&text, &AtomicBool::new(false)), Some(whole));
+        for workers in [1, 3, 8] {
+            assert_eq!(
+                count_tokens_in_pieces(&text, 64 * 1024, workers),
+                Some(whole),
+                "{workers} threads"
+            );
+        }
     }
 
     #[test]
@@ -225,7 +275,10 @@ mod tests {
             let text = parts.concat();
             let cut = pieces(&text, piece_size);
             prop_assert_eq!(cut.concat(), text.clone());
-            prop_assert_eq!(count_in_pieces(&text, piece_size), count_whole(&text));
+            let whole = count_whole(&text);
+            prop_assert_eq!(count_in_pieces(&text, piece_size), whole);
+            prop_assert_eq!(count_tokens_in_pieces(&text, piece_size, 2), Some(whole));
+            prop_assert_eq!(count_tokens(&text, &AtomicBool::new(false)), Some(whole));
         }
     }
 
@@ -235,9 +288,11 @@ mod tests {
         let counted = AtomicUsize::new(0);
         let pieces = ["a\n"; 100];
 
-        let result = count_pieces(&pieces, 4, &cancelled, |_| {
-            counted.fetch_add(1, Ordering::SeqCst);
-            1
+        let result = count_pieces(&pieces, 4, &cancelled, || {
+            |_: &str| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Some(1)
+            }
         });
 
         assert_eq!(result, None);
@@ -253,11 +308,13 @@ mod tests {
             let pieces = ["a\n"; 1000];
 
             // The third piece is the one during which the count is cancelled.
-            let result = count_pieces(&pieces, workers, &cancel_flag, |_| {
-                if counted.fetch_add(1, Ordering::SeqCst) == 2 {
-                    cancel_flag.store(true, Ordering::SeqCst);
+            let result = count_pieces(&pieces, workers, &cancel_flag, || {
+                |_: &str| {
+                    if counted.fetch_add(1, Ordering::SeqCst) == 2 {
+                        cancel_flag.store(true, Ordering::SeqCst);
+                    }
+                    Some(1)
                 }
-                1
             });
 
             assert_eq!(result, None);
@@ -277,6 +334,7 @@ mod tests {
         assert_eq!(workers_for(2), 1);
         assert_eq!(workers_for(4), 2);
         assert_eq!(workers_for(8), 4);
+        assert_eq!(workers_for(16), 8);
         assert_eq!(workers_for(64), MAX_WORKERS);
     }
 
@@ -284,14 +342,68 @@ mod tests {
     fn pieces_are_counted_once_each_by_any_number_of_threads() {
         let pieces: Vec<&str> = (0..257).map(|_| "piece\n").collect();
         for workers in [0, 1, 2, 8, 1000] {
-            let result = count_pieces(&pieces, workers, &AtomicBool::new(false), |piece| {
-                piece.len()
+            let result = count_pieces(&pieces, workers, &AtomicBool::new(false), || {
+                |piece: &str| Some(piece.len())
             });
             assert_eq!(result, Some(257 * 6), "{workers} threads");
         }
         assert_eq!(
-            count_pieces(&[], 8, &AtomicBool::new(false), |_| 1),
+            count_pieces(&[], 8, &AtomicBool::new(false), || |_: &str| Some(1)),
             Some(0)
         );
+    }
+
+    #[test]
+    fn every_thread_counts_with_a_counter_of_its_own() {
+        let pieces = ["a\n"; 1000];
+        let counters = AtomicUsize::new(0);
+
+        let result = count_pieces(&pieces, 4, &AtomicBool::new(false), || {
+            counters.fetch_add(1, Ordering::SeqCst);
+            |_: &str| Some(1)
+        });
+
+        assert_eq!(result, Some(1000));
+        assert_eq!(counters.into_inner(), 4);
+    }
+
+    #[test]
+    fn a_piece_whose_count_was_cancelled_leaves_no_result() {
+        for workers in [1, 4] {
+            let pieces = ["a\n"; 100];
+            let counted = AtomicUsize::new(0);
+
+            // The third piece is the one whose counter notices the cancellation.
+            let result = count_pieces(&pieces, workers, &AtomicBool::new(false), || {
+                |_: &str| (counted.fetch_add(1, Ordering::SeqCst) != 2).then_some(1)
+            });
+
+            assert_eq!(result, None, "{workers} threads");
+        }
+    }
+
+    #[test]
+    fn a_count_is_cancelled_within_a_piece() {
+        // One line, so one piece, however long it is.
+        let line = "word ".repeat(1024 * 1024);
+        assert_eq!(pieces(&line, PIECE_SIZE).len(), 1);
+        let cancel_flag = AtomicBool::new(false);
+        let looks = AtomicUsize::new(0);
+
+        let result = count_pieces(&pieces(&line, PIECE_SIZE), 4, &cancel_flag, || {
+            let mut counter = cl100k::Counter::new();
+            let (cancel_flag, looks) = (&cancel_flag, &looks);
+            move |piece: &str| {
+                counter.count(piece, || {
+                    // Cancelled while the piece is being counted.
+                    looks.fetch_add(1, Ordering::SeqCst);
+                    cancel_flag.store(true, Ordering::SeqCst);
+                    cancel_flag.load(Ordering::SeqCst)
+                })
+            }
+        });
+
+        assert_eq!(result, None);
+        assert_eq!(looks.into_inner(), 1);
     }
 }
