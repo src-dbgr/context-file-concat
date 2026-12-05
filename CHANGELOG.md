@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- Generation reads the selected files ahead on a few threads (bounded by files and bytes) instead of one after the other; the output is byte for byte the same. VS Code (22k files, 330 MB): 1.18 s → 0.56 s for scan and generation; Linux kernel (97k files, 1.7 GB): 5.2 s → 2.4 s (M3 Max).
+- Token counting uses a dedicated `cl100k_base` counter built on the `bpe` crate instead of `tiktoken-rs`; the count is exactly the same. VS Code output: 6.8 s → 0.5 s; Linux kernel output: 39 s → 2 s (M3 Max, up to 8 threads).
+- The core (scanning, ignore rules, search, generation, token counting, file detection) is its own crate, `cfc-core`, in a Cargo workspace; the compiler now keeps it free of the UI and the application.
+
 ## [0.4.0] - 2026-11-23
 
 ### Highlights
