@@ -733,12 +733,20 @@ test("A11y sanity on main screen (no critical issues)", async ({ page }) => {
 
   await waitForBridge(page);
   await setAppState(page, withRepo());
+  // The screen the check is about: the seeded tree is rendered, not a frame
+  // half way from the empty start screen to it.
+  await expect(page.locator(".tree .tree-item-container")).toHaveCount(5);
 
   const results = await new AxeBuilder({ page }).analyze();
-  const critical = results.violations.filter(
-    (v) => v.impact === "critical" || v.impact === "serious",
-  );
-  expect(critical.length, "Expected no CRITICAL a11y violations").toBe(0);
+  // The rule and the elements, so that a failure says what is wrong.
+  expect(
+    results.violations
+      .filter((v) => v.impact === "critical" || v.impact === "serious")
+      .map(
+        (v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`,
+      ),
+    "Expected no CRITICAL a11y violations",
+  ).toEqual([]);
 
   // With a toast on screen (its list must only own list items).
   await page.evaluate(() => {
