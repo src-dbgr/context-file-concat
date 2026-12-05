@@ -4,9 +4,9 @@
 use super::*;
 use crate::app::test_support::{TestEventProxy, TestHarness, EVENT_TIMEOUT};
 use crate::app::view_model::generate_ui_state;
-use crate::core::MAX_FILE_SIZE;
+use cfc_core::DEFAULT_MAX_FILE_SIZE;
 #[cfg(unix)] // Only the permission-based tests need it.
-use crate::utils::test_helpers::running_as_root;
+use cfc_test_support::running_as_root;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;

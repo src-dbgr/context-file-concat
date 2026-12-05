@@ -75,7 +75,7 @@ pub struct UiState {
     pub extension_filter: String,
     pub content_search_query: String,
     pub current_config_filename: Option<String>,
-    pub scan_progress: crate::core::ScanProgress,
+    pub scan_progress: cfc_core::ScanProgress,
     pub active_ignore_patterns: HashSet<String>,
     pub patterns_need_rescan: bool,
     /// The UI whose command this snapshot accounts for last (0: none yet), and
@@ -162,8 +162,8 @@ mod tests {
     use std::path::PathBuf;
 
     /// Creates a test `FileItem` with the specified path and directory flag.
-    fn create_test_file_item(path_str: &str, is_dir: bool) -> crate::core::FileItem {
-        crate::core::FileItem {
+    fn create_test_file_item(path_str: &str, is_dir: bool) -> cfc_core::FileItem {
+        cfc_core::FileItem {
             path: PathBuf::from(path_str),
             is_directory: is_dir,
             is_binary: false,

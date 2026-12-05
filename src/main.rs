@@ -1,3 +1,4 @@
+use cfc_core::token_counter;
 use context_file_concat::app;
 use context_file_concat::app::file_dialog::NativeDialogService;
 use context_file_concat::app::proxy::EventProxy;
@@ -7,7 +8,6 @@ use context_file_concat::app::window_geometry::{
     GeometryStore, Rect, SaveDebounce, GEOMETRY_SAVE_DELAY, MIN_WINDOW_SIZE,
 };
 use context_file_concat::config::{settings, AppConfig, ConfigStore};
-use context_file_concat::core::token_counter;
 use std::sync::Arc;
 use std::time::Instant;
 use tao::{

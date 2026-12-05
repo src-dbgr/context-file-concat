@@ -8,7 +8,7 @@ fn ui_state_with_tree(paths: &[PathBuf]) -> view_model::UiState {
     state.set_full_file_list(
         paths
             .iter()
-            .map(|path| crate::core::FileItem {
+            .map(|path| cfc_core::FileItem {
                 path: path.clone(),
                 parent: path.parent().map(Path::to_path_buf),
                 depth: 1,
@@ -98,7 +98,7 @@ fn every_event_becomes_one_call_with_its_arguments() {
         script(UserEvent::DragStateChanged(true)),
         "window.setDragState(true);"
     );
-    let progress = script(UserEvent::ScanProgress(crate::core::ScanProgress {
+    let progress = script(UserEvent::ScanProgress(cfc_core::ScanProgress {
         files_scanned: 4,
         large_files_skipped: 1,
         current_scanning_path: "/repo/src".to_string(),
