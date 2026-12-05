@@ -14,7 +14,7 @@ use super::lossy_path;
 use crate::app::selection::{DirectorySelection, SelectionState};
 use crate::app::state::AppState;
 use crate::app::tree_index::TreeIndex;
-use crate::core::{FileItem, FileNameMatcher};
+use cfc_core::{FileItem, FileNameMatcher};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::ops::Range;

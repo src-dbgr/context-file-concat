@@ -172,7 +172,7 @@ fn assert_pattern_hides_only(entry: Entry, others: &[Entry]) {
     let (relative, is_directory) = entry;
     let pattern = gitignore_pattern(path_of(relative).strip_prefix(root).unwrap(), is_directory)
         .unwrap_or_else(|_| panic!("{relative:?} has a pattern"));
-    let rules = crate::core::IgnoreRules::new(root, [&pattern]);
+    let rules = cfc_core::IgnoreRules::new(root, [&pattern]);
 
     assert!(
         rules.is_ignored(&path_of(relative), is_directory),

@@ -11,7 +11,7 @@
 //! selection ([`SelectedFiles`]) instead of being counted again.
 
 use crate::app::tree_index::TreeIndex;
-use crate::core::FileItem;
+use cfc_core::FileItem;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

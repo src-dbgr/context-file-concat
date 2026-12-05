@@ -1,41 +1,53 @@
-[package]
-name = "context-file-concat"
+[workspace]
+# The root package is the application; the crates below are what it is built from.
+members = [".", "crates/cfc-core", "crates/cfc-test-support"]
+# What a plain `cargo build`, `cargo test` or `cargo clippy` in the root works on: the
+# application and its core, as before the core became a crate of its own.
+default-members = [".", "crates/cfc-core"]
+resolver = "2"
+
+# What all packages of the workspace share. The bundle metadata of the application
+# (`[package.metadata.bundle]`, below) names its version itself; scripts/release.sh
+# sets both.
+[workspace.package]
 version = "0.4.0"
 edition = "2021"
 # MSRV of the dependency tree (time 0.3.47+ requires 1.88); verified by the CI job "msrv".
 rust-version = "1.88"
-description = "Context File Concatenator - Intelligently select, filter, and combine project files for LLM context"
 authors = ["src dbgr"]
 license = "MIT"
 repository = "https://github.com/src-dbgr/context-file-concat"
 homepage = "https://github.com/src-dbgr/context-file-concat"
-keywords = ["llm", "context", "files", "concatenation", "development"]
-categories = ["development-tools", "command-line-utilities"]
 
-[dependencies]
+# The one place where the version of a dependency is written down. A package names
+# what it uses (`<name>.workspace = true`) and the features it needs of it.
+[workspace.dependencies]
+cfc-core = { path = "crates/cfc-core" }
+cfc-test-support = { path = "crates/cfc-test-support" }
+
 # Web-View Architecture
 wry = "0.57"
 tao = "0.37"
 
 # Core Logic & Utilities
-tokio = { version = "1.0", features = ["full"] }
+tokio = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 anyhow = "1.0"
 ignore = "0.4"
 tracing = "0.1"
 tracing-subscriber = "0.3"
-chrono = { version = "0.4", features = ["serde"] }
+chrono = "0.4"
 rfd = "0.15"
 directories = "6.0"
 rayon = "1.10"
 thiserror = "2.0"
 # Token count: the byte pair encoding (bpe), the word splitter (regex-automata) and
 # the search for special tokens (memchr).
-# bpe is pinned: the hash factor in src/core/token_counter/cl100k.rs fits the hash of
-# this version. After an update run the tests of that module: the encoding refuses to
-# be built with a factor that no longer fits (`the_vocabulary_is_that_of_the_encoding`
-# fails first).
+# bpe is pinned: the hash factor in crates/cfc-core/src/token_counter/cl100k.rs fits
+# the hash of this version. After an update run the tests of that module: the encoding
+# refuses to be built with a factor that no longer fits
+# (`the_vocabulary_is_that_of_the_encoding` fails first).
 bpe = "=0.2.4"
 regex-automata = "0.4"
 memchr = "2.7"
@@ -43,16 +55,58 @@ rust-embed = { version = "8", features = ["compression", "include-exclude"] }
 mime_guess = "2.0"
 open = "5.3"
 
-[dev-dependencies]
+# Tests
 insta = { version = "1.43", features = ["redactions", "filters"] }
 proptest = "1.7"
 tempfile = "3.20"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 libc = "0.2"
 # The reference the token count is compared against, and the regex engine it cuts a
 # text into words with.
 tiktoken-rs = "0.12"
 fancy-regex = "0.19"
+
+[package]
+name = "context-file-concat"
+description = "Context File Concatenator - Intelligently select, filter, and combine project files for LLM context"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["llm", "context", "files", "concatenation", "development"]
+categories = ["development-tools", "command-line-utilities"]
+publish = false
+
+[dependencies]
+# The core: scanning, ignore rules, search, generation, token count. It knows nothing
+# of this package (see docs/architecture.md).
+cfc-core.workspace = true
+
+# Web-View Architecture
+wry.workspace = true
+tao.workspace = true
+
+# Application
+tokio = { workspace = true, features = ["full"] }
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+chrono = { workspace = true, features = ["serde"] }
+rfd.workspace = true
+directories.workspace = true
+rayon.workspace = true
+rust-embed.workspace = true
+mime_guess.workspace = true
+open.workspace = true
+
+[dev-dependencies]
+cfc-test-support.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
 
 # macOS-only: native menu (src/platform/macos). Same objc2 generation as tao/wry.
 [target.'cfg(target_os = "macos")'.dependencies]

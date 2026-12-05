@@ -52,7 +52,7 @@ use crate::app::state::{
     LazyLoadToken, ScanToken,
 };
 use crate::app::tree_index::{IndexedList, ListedPaths};
-use crate::core::FileItem;
+use cfc_core::FileItem;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

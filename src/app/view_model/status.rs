@@ -5,7 +5,7 @@
 //! here.
 
 use crate::app::state::{AppState, StatusNotice};
-use crate::core::ScanProgress;
+use cfc_core::ScanProgress;
 
 /// The text for a notice.
 pub(super) fn notice_text(notice: &StatusNotice) -> String {

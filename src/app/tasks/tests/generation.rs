@@ -580,7 +580,7 @@ async fn generation_task_with_real_generator_cancels_gracefully() {
     let generator = OutcomeRecorder {
         inner: RealContentGenerator {
             cancel_flag: token.cancel_flag(),
-            max_file_size: MAX_FILE_SIZE,
+            max_file_size: DEFAULT_MAX_FILE_SIZE,
             max_output_size: MAX_OUTPUT_SIZE,
             expected_output_size: 0,
         },
