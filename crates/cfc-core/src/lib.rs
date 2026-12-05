@@ -9,11 +9,63 @@
 //! returns a result or a [`CoreError`]. It knows no user interface and no
 //! application; the desktop application is one caller among possible others.
 //!
+//! # Quickstart
+//!
+//! [`Concat`] goes the whole way from a directory to the document:
+//!
+//! ```
+//! use cfc_core::{token_counter, CancellationToken, Concat, Format};
+//!
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     // A small project to work on. Any directory will do.
+//!     let project = tempfile::tempdir()?;
+//!     let root = project.path().join("project");
+//!     std::fs::create_dir_all(root.join("src"))?;
+//!     std::fs::write(root.join("src/main.rs"), "fn main() {}\n")?;
+//!     std::fs::write(root.join("notes.log"), "not wanted\n")?;
+//!     std::fs::write(root.join("logo.png"), [0x89, b'P', b'N', b'G'])?;
+//!
+//!     // `.gitignore` files are respected; `*.log` is ignored on top of them.
+//!     let output = Concat::new(&root)
+//!         .ignore(["*.log"])
+//!         .format(Format::Markdown)
+//!         .run()?;
+//!
+//!     // A heading with the path, then the content in a fenced code block.
+//!     assert!(output.document.contains("main.rs`\n\n```rs\nfn main() {}\n```"));
+//!     assert!(!output.document.contains("not wanted"));
+//!
+//!     // What the document is made of: the files in it, and those left out.
+//!     let report = &output.report;
+//!     assert_eq!(report.bytes, output.document.len() as u64);
+//!     assert_eq!(report.embedded().count(), 1);
+//!     let skipped: Vec<_> = report.skipped().collect();
+//!     assert_eq!(skipped.len(), 1);
+//!     assert!(skipped[0].path.ends_with("logo.png")); // binary: named, not embedded
+//!
+//!     // The token count is a step of its own.
+//!     let tokens = token_counter::count_tokens(&output.document, &CancellationToken::new());
+//!     assert!(tokens.is_some_and(|tokens| tokens > 0));
+//!     Ok(())
+//! }
+//! ```
+//!
+//! The same builder narrows the selection down ([`Concat::extension`],
+//! [`Concat::name_contains`], [`Concat::content_contains`]), shapes the document
+//! ([`Concat::tree`], [`Concat::relative_paths`], [`Concat::format`],
+//! [`Concat::header`]), limits it ([`Concat::max_file_size`],
+//! [`Concat::max_output_size`]) and makes the run cancellable and observable
+//! ([`Concat::cancel_with`], [`Concat::on_progress`]). Instead of returning the
+//! document, [`Concat::write_to`] streams it into any [`std::io::Write`], and
+//! [`Concat::plan`] tells which files a run would embed and how large the document
+//! would be before a single file is read.
+//!
 //! # Formats and reproducible documents
 //!
 //! A document comes in one of the layouts of [`Format`]: `Plain` (the layout of the
 //! desktop application, the default), `Markdown` or `Xml`; how each of them escapes
-//! content is specified there. There is no JSON document format.
+//! content is specified there. There is no JSON document format: for structured
+//! output, serialize the [`Report`] of a run (feature `serde`).
 //!
 //! By default a document begins with a header that names the time of its generation
 //! ([`Header::Now`]), so two runs differ in their first line. Pass
@@ -22,6 +74,10 @@
 //! project (the files are embedded in the order of their paths).
 //!
 //! # The building blocks
+//!
+//! The facade composes these and holds no logic of its own. Use them directly for
+//! what it does not offer: a selection of your own, a listing that is kept and
+//! filtered several times, a scan that delivers its results while it runs.
 //!
 //! | Step      | Types                                                                 |
 //! | --------- | --------------------------------------------------------------------- |
@@ -79,8 +135,8 @@
 //! # Blocking, cancellable, and async on request
 //!
 //! Every operation is a plain function that blocks until it is done, and the crate
-//! needs no async runtime. The long ones ([`DirectoryScanner::scan`],
-//! [`DirectoryScanner::scan_in_batches`],
+//! needs no async runtime. The long ones ([`Concat::run`],
+//! [`DirectoryScanner::scan`], [`DirectoryScanner::scan_in_batches`],
 //! [`FileHandler::generate`], [`ContentSearch::matching_paths`],
 //! [`token_counter::count_tokens`]) use threads of their own to be fast and have
 //! ended all of their work when they return. They are cancelled through a
@@ -97,7 +153,7 @@
 //! | Feature      | What it adds                                                |
 //! | ------------ | ----------------------------------------------------------- |
 //! | `tokio`      | `DirectoryScanner::scan_async`, `DirectoryScanner::scan_in_batches_async` and `FileHandler::generate_async`: the same operations as futures, run on Tokio's blocking pool. A panic of the work becomes [`CoreError::WorkerFailed`], and a future that is dropped cancels its work, as if its token had been cancelled. |
-//! | `serde`      | `Serialize` and `Deserialize` for the values a caller passes on: [`SkipReason`], [`Format`], [`FileItem`], [`ScanProgress`]. |
+//! | `serde`      | `Serialize` and `Deserialize` for the values a caller passes on: [`Report`], [`ReportedFile`], [`SkipReason`], [`Format`], [`FileItem`], [`ScanProgress`]. |
 //! | `local-time` | `Header::local_now`: the header with the local time, as the desktop application shows it. Without it the crate knows UTC only. |
 //!
 //! Without features the crate depends on neither Tokio nor chrono, and on serde not
@@ -115,6 +171,7 @@
 #![warn(missing_docs)]
 
 mod cancellation;
+mod concat;
 mod error;
 pub mod file_detection;
 mod file_handler;
@@ -161,6 +218,7 @@ pub struct FileItem {
 // The public vocabulary of the core. The modules behind it are private, so that
 // callers do not depend on its file layout and every item has one path.
 pub use cancellation::CancellationToken;
+pub use concat::{Concat, ConcatPlan, Concatenation, Progress, Report, ReportedFile};
 pub use error::CoreError;
 pub use file_handler::{AppendedFile, FileHandler, GenerationRequest, SkipReason};
 pub use format::{Format, UnknownFormat};
