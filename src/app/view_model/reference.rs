@@ -8,7 +8,7 @@
 use super::{generate_ui_state, rows, TreeRow, UiState};
 use crate::app::selection::SelectionState;
 use crate::app::state::AppState;
-use crate::core::FileItem;
+use cfc_core::FileItem;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 

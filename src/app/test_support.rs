@@ -25,7 +25,7 @@ use crate::app::state::AppState;
 use crate::app::tasks::GenerationPlan;
 use crate::app::view_model::UiState;
 use crate::config::{settings, AppConfig, ConfigStore};
-use crate::core::FileItem;
+use cfc_core::FileItem;
 use std::fs;
 use std::future::Future;
 use std::ops::{Deref, DerefMut};

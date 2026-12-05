@@ -27,7 +27,7 @@ use super::state::AppState;
 use super::test_support::MockDialogService;
 use super::view_model::rows::all_rows;
 use super::view_model::{UiState, Viewport};
-use crate::core::FileItem;
+use cfc_core::FileItem;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;

@@ -91,7 +91,7 @@ impl tasks::FileSearcher for GatedSearcher {
     async fn search(
         &self,
         _: Vec<FileItem>,
-        _: crate::core::ContentSearchRequest,
+        _: cfc_core::ContentSearchRequest,
     ) -> tasks::SearchOutcome {
         let _ = self.started.send(());
         self.release.notified().await;
