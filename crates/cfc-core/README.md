@@ -52,9 +52,9 @@ fn main() -> Result<(), cfc_core::CoreError> {
 | ---------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
 | `Plain`    | The layout of the desktop application: `# DIRECTORY TREE`, `===FILE-START===`, `---FILE-END-----` | none                                                                     |
 | `Markdown` | `## path` (a code span) and a fenced code block per file                                        | the fence is longer than every run of backticks in the content           |
-| `Xml`      | `<cfc_output>` with `<directory_tree>` and `<file path="…">`, content in CDATA                 | `]]>` is split over two sections, attribute values are escaped, characters XML cannot hold become U+FFFD |
+| `Xml`      | `<cfc_output>` with `<directory_tree>` and `<file path="…">`, content in CDATA; a file without content is `<file path="…" skipped="binary\|too_large\|unreadable"/>` | `]]>` is split over two sections, attribute values are escaped, characters XML cannot hold become U+FFFD |
 
-The details are in the documentation of `Format`. There is no JSON format: for structured output, serialize the `Report` of a run (feature `serde`).
+A file whose content is not embedded (binary, too large, unreadable) gets a marker line in `Plain` and `Markdown` and attributes in `Xml`. The details, with the schema of the XML, are in the documentation of `Format`. There is no JSON format: for structured output, serialize the `Report` of a run (feature `serde`).
 
 ### Reproducible documents
 

@@ -2,6 +2,7 @@
 //! (CommonMark). The rules are spelled out at the format.
 
 use super::{missing_line_end, Overhead, Part, Renderer, Summary};
+use crate::SkipReason;
 use std::borrow::Cow;
 use std::path::Path;
 
@@ -41,14 +42,20 @@ impl Renderer for Markdown {
             .with(format!("{fence}\n\n"))
     }
 
-    fn file<'a>(&self, display_path: &'a str, body: &'a str) -> Part<'a> {
+    fn file<'a>(
+        &self,
+        display_path: &'a str,
+        body: &'a str,
+        skipped: Option<&SkipReason>,
+    ) -> Part<'a> {
         let fence = fence_for(body);
+        // A marker is not code of the language the file is written in.
+        let info = match skipped {
+            None => info_string(display_path),
+            Some(_) => "",
+        };
         Part::new()
-            .with(format!(
-                "## {}\n\n{fence}{}\n",
-                code_span(display_path),
-                info_string(display_path)
-            ))
+            .with(format!("## {}\n\n{fence}{info}\n", code_span(display_path)))
             .with(body)
             .with(missing_line_end(body))
             .with(format!("{fence}\n\n"))
@@ -196,12 +203,19 @@ mod tests {
             "## Directory tree\n\n```\nproject/\n└── 📄 a.rs\n```\n\n"
         );
         assert_eq!(
-            Markdown.file("project/a.rs", "fn a() {}\n").text(),
+            Markdown.file("project/a.rs", "fn a() {}\n", None).text(),
             "## `project/a.rs`\n\n```rs\nfn a() {}\n```\n\n"
         );
         assert_eq!(
-            Markdown.file("project/Makefile", "all:").text(),
+            Markdown.file("project/Makefile", "all:", None).text(),
             "## `project/Makefile`\n\n```\nall:\n```\n\n"
+        );
+        // Skipped: the marker, without the language of the file.
+        assert_eq!(
+            Markdown
+                .file("project/a.rs", "[MARKER]", Some(&SkipReason::Binary))
+                .text(),
+            "## `project/a.rs`\n\n```\n[MARKER]\n```\n\n"
         );
         assert_eq!(Markdown.closing(), "");
     }
@@ -217,7 +231,7 @@ mod tests {
         // A document about Markdown inside the document.
         let body = "Use a fence:\n\n```sh\nls\n```\n\n````md\n```\n````\n";
         assert_eq!(
-            Markdown.file("docs/fences.md", body).text(),
+            Markdown.file("docs/fences.md", body, None).text(),
             format!("## `docs/fences.md`\n\n`````md\n{body}`````\n\n")
         );
     }
@@ -267,7 +281,7 @@ mod tests {
         let mut document = Markdown.opening(None);
         document += &Markdown.tree("project/\n└── 📄 `ticks`.md\n").text();
         for (path, body) in files {
-            document += &Markdown.file(path, body).text();
+            document += &Markdown.file(path, body, None).text();
         }
 
         let parsed = parse(&document);
@@ -319,7 +333,7 @@ mod tests {
             path in path(),
             body in content(),
         ) {
-            let document = Markdown.file(&path, &body).text();
+            let document = Markdown.file(&path, &body, None).text();
             let parsed = parse(&document);
 
             prop_assert_eq!(&parsed.other, &Vec::<String>::new());

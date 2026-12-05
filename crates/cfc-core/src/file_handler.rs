@@ -62,7 +62,18 @@ pub enum SkipReason {
 }
 
 impl SkipReason {
-    /// What the document shows instead of the content.
+    /// The name of the reason: `binary`, `too_large` or `unreadable`. It is what the
+    /// format [`Xml`](Format::Xml) writes and what the feature `serde` writes.
+    pub fn name(&self) -> &'static str {
+        match self {
+            SkipReason::Binary => "binary",
+            SkipReason::TooLarge { .. } => "too_large",
+            SkipReason::Unreadable { .. } => "unreadable",
+        }
+    }
+
+    /// What a document shows instead of the content, in the formats that have no
+    /// other way to say it.
     fn marker(&self) -> String {
         match self {
             SkipReason::Binary => BINARY_CONTENT_MARKER.to_string(),
@@ -805,7 +816,11 @@ impl FileHandler {
                 };
 
                 let display_path = display_path(file_path, &root_path, use_relative_paths)?;
-                document.append(&renderer.file(&display_path, &body.text))?;
+                document.append(&renderer.file(
+                    &display_path,
+                    &body.text,
+                    body.skipped.as_ref(),
+                ))?;
                 on_file(&AppendedFile {
                     path: file_path,
                     display_path: &display_path,
@@ -2992,9 +3007,27 @@ mod tests {
                     r"FILE UNREADABLE: [^\]]*? - CONTENT",
                     "FILE UNREADABLE: [OS ERROR] - CONTENT",
                 ),
+                (r#"reason="[^"]*""#, r#"reason="[OS ERROR]""#),
             ]);
             settings.set_snapshot_suffix(format.name());
             settings.bind(|| insta::assert_snapshot!(portable_paths(&document)));
+        }
+    }
+
+    /// The name of a reason is the same wherever it is written.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn a_reason_is_serialized_under_its_name() {
+        for reason in [
+            SkipReason::Binary,
+            SkipReason::TooLarge { size: 7 },
+            SkipReason::Unreadable {
+                message: "denied".to_string(),
+            },
+        ] {
+            let json = serde_json::to_value(&reason).unwrap();
+            assert_eq!(json["reason"], reason.name());
+            assert_eq!(serde_json::from_value::<SkipReason>(json).unwrap(), reason);
         }
     }
 }

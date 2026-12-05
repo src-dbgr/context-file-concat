@@ -52,18 +52,18 @@ fn a() {}
 
 ## `[PROJECT_NAME]/assets/data.bin`
 
-```bin
+```
 [BINARY OR NON-UTF8 FILE - CONTENT SKIPPED]
 ```
 
 ## `[PROJECT_NAME]/huge_file.log`
 
-```log
+```
 [FILE TOO LARGE: 22020096 bytes - CONTENT SKIPPED]
 ```
 
 ## `[PROJECT_NAME]/missing.txt`
 
-```txt
+```
 [FILE UNREADABLE: [OS ERROR] - CONTENT SKIPPED]
 ```

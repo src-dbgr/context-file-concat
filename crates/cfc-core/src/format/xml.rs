@@ -2,6 +2,7 @@
 //! CDATA sections. The rules are spelled out at the format.
 
 use super::{Overhead, Part, Renderer, Summary};
+use crate::SkipReason;
 use memchr::memmem;
 use std::borrow::Cow;
 
@@ -46,14 +47,32 @@ impl Renderer for Xml {
             .with(TREE_END)
     }
 
-    fn file<'a>(&self, display_path: &'a str, body: &'a str) -> Part<'a> {
-        Part::new()
-            .with(format!(
-                "<file path=\"{}\"><![CDATA[",
-                attribute(display_path)
-            ))
-            .with(cdata(body))
-            .with(FILE_END)
+    /// A file that was skipped is an empty element that names the reason in
+    /// attributes; the marker other formats show is not written.
+    fn file<'a>(
+        &self,
+        display_path: &'a str,
+        body: &'a str,
+        skipped: Option<&SkipReason>,
+    ) -> Part<'a> {
+        let path = attribute(display_path);
+        let Some(reason) = skipped else {
+            return Part::new()
+                .with(format!("<file path=\"{path}\"><![CDATA["))
+                .with(cdata(body))
+                .with(FILE_END);
+        };
+        let name = reason.name();
+        let details = match reason {
+            SkipReason::Binary => String::new(),
+            SkipReason::TooLarge { size } => format!(" size=\"{size}\""),
+            SkipReason::Unreadable { message } => {
+                format!(" reason=\"{}\"", attribute(message))
+            }
+        };
+        Part::new().with(format!(
+            "<file path=\"{path}\" skipped=\"{name}\"{details}/>\n"
+        ))
     }
 
     fn closing(&self) -> &'static str {
@@ -146,7 +165,7 @@ mod tests {
     fn document_of(files: &[(&str, &str)]) -> String {
         let mut document = Xml.opening(None);
         for (path, body) in files {
-            document += &Xml.file(path, body).text();
+            document += &Xml.file(path, body, None).text();
         }
         document + Xml.closing()
     }
@@ -187,11 +206,55 @@ mod tests {
             "<directory_tree><![CDATA[project/\n└── 📄 a.rs\n]]></directory_tree>\n"
         );
         assert_eq!(
-            Xml.file("project/a.rs", "fn a() -> &'static str { \"<a>\" }\n")
+            Xml.file("project/a.rs", "fn a() -> &'static str { \"<a>\" }\n", None)
                 .text(),
             "<file path=\"project/a.rs\"><![CDATA[fn a() -> &'static str { \"<a>\" }\n]]></file>\n"
         );
         assert_eq!(Xml.closing(), "</cfc_output>\n");
+    }
+
+    #[test]
+    fn a_file_that_was_skipped_is_an_empty_element_with_the_reason() {
+        let skipped = |reason: SkipReason| Xml.file("p/a", "[MARKER]", Some(&reason)).text();
+        assert_eq!(
+            skipped(SkipReason::Binary),
+            "<file path=\"p/a\" skipped=\"binary\"/>\n"
+        );
+        assert_eq!(
+            skipped(SkipReason::TooLarge { size: 52_428_800 }),
+            "<file path=\"p/a\" skipped=\"too_large\" size=\"52428800\"/>\n"
+        );
+        let unreadable = SkipReason::Unreadable {
+            message: "denied: \"<a&b>\"\nreally".to_string(),
+        };
+        assert_eq!(
+            skipped(unreadable.clone()),
+            "<file path=\"p/a\" skipped=\"unreadable\" \
+             reason=\"denied: &quot;&lt;a&amp;b&gt;&quot;&#10;really\"/>\n"
+        );
+
+        let document = Xml.opening(None)
+            + &Xml.file("p/a", "text", None).text()
+            + &skipped(SkipReason::Binary)
+            + &skipped(unreadable)
+            + Xml.closing();
+        let parsed = roxmltree::Document::parse(&document).unwrap();
+        let files: Vec<_> = parsed
+            .root_element()
+            .children()
+            .filter(|node| node.has_tag_name("file"))
+            .collect();
+        let read = |attribute: &str| -> Vec<Option<&str>> {
+            files.iter().map(|file| file.attribute(attribute)).collect()
+        };
+        assert_eq!(read("skipped"), [None, Some("binary"), Some("unreadable")]);
+        assert_eq!(
+            read("reason"),
+            [None, None, Some("denied: \"<a&b>\"\nreally")]
+        );
+        // Nothing stands in for the content that is not there.
+        assert!(files[1].children().next().is_none());
+        assert_eq!(files[0].text(), Some("text"));
     }
 
     #[test]
@@ -270,7 +333,7 @@ mod tests {
         };
         let document = Xml.opening(Some(&summary))
             + &Xml.tree("project/\n└── 📄 ]]>.rs\n").text()
-            + &Xml.file("project/]]>.rs", "]]>\n").text()
+            + &Xml.file("project/]]>.rs", "]]>\n", None).text()
             + Xml.closing();
 
         let parsed = roxmltree::Document::parse(&document).unwrap();

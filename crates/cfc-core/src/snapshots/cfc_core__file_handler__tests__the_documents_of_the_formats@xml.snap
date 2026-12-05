@@ -24,7 +24,7 @@ fn a() {}
 ```
 ````
 ]]></file>
-<file path="[PROJECT_NAME]/assets/data.bin"><![CDATA[[BINARY OR NON-UTF8 FILE - CONTENT SKIPPED]]]></file>
-<file path="[PROJECT_NAME]/huge_file.log"><![CDATA[[FILE TOO LARGE: 22020096 bytes - CONTENT SKIPPED]]]></file>
-<file path="[PROJECT_NAME]/missing.txt"><![CDATA[[FILE UNREADABLE: [OS ERROR] - CONTENT SKIPPED]]]></file>
+<file path="[PROJECT_NAME]/assets/data.bin" skipped="binary"/>
+<file path="[PROJECT_NAME]/huge_file.log" skipped="too_large" size="22020096"/>
+<file path="[PROJECT_NAME]/missing.txt" skipped="unreadable" reason="[OS ERROR]"/>
 </cfc_output>
