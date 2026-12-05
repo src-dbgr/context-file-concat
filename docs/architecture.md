@@ -1,14 +1,14 @@
 # Architecture
 
-> **TL;DR:** This is a hybrid desktop application using a Rust host to power a web-based UI built with Svelte and TypeScript. The system is layered, featuring a decoupled core logic layer and a dedicated application layer in Rust. Communication between the host and the UI is managed through a strictly-typed, asynchronous IPC bridge. The architecture prioritizes performance, testability, and clear separation of concerns.
+> **TL;DR:** This is a hybrid desktop application using a Rust host to power a web-based UI built with Svelte and TypeScript. The system is layered, featuring a core logic layer that is a crate of its own (`cfc-core`) and a dedicated application layer in Rust. Communication between the host and the UI is managed through a strictly-typed, asynchronous IPC bridge. The architecture prioritizes performance, testability, and clear separation of concerns.
 
 ## Architectural Principles
 
 This system is designed around several key principles:
 
-- **Separation of Concerns:** The Rust backend is split into two distinct layers:
-  1.  **Core Services (`src/core`):** A stateless layer holding the domain rules and the work on the file system: scanning, ignore rules, search, reading and decoding files, content generation. It reads the file system (it never writes to it) and has no knowledge of the application's state or the UI.
-  2.  **Application Layer (`src/app`):** Orchestrates core services, manages the central `AppState`, handles asynchronous tasks, and communicates with the UI.
+- **Separation of Concerns:** The Rust backend is split into two distinct layers, and the split is a crate boundary (see [Crates](#crates)):
+  1.  **Core Services (`crates/cfc-core`):** A stateless layer holding the domain rules and the work on the file system: scanning, ignore rules, search, reading and decoding files, content generation. It reads the file system (it never writes to it) and has no knowledge of the application's state or the UI: it cannot name either, because it does not depend on them.
+  2.  **Application Layer (`src/app`, in the root package):** Orchestrates core services, manages the central `AppState`, handles asynchronous tasks, and communicates with the UI.
 - **Unidirectional Data Flow:** User interactions in the UI trigger commands to the Rust host. The host mutates its state and then pushes a new, complete `UiState` snapshot back to the UI. The snapshot is self-contained and bounded: of the file tree it carries the rows the UI has on screen (a window of the list of all rows), and the host owns the expansion state and the list (see [IPC Contracts](./ipc.md)). The UI is a reactive reflection of the backend state, preventing inconsistencies.
 - **Performance by Design:** Heavy lifting (I/O, search) is offloaded to background threads in Rust to keep the UI responsive. The file tree is windowed on both sides: the host sends only the rows around the viewport, the UI renders only the rows inside it, so neither the payload nor the DOM grows with the project. Performance budgets are enforced by CI.
 - **Type Safety Across Boundaries:** The IPC bridge is defined by a strict contract using Rust structs (Serde) on the backend and Zod schemas on the frontend, eliminating an entire class of runtime errors.
@@ -47,7 +47,7 @@ graph TD
             B3 -- "Generates" --> VM["ViewModel (UiState)"]
         end
 
-        subgraph CORE ["Core Services Layer (core)"]
+        subgraph CORE ["Core Services Layer (crate cfc-core)"]
             A1["Scanner"]
             A2["FileHandler"]
             A3["SearchEngine"]
@@ -85,7 +85,26 @@ graph TD
 
 The backend is written in Rust and is responsible for all business logic and system interactions.
 
-- **`src/core/*` (Core Services Layer)**
+#### Crates
+
+The repository is one Cargo workspace. Its root package is the application; the layers below it that have to stay independent of it are crates of their own, so the compiler holds the line that used to be a convention.
+
+| Package                                    | Where                      | What                                                                                                                                                                            | Depends on                                   |
+| ------------------------------------------ | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
+| `context-file-concat` (library and binary) | the root: `src/`, `tests/` | The application: `app`, `config`, `utils` (library), `platform`, `web_assets.rs` and `main.rs` (binary). Owns the window, the WebView, the dialogs, the state and the settings. | `cfc-core`, tao, wry, rfd, ...               |
+| `cfc-core` (library `cfc_core`)            | `crates/cfc-core`          | The core services: scan, ignore rules, text or binary, search, generation, token count.                                                                                         | No UI toolkit and nothing of the application |
+| `cfc-test-support`                         | `crates/cfc-test-support`  | What the tests of the two share (logging for tests, `running_as_root`). A dev-dependency only.                                                                                  | -                                            |
+
+- **The direction is one way.** The application depends on `cfc-core`; `cfc-core` depends on neither the application nor on tao, wry or rfd (`cargo tree -p cfc-core` shows what it does depend on). A type of the application (`AppState`, `AppConfig`, a command) cannot appear in the core, and a limit the application configures reaches the core as a parameter.
+- **One path per item.** The modules of `cfc-core` are private apart from `file_detection` and `token_counter`; what callers use is exported from the crate root (`cfc_core::DirectoryScanner`, `cfc_core::FileItem`, ...), so the file layout below is no part of its API. The application library does not export the core again: code that needs it names `cfc_core`.
+- **One source for versions.** `[workspace.package]` holds the version, edition, `rust-version` and licence of all packages, `[workspace.dependencies]` the version of every dependency; a package names what it uses and the features it needs. The bundle metadata (`[package.metadata.bundle]`) and the release profile stay with the root package.
+- **Commands.** A plain `cargo build`, `cargo test` or `cargo clippy` in the root works on the application and the core (`default-members`); CI passes `--workspace`. `cargo build --release` and `cargo bundle --release` build the application as before.
+
+The crate documentation of `cfc-core` (`cargo doc -p cfc-core --no-deps --open`) describes its API and has an example that uses it without the application; `crates/cfc-core/examples/concat.rs` is the same as a command line tool.
+
+#### Layers
+
+- **`crates/cfc-core/src/*` (Core Services Layer, crate `cfc-core`)**
 
   - **Responsibilities:** Provides stateless services for the core operations. "Stateless" does not mean free of IO: scanning, the content search, the preview and the generation read the file system (blocking; callers run them off the async runtime). The rules themselves (which path is ignored, how bytes become text, how the output is laid out) are pure functions and types inside these modules, tested without IO where possible.
   - **Key Modules:**
@@ -96,6 +115,7 @@ The backend is written in Rust and is responsible for all business logic and sys
     - `token_counter.rs`: Counts the tokens of a text (`cl100k_base`): the encoder is built once, the text is borrowed, a long text is counted on several threads, and the count is cancellable. The encoding itself (special tokens, words, byte pair encoding) is `token_counter/cl100k.rs` (see [IPC Contracts](./ipc.md#the-generated-output)).
     - `search.rs`: `SearchEngine` / `FileNameMatcher` filter the file list in memory (name, extension); `ContentSearch` reads the files to search their content, decoded by the same rule and within the configured size limit.
     - `tree_generator.rs`: Generation of ASCII directory trees.
+    - `file_detection.rs`: Tells text files from binary ones: `is_binary`, the one rule that the scan, the preview, the content search and the generation apply (see [IPC Contracts](./ipc.md#file-content)).
   - **Characteristics:** Fully decoupled from the application. It receives its input as parameters (paths, patterns, limits such as the configured file size limit), and returns a result or an error (`CoreError`). It has no concept of application state and keeps none of its own.
 
 - **`src/app/*` (Application Layer)**
@@ -122,9 +142,8 @@ The backend is written in Rust and is responsible for all business logic and sys
     - `file_dialog.rs`: `DialogService`, the native dialogs behind a trait, so that the dialog commands can be tested. The production implementation parents the dialogs to the application window (it is handed the window's raw handles by `main.rs`; the trait knows no window types).
     - `window_geometry.rs`: The geometry of the window, a concern of the composition root (`main.rs`) and of nothing else: `WindowGeometry` tracks size and position in logical units (the event loop owns it), `GeometryStore` keeps it in `window.json` beside the configuration file and takes over, once, the geometry an older version kept in the configuration file (converting what was stored in physical pixels). Neither `AppState` nor `AppConfig` knows about it.
 
-- **`src/utils/*` (Helpers without state)**
+- **`src/utils/*` (Helpers of the application, without state)**
 
-  - `file_detection.rs`: Tells text files from binary ones: `is_binary`, the one rule that the scan, the preview, the content search and the generation apply (see [IPC Contracts](./ipc.md#file-content)).
   - `language.rs`: Maps a file to the language its preview is highlighted as.
 
 - **`src/config/*` (Configuration)**
@@ -253,7 +272,7 @@ The frontend is a Single Page Application (SPA) responsible for all rendering an
 
 - **Testing and Quality Gates:**
 
-  - **Unit Tests:** `cargo test` runs the Rust tests (`#[cfg(test)]`), Vitest the TypeScript tests (`*.test.ts`). The backend's use of traits (`Scanner`, `FileSearcher`, etc.) allows for mocking dependencies and deterministic testing of task logic. The tests of the large modules of the application layer are files of their own, grouped by topic: `src/app/tasks/tests/`, `src/app/commands/tests/`, `src/app/state/tests/` and `src/app/tests/` (dispatch); `mod.rs` of each holds what its topics share. What the tests of the application layer are built from is one module, `src/app/test_support.rs` (compiled for tests only): a mock `EventProxy` with the stream of its events (`event_channel`, `EventStream`), a project in a temporary directory (`TempProject`), dialogs that answer what a test tells them to (`MockDialogService`), and `TestHarness`, which puts them together around a shared state. The integration tests (`tests/`) see the public API only and keep a small harness of their own.
+  - **Unit Tests:** `cargo test` runs the Rust tests (`#[cfg(test)]`), Vitest the TypeScript tests (`*.test.ts`). The backend's use of traits (`Scanner`, `FileSearcher`, etc.) allows for mocking dependencies and deterministic testing of task logic. The tests of the large modules of the application layer are files of their own, grouped by topic: `src/app/tasks/tests/`, `src/app/commands/tests/`, `src/app/state/tests/` and `src/app/tests/` (dispatch); `mod.rs` of each holds what its topics share. What the tests of the application layer are built from is one module, `src/app/test_support.rs` (compiled for tests only): a mock `EventProxy` with the stream of its events (`event_channel`, `EventStream`), a project in a temporary directory (`TempProject`), dialogs that answer what a test tells them to (`MockDialogService`), and `TestHarness`, which puts them together around a shared state. The integration tests (`tests/`) see the public API only and keep a small harness of their own. The tests of the core live in `crates/cfc-core` (unit tests beside the code, snapshots in `src/snapshots/`, the example of the crate documentation as a doctest).
   - **Contract Tests (`src/ui/src/tests/contracts`):** These tests validate the Zod schemas against expected valid and invalid payloads, pin their JSON-schema form with committed snapshots, and parse a `UiState` fixture written by the Rust contract test (`src/app/view_model/contract_tests.rs`) as well as the command fixture written from the host's routing table, ensuring both sides of the IPC contract stay in sync in both directions. A third fixture is a scenario of the row windowing recorded from the host's commands; it is replayed against the model of the host that the UI's tests use where there is no host (`$lib/dev/treeHostModel.ts`).
   - **E2E Tests (`src/ui/e2e`):** Playwright tests cover critical user flows, accessibility (`a11y`), and performance.
   - **Performance Budgets:** The project enforces strict budgets for both bundle size (Brotli-compressed assets) and interaction performance (e.g., rendering a 25k-node tree), which are checked in CI. On the host, `snapshot_of_a_huge_expanded_project_is_bounded_by_the_window` (`src/app/view_model/windowing_tests.rs`) holds the size of a snapshot and the cost of a click and of scrolling for 500,000 expanded files.
@@ -288,7 +307,7 @@ What the UI may ask the host for is limited on the host side too: `loadFilePrevi
 
 Adding a new feature typically follows this sequence:
 
-1.  **Core Logic:** Add or extend a function in a `src/core` module if new domain logic is required. A rule that more than one place needs (as the ignore rules or the text decoding) is defined there once.
+1.  **Core Logic:** Add or extend a function in a module of `crates/cfc-core` if new domain logic is required, and export it from the crate root if the application is to call it. A rule that more than one place needs (as the ignore rules or the text decoding) is defined there once.
 2.  **Host Command:** Add the command with the type of its payload to `Command` in `src/app/ipc.rs` and its handler to `src/app/commands.rs`, which calls the core logic and mutates the `AppState`; the compiler asks for the rest (see [Changing the contract](./ipc.md#changing-the-contract)).
 3.  **IPC Contract:** Describe the command's name and payload shape in `$lib/ipc/schema.ts`.
 4.  **UI Action:** Call the new command from the UI using the `post()` service in `$lib/services/backend.ts`.

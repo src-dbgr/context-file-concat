@@ -176,7 +176,7 @@ mod tests {
     fn default_file_size_limit_is_the_limit_of_the_core() {
         assert_eq!(
             AppConfig::default().max_file_size_bytes(),
-            crate::core::MAX_FILE_SIZE
+            cfc_core::DEFAULT_MAX_FILE_SIZE
         );
     }
 

@@ -1,0 +1,6 @@
+---
+source: crates/cfc-core/src/file_handler.rs
+expression: preview
+---
+This is a valid line.
+And this one is not -> ™ so good.

@@ -21,7 +21,7 @@ use super::view_model::rows::typeahead_match;
 use super::view_model::Viewport;
 use crate::app::file_dialog::DialogService;
 use crate::config::{self, AppConfig};
-use crate::core::is_blank;
+use cfc_core::is_blank;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -334,7 +334,7 @@ fn is_negation(pattern: &str) -> bool {
 /// list and records which of these patterns matched something.
 fn apply_added_patterns_locally(state: &mut AppState, patterns_added: &HashSet<String>) {
     for pattern in patterns_added {
-        let rules = crate::core::IgnoreRules::new(&state.current_path, [pattern]);
+        let rules = cfc_core::IgnoreRules::new(&state.current_path, [pattern]);
         let has_match = state
             .full_file_list()
             .iter()

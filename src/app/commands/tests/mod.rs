@@ -9,8 +9,8 @@ use crate::app::test_support::{
 };
 use crate::app::view_model::UiState;
 use crate::config::ConfigStore;
-use crate::core::FileItem;
-use crate::utils::test_helpers::setup_test_logging;
+use cfc_core::FileItem;
+use cfc_test_support::setup_test_logging;
 use serde_json::json;
 use std::fs as std_fs;
 use std::path::PathBuf;

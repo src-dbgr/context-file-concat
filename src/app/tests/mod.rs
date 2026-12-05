@@ -116,7 +116,7 @@ impl Harness {
         // What the tree shows: commands that act on a row act on one of these.
         state.set_full_file_list(
             [("/repo/src", true), ("/repo/src/main.rs", false)]
-                .map(|(path, is_directory)| crate::core::FileItem {
+                .map(|(path, is_directory)| cfc_core::FileItem {
                     path: PathBuf::from(path),
                     is_directory,
                     parent: Path::new(path).parent().map(Path::to_path_buf),
@@ -159,7 +159,7 @@ impl Harness {
     /// Lists `directory` (not loaded yet), as the first level of a scan does.
     fn list_directory(&self, directory: &Path) {
         let mut state = self.state.lock();
-        state.set_full_file_list(vec![crate::core::FileItem {
+        state.set_full_file_list(vec![cfc_core::FileItem {
             path: directory.to_path_buf(),
             is_directory: true,
             parent: directory.parent().map(Path::to_path_buf),

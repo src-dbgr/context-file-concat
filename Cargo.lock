@@ -465,6 +465,36 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6d43a04d8753f35258c91f8ec639f792891f748a1edbd759cf1dcea3382ad83c"
 
 [[package]]
+name = "cfc-core"
+version = "0.4.0"
+dependencies = [
+ "bpe",
+ "cfc-test-support",
+ "chrono",
+ "fancy-regex",
+ "ignore",
+ "insta",
+ "memchr",
+ "proptest",
+ "rayon",
+ "regex-automata",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.12",
+ "tiktoken-rs",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "cfc-test-support"
+version = "0.4.0"
+dependencies = [
+ "libc",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "cfg-expr"
 version = "0.15.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -537,14 +567,10 @@ name = "context-file-concat"
 version = "0.4.0"
 dependencies = [
  "anyhow",
- "bpe",
+ "cfc-core",
+ "cfc-test-support",
  "chrono",
  "directories",
- "fancy-regex",
- "ignore",
- "insta",
- "libc",
- "memchr",
  "mime_guess",
  "objc2",
  "objc2-app-kit",
@@ -552,15 +578,12 @@ dependencies = [
  "open",
  "proptest",
  "rayon",
- "regex-automata",
  "rfd",
  "rust-embed",
  "serde",
  "serde_json",
  "tao",
  "tempfile",
- "thiserror 2.0.12",
- "tiktoken-rs",
  "tokio",
  "tracing",
  "tracing-subscriber",

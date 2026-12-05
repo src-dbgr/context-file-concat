@@ -8,7 +8,7 @@ use crate::app::filtering;
 use crate::app::selection::SelectionState;
 use crate::app::state::AppState;
 use crate::config::AppConfig;
-use crate::core::FileItem;
+use cfc_core::FileItem;
 use proptest::prelude::*;
 use std::collections::HashSet;
 use std::path::PathBuf;

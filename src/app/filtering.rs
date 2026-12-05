@@ -9,7 +9,7 @@
 //! presentation (`view_model`), which only reads the state.
 
 use crate::app::state::AppState;
-use crate::core::{is_blank, FileItem, FileNameMatcher, SearchEngine};
+use cfc_core::{is_blank, FileItem, FileNameMatcher, SearchEngine};
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -397,7 +397,7 @@ mod tests {
     use crate::app::state::AppState;
     use crate::app::view_model::generate_ui_state;
     use crate::config::AppConfig;
-    use crate::core::FileItem;
+    use cfc_core::FileItem;
     use std::collections::HashSet;
     use std::path::PathBuf;
 

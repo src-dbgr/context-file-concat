@@ -246,7 +246,7 @@ fn from_fields<T: DeserializeOwned>(mut fields: Map<String, Value>) -> Result<T>
 mod tests {
     use super::*;
     #[cfg(unix)] // Only the permission-based tests need it.
-    use crate::utils::test_helpers::running_as_root;
+    use cfc_test_support::running_as_root;
     use serde_json::json;
     use tempfile::TempDir;
 

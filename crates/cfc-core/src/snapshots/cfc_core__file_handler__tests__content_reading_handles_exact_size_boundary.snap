@@ -1,0 +1,16 @@
+---
+source: crates/cfc-core/src/file_handler.rs
+expression: content
+---
+# CFC Output - Generated: [DATETIME]
+# Total files: 2
+
+[PROJECT_NAME]/exact_20mb_file.dat
+===FILE-START===
+[BINARY OR NON-UTF8 FILE - CONTENT SKIPPED]
+---FILE-END-----
+
+[PROJECT_NAME]/too_large_file.dat
+===FILE-START===
+[FILE TOO LARGE: 20971521 bytes - CONTENT SKIPPED]
+---FILE-END-----
