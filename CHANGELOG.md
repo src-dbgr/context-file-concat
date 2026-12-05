@@ -2,11 +2,26 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-05
+
+### Highlights
+
+- **Much faster on large projects**: scanning and generating the output of VS Code (22k files, 330 MB) takes 0.56 s instead of 1.18 s, of the Linux kernel (97k files, 1.7 GB) 2.4 s instead of 5.2 s; with the token count 1.2 s instead of 9.2 s and 4.5 s instead of 49 s. The output and the token count are exactly those of 0.4.0, the memory use is unchanged.
+
 ### Changed
 
 - Generation reads the selected files ahead on a few threads (bounded by files and bytes) instead of one after the other; the output is byte for byte the same. VS Code (22k files, 330 MB): 1.18 s → 0.56 s for scan and generation; Linux kernel (97k files, 1.7 GB): 5.2 s → 2.4 s (M3 Max).
 - Token counting uses a dedicated `cl100k_base` counter built on the `bpe` crate instead of `tiktoken-rs`; the count is exactly the same. VS Code output: 6.8 s → 0.5 s; Linux kernel output: 39 s → 2 s (M3 Max, up to 8 threads).
 - The core (scanning, ignore rules, search, generation, token counting, file detection) is its own crate, `cfc-core`, in a Cargo workspace; the compiler now keeps it free of the UI and the application.
+- A token count can also be cancelled inside a long line (only a single word that long is counted to its end).
+
+### Fixed
+
+- `scripts/release.sh` commits `Cargo.lock` together with the version.
+
+### Security
+
+- `cross-spawn` 7.1.2 in the UI tooling (GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f; development dependency only).
 
 ## [0.4.0] - 2026-11-23
 
@@ -186,7 +201,11 @@
 - Professional release pipeline with automated builds
 - Platform-specific icons (ICO, ICNS, PNG)
 
-[Unreleased]: https://github.com/src-dbgr/context-file-concat/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/src-dbgr/context-file-concat/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/src-dbgr/context-file-concat/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/src-dbgr/context-file-concat/compare/v0.3.1...v0.4.0
+[0.3.1]: https://github.com/src-dbgr/context-file-concat/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/src-dbgr/context-file-concat/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/src-dbgr/context-file-concat/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/src-dbgr/context-file-concat/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/src-dbgr/context-file-concat/releases/tag/v0.1.0
