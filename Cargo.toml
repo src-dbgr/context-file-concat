@@ -32,16 +32,16 @@ rayon = "1.10"
 thiserror = "2.0"
 # Token count: the byte pair encoding (bpe), the word splitter (regex-automata) and
 # the search for special tokens (memchr).
-bpe = "0.2.4"
+# bpe is pinned: the hash factor in src/core/token_counter/cl100k.rs fits the hash of
+# this version. After an update run the tests of that module: the encoding refuses to
+# be built with a factor that no longer fits (`the_vocabulary_is_that_of_the_encoding`
+# fails first).
+bpe = "=0.2.4"
 regex-automata = "0.4"
 memchr = "2.7"
 rust-embed = { version = "8", features = ["compression", "include-exclude"] }
 mime_guess = "2.0"
 open = "5.3"
-
-# The cl100k_base vocabulary of the token count, written out by build.rs.
-[build-dependencies]
-bpe-openai = "0.3.3"
 
 [dev-dependencies]
 insta = { version = "1.43", features = ["redactions", "filters"] }
@@ -49,8 +49,10 @@ proptest = "1.7"
 tempfile = "3.20"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 libc = "0.2"
-# The reference the token count is compared against.
+# The reference the token count is compared against, and the regex engine it cuts a
+# text into words with.
 tiktoken-rs = "0.12"
+fancy-regex = "0.19"
 
 # macOS-only: native menu (src/platform/macos). Same objc2 generation as tao/wry.
 [target.'cfg(target_os = "macos")'.dependencies]
