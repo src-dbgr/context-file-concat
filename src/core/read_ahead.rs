@@ -11,10 +11,15 @@
 //!   beyond those already taken, and the loads beyond them weigh at most
 //!   [`Limits::max_bytes_ahead`] together. The one exception keeps the pipeline
 //!   moving: the entry that is due next is loaded whatever it weighs, so the memory
-//!   held is at most the byte limit plus one entry.
-//! - **Stop.** Dropping the [`ReadAhead`] starts no further load;
-//!   [`ReadAhead::stop`] also waits until the loads that were running have ended.
-//! - **Off the runtime.** The source is only called on Tokio's blocking pool.
+//!   held is about the byte limit plus one entry. About: the weight is what the
+//!   source announces before it loads, and a loaded entry may differ from it.
+//! - **Stop.** Once the [`ReadAhead`] is dropped, no probe and no load is started:
+//!   at most [`Limits::workers`] of them, those running at that moment, still run
+//!   to their end, unobserved. [`ReadAhead::stop`] also waits for them, so it takes
+//!   as long as the slowest of them (a source that hangs keeps it waiting).
+//! - **Off the runtime.** The source is only called on Tokio's blocking pool. Each
+//!   worker occupies one of its threads until the last entry is started or the
+//!   pipeline stops, also while it waits for the lead to shrink.
 
 use super::CoreError;
 use std::collections::VecDeque;
@@ -93,6 +98,15 @@ struct Slot<T> {
     bytes: u64,
 }
 
+/// What [`Shared::take`] found in place of the entry that is due.
+enum Taken<T> {
+    Entry(T),
+    /// It is still being loaded.
+    NotYet,
+    /// There is none: the last entry has been taken.
+    End,
+}
+
 impl<S: Source> ReadAhead<S> {
     /// Starts loading the entries of `source`. Must be called within a Tokio runtime.
     pub fn start(source: S, limits: Limits) -> Self {
@@ -123,15 +137,17 @@ impl<S: Source> ReadAhead<S> {
     /// The next entry in the order of the source; `None` after the last one.
     pub async fn next(&mut self) -> Result<Option<S::Entry>, CoreError> {
         loop {
-            if let Some(next) = self.shared.take()? {
-                return Ok(next);
+            match self.shared.take()? {
+                Taken::Entry(entry) => return Ok(Some(entry)),
+                Taken::End => return Ok(None),
+                Taken::NotYet => self.shared.head_arrived.notified().await,
             }
-            self.shared.head_arrived.notified().await;
         }
     }
 
-    /// Ends the loading: no further entry is started, and this returns once the
-    /// loads that were running have ended.
+    /// Ends the loading: nothing further is started, and this returns once the
+    /// probes and loads that were running have ended. It waits for them however
+    /// long they take.
     pub async fn stop(mut self) {
         self.shared.stop();
         for worker in std::mem::take(&mut self.workers) {
@@ -161,13 +177,11 @@ impl<S: Source> Shared<S> {
         self.progress.notify_all();
     }
 
-    /// Takes the entry that is due, if it has arrived: `Some(None)` after the last
-    /// one, `None` while it is still being loaded.
-    #[allow(clippy::type_complexity)]
-    fn take(&self) -> Result<Option<Option<S::Entry>>, CoreError> {
+    /// Takes the entry that is due, if it has arrived.
+    fn take(&self) -> Result<Taken<S::Entry>, CoreError> {
         let mut state = self.state();
         if state.taken == self.source.len() {
-            return Ok(Some(None));
+            return Ok(Taken::End);
         }
         let arrived = state
             .window
@@ -179,7 +193,7 @@ impl<S: Source> Shared<S> {
                     "a thread reading the selected files panicked".to_string(),
                 ))
             } else {
-                Ok(None)
+                Ok(Taken::NotYet)
             };
         };
         state.window.pop_front();
@@ -187,17 +201,26 @@ impl<S: Source> Shared<S> {
         state.bytes_ahead -= bytes;
         drop(state);
         self.progress.notify_all();
-        Ok(Some(Some(entry)))
+        Ok(Taken::Entry(entry))
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.state().stopped
     }
 
     /// The body of a worker: starts entries until none is left or the pipeline stops.
     fn work(&self) {
         let _report = ReportPanic(self);
         while let Some(index) = self.start_next() {
+            // The pipeline may have stopped since the entry was claimed or admitted:
+            // the source is not called any more then.
+            if self.is_stopped() {
+                return;
+            }
             let entry = match self.source.probe(index) {
                 Probed::Settled(entry) => entry,
                 Probed::Weighs(bytes) => {
-                    if !self.admit(index, bytes) {
+                    if !self.admit(index, bytes) || self.is_stopped() {
                         return;
                     }
                     self.source.load(index)
@@ -306,31 +329,45 @@ mod tests {
         len: usize,
         weight: u64,
         probes: AtomicUsize,
+        /// The loads that began, and those that returned.
         loads: AtomicUsize,
+        loads_finished: AtomicUsize,
         probed: Mutex<mpsc::Sender<usize>>,
+        load_began: Mutex<mpsc::Sender<usize>>,
         loaded: Mutex<mpsc::Sender<usize>>,
         /// `(held, until)`: the load of `held` does not return before `until` was
-        /// loaded.
+        /// loaded, or [`Numbers::release_held`] was called.
         hold: Option<(usize, usize)>,
         release: (Mutex<bool>, Condvar),
         panic_at: Option<usize>,
     }
 
+    impl Numbers {
+        fn release_held(&self) {
+            *self.release.0.lock().unwrap() = true;
+            self.release.1.notify_all();
+        }
+    }
+
     struct Reports {
         probed: mpsc::Receiver<usize>,
+        load_began: mpsc::Receiver<usize>,
         loaded: mpsc::Receiver<usize>,
     }
 
     fn numbers(len: usize, weight: u64) -> (Numbers, Reports) {
         let (probed, probed_reports) = mpsc::channel();
         let (loaded, loaded_reports) = mpsc::channel();
+        let (load_began, load_began_reports) = mpsc::channel();
         (
             Numbers {
                 len,
                 weight,
                 probes: AtomicUsize::new(0),
                 loads: AtomicUsize::new(0),
+                loads_finished: AtomicUsize::new(0),
                 probed: Mutex::new(probed),
+                load_began: Mutex::new(load_began),
                 loaded: Mutex::new(loaded),
                 hold: None,
                 release: (Mutex::new(false), Condvar::new()),
@@ -338,6 +375,7 @@ mod tests {
             },
             Reports {
                 probed: probed_reports,
+                load_began: load_began_reports,
                 loaded: loaded_reports,
             },
         )
@@ -363,21 +401,20 @@ mod tests {
         fn load(&self, index: usize) -> usize {
             assert_ne!(Some(index), self.panic_at, "the load that is to panic");
             self.loads.fetch_add(1, Ordering::SeqCst);
-            let (released, changed) = &self.release;
-            match self.hold {
-                Some((held, _)) if held == index => {
-                    let mut released = released.lock().unwrap();
-                    while !*released {
-                        released = changed.wait(released).unwrap();
-                    }
+            let _ = self.load_began.lock().unwrap().send(index);
+            if matches!(self.hold, Some((held, _)) if held == index) {
+                let (released, changed) = &self.release;
+                let mut released = released.lock().unwrap();
+                while !*released {
+                    released = changed.wait(released).unwrap();
                 }
-                Some((_, until)) if until == index => {
-                    *released.lock().unwrap() = true;
-                    changed.notify_all();
-                }
-                _ => {}
             }
+            self.loads_finished.fetch_add(1, Ordering::SeqCst);
             let _ = self.loaded.lock().unwrap().send(index);
+            // Only now, with its own end reported, does it release the held load.
+            if matches!(self.hold, Some((_, until)) if until == index) {
+                self.release_held();
+            }
             index
         }
     }
@@ -534,6 +571,66 @@ mod tests {
         let started = source.probes.load(Ordering::SeqCst);
         assert_eq!(started, 5, "one taken, four ahead");
         assert!(reports.probed.try_recv().is_err());
+    }
+
+    /// Dropping is what happens when the task of a generation is aborted: nobody
+    /// waits, but the workers end by themselves and start nothing further.
+    #[tokio::test]
+    async fn dropping_ends_the_workers_and_starts_nothing_further() {
+        let (source, reports) = numbers(1000, 0);
+        let source = Arc::new(source);
+        let limits = Limits {
+            max_entries_ahead: 7,
+            ..ROOMY
+        };
+        let mut entries = ReadAhead::start(Arc::clone(&source), limits);
+        // The lead is used up: the workers are parked, waiting for it to shrink.
+        for _ in 0..7 {
+            reports.probed.recv().unwrap();
+        }
+
+        let workers = std::mem::take(&mut entries.workers);
+        drop(entries);
+        for worker in workers {
+            worker
+                .await
+                .expect("a parked worker ends when the pipeline is dropped");
+        }
+        assert_eq!(source.probes.load(Ordering::SeqCst), 7);
+        assert!(reports.probed.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn stopping_waits_for_the_load_that_is_running() {
+        let (mut source, reports) = numbers(10, 1);
+        // Nothing but the test releases the load of entry 0.
+        source.hold = Some((0, usize::MAX));
+        let source = Arc::new(source);
+        let limits = Limits {
+            workers: 1,
+            ..ROOMY
+        };
+        let entries = ReadAhead::start(Arc::clone(&source), limits);
+        assert_eq!(reports.load_began.recv().unwrap(), 0);
+
+        let mut stopped = Box::pin(entries.stop());
+        // Polled while the load is held, `stop` is not done.
+        tokio::select! {
+            biased;
+            () = &mut stopped => panic!("stop returned while a load was running"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(source.loads_finished.load(Ordering::SeqCst), 0);
+
+        source.release_held();
+        stopped.await;
+        assert_eq!(
+            source.loads.load(Ordering::SeqCst),
+            1,
+            "nothing further began"
+        );
+        assert_eq!(source.loads_finished.load(Ordering::SeqCst), 1);
+        assert_eq!(source.probes.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

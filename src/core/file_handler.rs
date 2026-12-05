@@ -288,6 +288,10 @@ fn decode_windows_1252(bytes: &[u8]) -> String {
 /// | 4       | 0.68 s                |
 /// | 6       | 0.76 s                |
 /// | 8       | 0.80 s                |
+///
+/// Each of these threads is one of Tokio's blocking pool, held from the first file to
+/// the last: also while it waits for the document to catch up. Several generations
+/// at a time hold as many each.
 const MAX_READ_THREADS: usize = 4;
 
 /// The most files that are being read or waiting to be appended beyond those the
@@ -302,6 +306,11 @@ const READ_AHEAD_FILES: usize = 64;
 /// The most file content that is held beyond what the document already holds, in
 /// bytes (plus the one file that is due, whatever its size). It bounds the memory a
 /// generation needs on top of the document itself.
+///
+/// A file counts with its size on disk, while what is held is its decoded text. For
+/// UTF-8 that is the same; text in a legacy encoding grows when it is decoded (at most
+/// to three times its size, if every byte of it is one of the few that become three),
+/// so the bound is an approximate one.
 const READ_AHEAD_BYTES: u64 = 16 * 1024 * 1024;
 
 /// How far the generation reads ahead of the document.
@@ -430,8 +439,17 @@ impl FileHandler {
     ///
     /// The files are read on several threads, a bounded amount ahead of the document
     /// ([`READ_AHEAD_FILES`], [`READ_AHEAD_BYTES`]). The document is the same as if
-    /// they were read one after the other, and so is what the observer is told. When
-    /// the generation returns, successfully or not, it reads no file any more.
+    /// they were read one after the other, and so is what the observer is told.
+    ///
+    /// When the generation returns, successfully or not, it reads no file any more:
+    /// it has waited for the reads that were running. That wait is as long as the
+    /// slowest of them, so a file that hangs when it is opened or read (a FIFO, a
+    /// network drive that does not answer) among the up to [`READ_AHEAD_FILES`] files
+    /// ahead delays the return of a generation that was cancelled through the flag or
+    /// refused for its size, although its own file never was that one. When the
+    /// future is dropped instead (the task is aborted), nothing can be waited for: no
+    /// further file is opened, and at most [`MAX_READ_THREADS`] reads that were
+    /// running at that moment still run to their end.
     ///
     /// Files that cannot be read get an inline marker instead of aborting the generation.
     /// A document never grows beyond `max_output_size`: the generation ends with
@@ -1800,6 +1818,88 @@ mod tests {
         .unwrap();
 
         assert_eq!(*observer.appended.lock().unwrap(), files_of(&selected));
+    }
+
+    /// The workers queue for the one thread there is; the first of them does all the
+    /// reading, and the generation neither waits for a thread it cannot get nor
+    /// changes its result.
+    #[test]
+    fn generation_works_with_a_single_blocking_thread() {
+        let (_dir, root) = setup_test_environment();
+        let selected = mixed_selection(&root, 20);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let generate = |limits| {
+                FileHandler::generate_reading_ahead(
+                    mixed_request(&selected, &root),
+                    Arc::new(AtomicBool::new(false)),
+                    &(),
+                    limits,
+                )
+            };
+            let one_by_one = generate(ONE_BY_ONE).await.unwrap();
+            for limits in [FAR_AHEAD, read_ahead_limits()] {
+                let read_ahead = generate(limits).await.unwrap();
+                assert!(
+                    without_date(&read_ahead) == without_date(&one_by_one),
+                    "The document differs when read with {limits:?}"
+                );
+            }
+
+            // A generation that ends early leaves the thread to the next one.
+            let observer = Recorder {
+                cancel_after: Some(3),
+                ..Recorder::default()
+            };
+            let cancelled = FileHandler::generate_reading_ahead(
+                mixed_request(&selected, &root),
+                observer.cancel_flag.clone(),
+                &observer,
+                read_ahead_limits(),
+            )
+            .await;
+            assert!(matches!(cancelled, Err(CoreError::Cancelled)));
+            let again = generate(read_ahead_limits()).await.unwrap();
+            assert!(without_date(&again) == without_date(&one_by_one));
+        });
+    }
+
+    /// Generations at the same time share the blocking pool and nothing else.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn generations_at_the_same_time_do_not_disturb_each_other() {
+        let (_dir, root) = setup_test_environment();
+        let selected = mixed_selection(&root, 20);
+        let reversed: Vec<PathBuf> = selected.iter().rev().cloned().collect();
+        let generate = |selected, limits| {
+            FileHandler::generate_reading_ahead(
+                mixed_request(selected, &root),
+                Arc::new(AtomicBool::new(false)),
+                &(),
+                limits,
+            )
+        };
+        let expected = generate(&selected, ONE_BY_ONE).await.unwrap();
+        let expected_reversed = generate(&reversed, ONE_BY_ONE).await.unwrap();
+
+        let (a, b, c, d, e, f) = tokio::join!(
+            generate(&selected, read_ahead_limits()),
+            generate(&reversed, read_ahead_limits()),
+            generate(&selected, FAR_AHEAD),
+            generate(&reversed, FAR_AHEAD),
+            generate(&selected, read_ahead_limits()),
+            generate(&reversed, ONE_BY_ONE),
+        );
+
+        for document in [a, c, e] {
+            assert!(without_date(&document.unwrap()) == without_date(&expected));
+        }
+        for document in [b, d, f] {
+            assert!(without_date(&document.unwrap()) == without_date(&expected_reversed));
+        }
     }
 
     /// The files read ahead do not get into the document, and nobody hears of them,
