@@ -78,7 +78,7 @@ The facade composes these and holds no logic of its own; they are public for wha
 | Count          | `token_counter::{prepare, count_tokens}`                                                   |
 | Text or binary | `file_detection::is_binary`, the one rule all of the above apply                           |
 
-Errors are `CoreError`. Every operation is a plain function that blocks until it is done: the crate needs no async runtime. The long ones (scan, generation, content search, token count) use threads of their own, have ended all of their work when they return, and are cancelled through a `CancellationToken` (clone it, hand one to the operation, call `cancel()` on the other).
+Errors are `CoreError`. The facade is strict with what it is handed: a pattern that is not a valid glob, a named file outside the project or behind a linked directory, and a directory named as a file are errors before the scan begins or a file is read. Every operation is a plain function that blocks until it is done: the crate needs no async runtime. The long ones (scan, generation, content search, token count) use threads of their own, have ended all of their work when they return, and are cancelled through a `CancellationToken` (clone it, hand one to the operation, call `cancel()` on the other).
 
 The types a caller receives or matches on are `#[non_exhaustive]` and made through constructors (`GenerationRequest::new(root, files).with_tree(...)`), so that fields, variants and formats can be added.
 
