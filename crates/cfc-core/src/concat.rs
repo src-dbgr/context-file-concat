@@ -2,19 +2,20 @@
 //!
 //! Nothing is scanned, filtered, searched or generated here. The facade composes the
 //! building blocks of the crate ([`DirectoryScanner`], [`FileNameMatcher`],
-//! [`ContentSearch`], [`select_files`], [`FileHandler`]) in the order the desktop
-//! application uses them,
+//! [`IgnoreRules`], [`ContentSearch`], [`select_files`], [`FileHandler`]) in the
+//! order the desktop application uses them,
 //! and adds what a caller wants to know afterwards ([`Report`]).
 
 use crate::file_handler::display_path;
+use crate::scanner::path_below;
 use crate::{
     is_blank, select_files, AppendedFile, CancellationToken, ContentSearch, CoreError,
     DirectoryScanner, FileHandler, FileItem, FileNameMatcher, Format, GenerationRequest, Header,
-    ScanProgress, ScanRequest, SearchEngine, SkipReason, DEFAULT_MAX_FILE_SIZE,
+    IgnoreRules, ScanProgress, ScanRequest, SearchEngine, SkipReason, DEFAULT_MAX_FILE_SIZE,
 };
 use std::collections::HashSet;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// What a run of [`Concat`] is doing at the moment: what its progress callback is
 /// told. More kinds of progress may follow: match with a wildcard arm.
@@ -64,11 +65,13 @@ type ProgressCallback<'a> = Box<dyn FnMut(Progress<'_>) + Send + 'a>;
 ///
 /// # What a run does
 ///
-/// 1. **Scan** the directory the way git sees it: `.gitignore` files are respected,
-///    and [`ignore`](Self::ignore) adds patterns of the same syntax. Files larger
-///    than [`max_file_size`](Self::max_file_size) are left out.
-/// 2. **Select** every file that passes the filters
-///    ([`name_contains`](Self::name_contains), [`extension`](Self::extension),
+/// 1. **Scan** the directory the way git sees it: `.gitignore` files are respected
+///    (unless [`ignore_files`](Self::ignore_files) says otherwise), and
+///    [`ignore`](Self::ignore) adds patterns of the same syntax. Files larger than
+///    [`max_file_size`](Self::max_file_size) are left out.
+/// 2. **Select** every file that passes all of the filters that are set
+///    ([`include`](Self::include), [`only_files`](Self::only_files),
+///    [`extension`](Self::extension), [`name_contains`](Self::name_contains),
 ///    [`content_contains`](Self::content_contains)); without filters, every file.
 ///    Binary files are not embedded.
 /// 3. **Generate** the document: a header, the directory tree of the project (of all
@@ -88,8 +91,11 @@ type ProgressCallback<'a> = Box<dyn FnMut(Progress<'_>) + Send + 'a>;
 pub struct Concat<'a> {
     root: PathBuf,
     ignore_patterns: HashSet<String>,
+    ignore_files: bool,
+    include_patterns: HashSet<String>,
+    only_files: Option<Vec<PathBuf>>,
     name_query: String,
-    extension: String,
+    extensions: Vec<String>,
     content_query: String,
     case_sensitive: bool,
     binary_markers: bool,
@@ -111,13 +117,21 @@ impl<'a> Concat<'a> {
     /// the time ([`Header::Now`]), files up to [`DEFAULT_MAX_FILE_SIZE`], no limit
     /// on the size of the document.
     ///
-    /// The path may be relative; it is resolved when the run begins.
+    /// The path may be relative; it is made absolute when the run begins, against
+    /// the working directory of that moment. The project keeps the name it is given
+    /// here: a root that is a link to a directory is scanned through the link and
+    /// shown under the name of the link, in the tree, in the paths of the files and
+    /// in [`Report::root`]. Only a path with `..` in it is resolved by the file
+    /// system (links included), because nothing else tells what it names.
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
             ignore_patterns: HashSet::new(),
+            ignore_files: true,
+            include_patterns: HashSet::new(),
+            only_files: None,
             name_query: String::new(),
-            extension: String::new(),
+            extensions: Vec::new(),
             content_query: String::new(),
             case_sensitive: false,
             binary_markers: false,
@@ -151,11 +165,69 @@ impl<'a> Concat<'a> {
         self
     }
 
+    /// Whether the ignore files decide what the scan lists: the `.gitignore` and
+    /// `.ignore` files of the project, `.git/info/exclude` and the global gitignore
+    /// of the user. Default: `true`. With `false` only the patterns of
+    /// [`ignore`](Self::ignore) hide anything, so the run sees what is on disk,
+    /// build directories and the content of `.git` included.
+    pub fn ignore_files(mut self, respect: bool) -> Self {
+        self.ignore_files = respect;
+        self
+    }
+
+    /// Embeds only files that these patterns match. The patterns have the syntax
+    /// and the meaning of ignore patterns ([`IgnoreRules`]), read as "take" instead
+    /// of "leave out": `src/` takes everything below the directory `src`, `*.rs`
+    /// every Rust file, `/docs/*.md` the Markdown files right in `docs`, and
+    /// `!*_test.rs` takes back files another pattern took. As with ignore patterns,
+    /// a negation cannot reach into a directory that was taken as a whole: write
+    /// `src/*` rather than `src/` to take back single files of it. Several calls
+    /// add up; a file has to be matched by the set as a whole. Without patterns
+    /// nothing is narrowed down.
+    ///
+    /// Unlike [`ignore`](Self::ignore) this does not touch the scan: the directory
+    /// tree still shows the whole project.
+    pub fn include<P: Into<String>>(mut self, patterns: impl IntoIterator<Item = P>) -> Self {
+        self.include_patterns
+            .extend(patterns.into_iter().map(Into::into));
+        self
+    }
+
+    /// Embeds only these files. Several calls add up.
+    ///
+    /// A path is relative to the root, or absolute and then below the root as the
+    /// run sees it (see [`new`](Self::new)); the rule is that of the scan
+    /// ([`ScanRequest::directory_level`]): the root followed by names, nothing
+    /// that leaves the project on its way. A run with a path outside the project
+    /// fails with [`CoreError::OutsideProject`] or [`CoreError::PathStrip`] before
+    /// it reads anything.
+    ///
+    /// A file that is named here is embedded even if the scan does not list it
+    /// (an ignore file or a pattern hides it, it is beyond the size limit, it does
+    /// not exist): the generation then says what became of it, with a marker where
+    /// there is no content ([`SkipReason`]). The other filters still apply to the
+    /// files named; under [`content_contains`](Self::content_contains) only files
+    /// the scan has listed can match.
+    pub fn only_files<P: Into<PathBuf>>(mut self, files: impl IntoIterator<Item = P>) -> Self {
+        self.only_files
+            .get_or_insert_with(Vec::new)
+            .extend(files.into_iter().map(Into::into));
+        self
+    }
+
     /// Embeds only files with this extension (`rs` or `.rs`; `no extension` for
-    /// files without one). A blank text is no filter. The rules are those of
+    /// files without one). Several calls add up: a file needs one of the
+    /// extensions. A blank text is no filter. The rules are those of
     /// [`FileNameMatcher`].
     pub fn extension(mut self, extension: impl Into<String>) -> Self {
-        self.extension = extension.into();
+        self.extensions.push(extension.into());
+        self
+    }
+
+    /// [`extension`](Self::extension) for several extensions at once.
+    pub fn extensions<E: Into<String>>(mut self, extensions: impl IntoIterator<Item = E>) -> Self {
+        self.extensions
+            .extend(extensions.into_iter().map(Into::into));
         self
     }
 
@@ -263,14 +335,19 @@ impl<'a> Concat<'a> {
     /// which files a document would embed and how large it would be, and builds
     /// the document on request.
     ///
-    /// Fails with [`CoreError::Io`] if the root is not a directory that can be
-    /// resolved, and with [`CoreError::Cancelled`] if the run was cancelled.
+    /// Fails with [`CoreError::Io`] if the root is not a directory, with
+    /// [`CoreError::OutsideProject`] or [`CoreError::PathStrip`] if a file of
+    /// [`only_files`](Self::only_files) is not one of the project, and with
+    /// [`CoreError::Cancelled`] if the run was cancelled.
     pub fn plan(self) -> Result<ConcatPlan<'a>, CoreError> {
         let Self {
             root,
             ignore_patterns,
+            ignore_files,
+            include_patterns,
+            only_files,
             name_query,
-            extension,
+            extensions,
             content_query,
             case_sensitive,
             binary_markers,
@@ -296,10 +373,21 @@ impl<'a> Concat<'a> {
         // Absolute and without `.` or `..`: the tree is headed by the name of the
         // directory, and the paths of the files are shown relative to its parent.
         let root = resolve_root(&root)?;
+        // The files that are asked for by name, as paths of the project. Checked
+        // before anything is read.
+        let only_files = only_files
+            .map(|files| {
+                files
+                    .iter()
+                    .map(|file| path_below(&root, &root.join(file)).map(|(path, _)| path))
+                    .collect::<Result<HashSet<PathBuf>, CoreError>>()
+            })
+            .transpose()?;
 
         // 1. Scan. A scan that is cancelled returns what it has; a document of a
         //    part of the project is not what was asked for.
         let listing = DirectoryScanner::new(ignore_patterns)
+            .with_ignore_files(ignore_files)
             .with_max_file_size(max_file_size)
             .scan(
                 &ScanRequest::project(&root, None),
@@ -313,14 +401,24 @@ impl<'a> Concat<'a> {
         cancelled()?;
         let mut items = listing.items;
 
-        // 2. Select: by name first, which costs nothing, then by content.
-        let name_matcher = FileNameMatcher::new(&name_query, &extension, case_sensitive);
+        // 2. Select: by path first, which costs nothing, then by content. The
+        //    patterns to include are ignore rules asked the other way round: a file
+        //    is taken if they "ignore" it.
+        let name_matchers = name_matchers(&name_query, &extensions, case_sensitive);
+        let included = IgnoreRules::new(&root, &include_patterns);
+        let passes_path_filters = |path: &Path| {
+            name_matchers
+                .iter()
+                .any(|matcher| matcher.matches_all(path))
+                && (included.is_empty() || included.is_ignored(path, false))
+                && only_files.as_ref().is_none_or(|files| files.contains(path))
+        };
         let content_matches = if is_blank(&content_query) {
             None
         } else {
             let candidates: Vec<FileItem> = items
                 .iter()
-                .filter(|item| !item.is_directory && name_matcher.matches_all(&item.path))
+                .filter(|item| !item.is_directory && passes_path_filters(&item.path))
                 .cloned()
                 .collect();
             let matches = ContentSearch::new(&content_query, case_sensitive)
@@ -332,14 +430,26 @@ impl<'a> Concat<'a> {
             Some(matches)
         };
         let passes_filters = |item: &FileItem| {
-            name_matcher.matches_all(&item.path)
+            passes_path_filters(&item.path)
                 && content_matches
                     .as_ref()
                     .is_none_or(|matches| matches.contains(&item.path))
         };
         let is_selected =
             |item: &FileItem| passes_filters(item) && (binary_markers || !item.is_binary);
-        let selected_files = select_files(&items, is_selected);
+        let mut selected_files = select_files(&items, is_selected);
+        // A file that was asked for by name is taken as named, listed or not; what
+        // it is turns out when it is read.
+        if let (Some(files), None) = (&only_files, &content_matches) {
+            let listed: HashSet<&Path> = items.iter().map(|item| item.path.as_path()).collect();
+            selected_files.extend(
+                files
+                    .iter()
+                    .filter(|file| !listed.contains(file.as_path()) && passes_path_filters(file))
+                    .cloned(),
+            );
+            selected_files.sort();
+        }
 
         // What passes the filters and is not going to be in the document, with the
         // reason. A file that is too large has no content the search could have
@@ -360,7 +470,10 @@ impl<'a> Concat<'a> {
         let too_large = listing
             .too_large
             .iter()
-            .filter(|item| content_matches.is_none() && name_matcher.matches_all(&item.path))
+            // Named explicitly, such a file is in the document, with a marker.
+            .filter(|item| {
+                content_matches.is_none() && only_files.is_none() && passes_path_filters(&item.path)
+            })
             .map(|item| not_in_document(item, SkipReason::TooLarge { size: item.size }));
         let mut left_out = binary
             .chain(too_large)
@@ -421,19 +534,53 @@ impl<'a> Concat<'a> {
     }
 }
 
-/// The directory a run works on: `root` as an absolute path without `.`, `..` and
-/// links.
+/// The matchers a file name has to satisfy one of: one per extension, each with the
+/// name query, or a single one if no extension is asked for. Blank extensions are no
+/// filters, as for the matcher itself.
+fn name_matchers(
+    name_query: &str,
+    extensions: &[String],
+    case_sensitive: bool,
+) -> Vec<FileNameMatcher> {
+    let mut matchers: Vec<FileNameMatcher> = extensions
+        .iter()
+        .filter(|extension| !is_blank(extension))
+        .map(|extension| FileNameMatcher::new(name_query, extension, case_sensitive))
+        .collect();
+    if matchers.is_empty() {
+        matchers.push(FileNameMatcher::new(name_query, "", case_sensitive));
+    }
+    matchers
+}
+
+/// The directory a run works on: `root` as an absolute path without `.` and `..`,
+/// under the name the caller gave it.
+///
+/// The path is made absolute without asking the file system
+/// ([`std::path::absolute`]), so a link stays the link it is, and on Windows the
+/// path keeps its usual form (`C:\project`, not `\\?\C:\project`). Only where that
+/// leaves a `..` in the path (it does not on Windows, which resolves `..` by the
+/// text) the file system resolves it, links and all: `link/..` is not the directory
+/// that holds the link.
 fn resolve_root(root: &Path) -> Result<PathBuf, CoreError> {
-    let resolved = root
-        .canonicalize()
-        .map_err(|error| CoreError::io(root, &error))?;
-    if resolved.is_dir() {
-        Ok(resolved)
+    let io_error = |error: io::Error| CoreError::io(root, &error);
+    let absolute = std::path::absolute(root).map_err(io_error)?;
+    let resolved = if absolute
+        .components()
+        .any(|component| component == Component::ParentDir)
+    {
+        absolute.canonicalize().map_err(io_error)?
     } else {
-        Err(CoreError::Io {
+        absolute
+    };
+    // Follows a link: a link to a directory is one.
+    match std::fs::metadata(&resolved) {
+        Ok(metadata) if metadata.is_dir() => Ok(resolved),
+        Ok(_) => Err(CoreError::Io {
             path: resolved,
             message: "not a directory".to_string(),
-        })
+        }),
+        Err(error) => Err(io_error(error)),
     }
 }
 
@@ -465,7 +612,8 @@ pub struct ConcatPlan<'a> {
 }
 
 impl ConcatPlan<'_> {
-    /// The project root, resolved.
+    /// The project root as an absolute path, under the name it was given
+    /// (see [`Concat::new`]).
     pub fn root(&self) -> &Path {
         &self.request.root_path
     }
@@ -594,7 +742,8 @@ pub struct Concatenation {
 #[non_exhaustive]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Report {
-    /// The project root, resolved.
+    /// The project root as an absolute path, under the name it was given
+    /// (see [`Concat::new`]).
     pub root: PathBuf,
     /// The layout of the document.
     pub format: Format,
@@ -659,7 +808,7 @@ mod tests {
     /// ```
     fn project() -> (TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap().join("project");
+        let root = dir.path().join("project");
         for directory in ["docs", "empty", "src", "target"] {
             fs::create_dir_all(root.join(directory)).unwrap();
         }
@@ -961,22 +1110,81 @@ mod tests {
         );
     }
 
-    /// A root that is written in a roundabout way is the same project.
+    /// A root keeps the name it is given and becomes absolute; nothing of how the
+    /// file system would spell it shows.
     #[test]
-    fn the_root_is_resolved() {
-        let (dir, root) = project();
-        // From the path as it was given, not from the resolved one: what a caller
-        // types.
-        let roundabout = dir.path().join("project").join("src").join("..").join(".");
+    fn the_root_is_shown_as_it_was_given() {
+        let (_dir, root) = project();
 
-        let plan = concat(&roundabout).plan().unwrap();
+        // `.` names the same directory.
+        let plan = concat(&root.join(".")).plan().unwrap();
         assert_eq!(plan.root(), root);
-        let output = plan.run().unwrap();
 
-        assert_eq!(output.document, concat(&root).run().unwrap().document);
+        let output = concat(&root)
+            .relative_paths(false)
+            .extension("txt")
+            .run()
+            .unwrap();
+        assert_eq!(output.report.root, root);
+        let shown = &output.report.files[0].display_path;
+        assert_eq!(*shown, root.join("notes.txt").display().to_string());
+        // Not the form Windows resolves a path to (`\\?\C:\...`).
+        for text in [output.report.root.display().to_string(), shown.clone()] {
+            assert!(!text.starts_with(r"\\?\"), "{text}");
+        }
         assert!(output
             .document
             .contains("=====================\nproject/\n"));
+    }
+
+    /// A root with `..` in it is the directory the file system says it is.
+    #[test]
+    fn a_root_with_steps_to_a_parent_is_resolved() {
+        let (_dir, root) = project();
+        let roundabout = root.join("src").join("..");
+
+        let plan = concat(&roundabout).plan().unwrap();
+
+        let resolved = plan.root().to_path_buf();
+        assert!(resolved.is_absolute());
+        assert!(!resolved
+            .components()
+            .any(|component| component == Component::ParentDir));
+        assert_eq!(resolved.file_name(), root.file_name());
+        assert_eq!(
+            resolved.canonicalize().unwrap(),
+            root.canonicalize().unwrap()
+        );
+        // The paths are shown from the project, so the document is the same.
+        let output = plan.run().unwrap();
+        assert_eq!(output.document, concat(&root).run().unwrap().document);
+    }
+
+    /// A link to a directory is a project under the name of the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_that_is_a_link_is_scanned_and_shown_under_its_name() {
+        let (dir, root) = project();
+        let link = dir.path().join("alias");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+
+        let output = concat(&link).run().unwrap();
+
+        assert_eq!(output.report.root, link);
+        assert_eq!(
+            names(&link, output.report.embedded().map(|file| &file.path)),
+            [
+                ".gitignore",
+                "docs/guide.md",
+                "notes.txt",
+                "src/lib.rs",
+                "src/main.rs"
+            ]
+        );
+        assert!(output.document.contains("=====================\nalias/\n"));
+        // The project as it is under its own name, apart from the name.
+        let direct = concat(&root).run().unwrap().document;
+        assert_eq!(output.document.replace("alias/", "project/"), direct);
     }
 
     #[test]
@@ -1292,5 +1500,261 @@ mod tests {
         );
         let back: Report = serde_json::from_value(serde_json::to_value(&report).unwrap()).unwrap();
         assert_eq!(back, report);
+    }
+
+    /// The files in the report of a run, as `src/main.rs`.
+    fn reported(root: &Path, concat: Concat<'_>) -> Vec<String> {
+        let report = concat.run().unwrap().report;
+        names(root, report.files.iter().map(|file| &file.path))
+    }
+
+    const NOTHING: [&str; 0] = [];
+
+    #[test]
+    fn several_extensions_take_the_files_of_any_of_them() {
+        let (_dir, root) = project();
+
+        assert_eq!(
+            reported(&root, concat(&root).extension("rs").extension("md")),
+            ["docs/guide.md", "src/lib.rs", "src/main.rs"]
+        );
+        assert_eq!(
+            reported(&root, concat(&root).extensions(["txt", ".PNG", ""])),
+            ["logo.png", "notes.txt"]
+        );
+        assert_eq!(
+            reported(&root, concat(&root).extensions(["rs", "no extension"])),
+            [".gitignore", "src/lib.rs", "src/main.rs"]
+        );
+        // The name has to match as well, whatever the extension.
+        assert_eq!(
+            reported(
+                &root,
+                concat(&root).extensions(["rs", "md"]).name_contains("main")
+            ),
+            ["src/main.rs"]
+        );
+        // Blank extensions are no filters.
+        assert_eq!(
+            reported(&root, concat(&root).extensions(["", " "])).len(),
+            7
+        );
+    }
+
+    #[test]
+    fn include_patterns_take_what_they_match() {
+        let (_dir, root) = project();
+        let all = reported(&root, concat(&root));
+
+        assert_eq!(
+            reported(&root, concat(&root).include(["src/"])),
+            ["src/lib.rs", "src/main.rs"]
+        );
+        assert_eq!(
+            reported(&root, concat(&root).include(["*.rs", "*.md"])),
+            ["docs/guide.md", "src/lib.rs", "src/main.rs"]
+        );
+        // A negation takes back, whatever the order, ...
+        assert_eq!(
+            reported(&root, concat(&root).include(["!main.rs", "*.rs"])),
+            ["src/lib.rs"]
+        );
+        assert_eq!(
+            reported(&root, concat(&root).include(["!main.rs", "src/*"])),
+            ["src/lib.rs"]
+        );
+        // ... but, as for ignore patterns, not out of a directory taken as a whole.
+        assert_eq!(
+            reported(&root, concat(&root).include(["!main.rs", "src/"])),
+            ["src/lib.rs", "src/main.rs"]
+        );
+        // Anchored at the root, and adding up over several calls.
+        assert_eq!(
+            reported(
+                &root,
+                concat(&root).include(["/notes.txt"]).include(["docs/"])
+            ),
+            ["docs/guide.md", "notes.txt"]
+        );
+        // With the other filters: all of them have to hold.
+        assert_eq!(
+            reported(&root, concat(&root).include(["src/"]).name_contains("lib")),
+            ["src/lib.rs"]
+        );
+        assert_eq!(
+            reported(&root, concat(&root).include(["src/"]).extension("md")),
+            NOTHING
+        );
+        assert_eq!(
+            reported(&root, concat(&root).include(["no-such-file"])),
+            NOTHING
+        );
+        assert_eq!(reported(&root, concat(&root).include(NOTHING)), all);
+
+        // The rules are those of the ignore patterns: what a set of patterns takes
+        // here is exactly what it would hide there.
+        for patterns in [
+            vec!["src/"],
+            vec!["*.md", "logo.*"],
+            vec!["/docs", "!guide.md"],
+        ] {
+            let taken = reported(&root, concat(&root).include(patterns.clone()));
+            let left = reported(&root, concat(&root).ignore(patterns.clone()));
+            let mut both: Vec<String> = taken.iter().chain(&left).cloned().collect();
+            both.sort();
+            assert_eq!(both, all, "{patterns:?}");
+        }
+
+        // The scan is not narrowed down: the tree shows the project.
+        let document = concat(&root).include(["src/"]).run().unwrap().document;
+        assert!(document.contains("📄 notes.txt\n") && !document.contains("Main points"));
+    }
+
+    #[test]
+    fn only_the_files_that_are_named_are_embedded() {
+        let (_dir, root) = project();
+
+        // Relative to the root or absolute, adding up.
+        assert_eq!(
+            reported(
+                &root,
+                concat(&root)
+                    .only_files(["notes.txt", "src/main.rs"])
+                    .only_files([root.join("src").join("lib.rs")])
+            ),
+            ["notes.txt", "src/lib.rs", "src/main.rs"]
+        );
+        // The other filters still hold.
+        assert_eq!(
+            reported(
+                &root,
+                concat(&root)
+                    .only_files(["notes.txt", "src/main.rs"])
+                    .extension("rs")
+            ),
+            ["src/main.rs"]
+        );
+        assert_eq!(
+            reported(
+                &root,
+                concat(&root)
+                    .only_files(["notes.txt", "src/lib.rs"])
+                    .content_contains("main")
+            ),
+            ["notes.txt"]
+        );
+        assert_eq!(reported(&root, concat(&root).only_files(NOTHING)), NOTHING);
+
+        // A binary file that is named is treated as any binary file.
+        let output = concat(&root).only_files(["logo.png"]).run().unwrap();
+        assert_eq!(output.report.files.len(), 1);
+        assert_eq!(output.report.files[0].skipped, Some(SkipReason::Binary));
+        assert!(!output.report.files[0].in_document);
+    }
+
+    /// Named, a file is embedded although the scan does not list it; the generation
+    /// says what became of it.
+    #[test]
+    fn a_file_that_is_named_is_embedded_whether_the_scan_lists_it_or_not() {
+        let (_dir, root) = project();
+
+        // Hidden by `.gitignore`.
+        let output = concat(&root)
+            .only_files(["target/out.log", "notes.txt"])
+            .run()
+            .unwrap();
+        assert_eq!(
+            embedded(&root, &output.report),
+            ["notes.txt", "target/out.log"]
+        );
+        assert!(output.document.contains("===FILE-START===\nbuilt\n"));
+        // Still no part of the tree: that is what the scan saw.
+        let (tree, _) = output.document.split_once("notes.txt\n===").unwrap();
+        assert!(!tree.contains("out.log"));
+
+        // Not there.
+        let output = concat(&root).only_files(["nowhere.txt"]).run().unwrap();
+        assert_eq!(output.report.files.len(), 1);
+        let missing = &output.report.files[0];
+        assert!(missing.path.ends_with("nowhere.txt") && missing.in_document);
+        assert!(matches!(
+            missing.skipped,
+            Some(SkipReason::Unreadable { .. })
+        ));
+
+        // Beyond the size limit: reported once, as the marker it is in the document.
+        let output = concat(&root)
+            .max_file_size(20)
+            .only_files(["src/main.rs"])
+            .run()
+            .unwrap();
+        assert_eq!(output.report.files.len(), 1);
+        let large = &output.report.files[0];
+        assert_eq!(large.skipped, Some(SkipReason::TooLarge { size: 21 }));
+        assert!(large.in_document);
+
+        // Under a content filter only what the scan has listed can match.
+        assert_eq!(
+            reported(
+                &root,
+                concat(&root)
+                    .only_files(["target/out.log"])
+                    .content_contains("built")
+            ),
+            NOTHING
+        );
+    }
+
+    #[test]
+    fn a_named_file_outside_the_project_is_refused_before_anything_is_read() {
+        let (dir, root) = project();
+        let mut reports = 0;
+        let mut refused = |file: PathBuf| {
+            concat(&root)
+                .only_files(["notes.txt"])
+                .only_files([file])
+                .on_progress(|_| reports += 1)
+                .run()
+                .unwrap_err()
+        };
+
+        let leaving = refused(PathBuf::from("..").join("elsewhere.txt"));
+        assert!(
+            matches!(leaving, CoreError::OutsideProject { .. }),
+            "{leaving:?}"
+        );
+        let leaving = refused(Path::new("src").join("..").join("..").join("x.txt"));
+        assert!(
+            matches!(leaving, CoreError::OutsideProject { .. }),
+            "{leaving:?}"
+        );
+        let elsewhere = refused(dir.path().join("other.txt"));
+        assert!(
+            matches!(elsewhere, CoreError::PathStrip { .. }),
+            "{elsewhere:?}"
+        );
+        assert_eq!(reports, 0);
+    }
+
+    #[test]
+    fn ignore_files_decide_unless_they_are_switched_off() {
+        let (_dir, root) = project();
+        let with_them = reported(&root, concat(&root));
+        assert!(!with_them.contains(&"target/out.log".to_string()));
+        assert_eq!(reported(&root, concat(&root).ignore_files(true)), with_them);
+
+        let without = reported(&root, concat(&root).ignore_files(false));
+        let mut expected = with_them.clone();
+        expected.push("target/out.log".to_string());
+        expected.sort();
+        assert_eq!(without, expected);
+        let document = concat(&root).ignore_files(false).run().unwrap().document;
+        assert!(document.contains("📁 target\n"));
+
+        // The patterns of the run itself still hide.
+        assert_eq!(
+            reported(&root, concat(&root).ignore_files(false).ignore(["*.log"])),
+            with_them
+        );
     }
 }
