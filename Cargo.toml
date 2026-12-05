@@ -81,8 +81,9 @@ publish = false
 
 [dependencies]
 # The core: scanning, ignore rules, search, generation, token count. It knows nothing
-# of this package (see docs/architecture.md).
-cfc-core.workspace = true
+# of this package (see docs/architecture.md). The application runs on Tokio, so it
+# takes the async variants of the scan and the generation along.
+cfc-core = { workspace = true, features = ["tokio"] }
 
 # Web-View Architecture
 wry.workspace = true
