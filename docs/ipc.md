@@ -81,7 +81,7 @@ Besides, a command can refuse what a well-formed message asks for (a blank ignor
 
 ### Filter texts
 
-One rule decides whether a filter text is set, for `searchQuery`, `extensionFilter` and `contentSearchQuery` alike: a text that is empty or consists of whitespace only is **not set**. It is ignored entirely: it does not filter, it starts no content search, and the UI does not show the "no results for filter" message for it. A text that is set is matched exactly as typed; it is not trimmed. The rule lives in `core::is_blank` on the host; the UI mirrors it in `hasActiveFilters` (`FileTree.svelte`).
+One rule decides whether a filter text is set, for `searchQuery`, `extensionFilter` and `contentSearchQuery` alike: a text that is empty or consists of whitespace only is **not set**. It is ignored entirely: it does not filter, it starts no content search, and the UI does not show the "no results for filter" message for it. A text that is set is matched exactly as typed; it is not trimmed. The rule lives in `cfc_core::is_blank` on the host; the UI mirrors it in `hasActiveFilters` (`FileTree.svelte`).
 
 The payload has a type on the host (`UpdateFiltersPayload` in `commands.rs`): the three texts, each optional (a text that is left out is empty), and nothing else.
 
@@ -122,7 +122,7 @@ What a change of the ignore patterns does (`addIgnorePattern`, `removeIgnorePatt
 
 #### Ignore pattern semantics
 
-One type decides what the ignore patterns hide: `core::IgnoreRules` (`src/core/ignore_rules.rs`). The scan, the local application of a changed pattern set and the generated tree (`tree_ignore_patterns`) all ask it, so they cannot disagree. The patterns use the `.gitignore` syntax and are anchored at the loaded directory:
+One type decides what the ignore patterns hide: `cfc_core::IgnoreRules` (`crates/cfc-core/src/ignore_rules.rs`). The scan, the local application of a changed pattern set and the generated tree (`tree_ignore_patterns`) all ask it, so they cannot disagree. The patterns use the `.gitignore` syntax and are anchored at the loaded directory:
 
 | Pattern         | Hides                                                          |
 | --------------- | -------------------------------------------------------------- |
@@ -258,14 +258,14 @@ Errors are reported as plain strings through `showError`; there is no error-code
 
 ### File content
 
-Whether a file is text or binary is decided by one rule (`is_binary` in `src/utils/file_detection.rs`), for the scan (`is_binary` of a tree node), the file preview, the content search and the generated output alike, so they never disagree about a file:
+Whether a file is text or binary is decided by one rule (`is_binary` in `crates/cfc-core/src/file_detection.rs`), for the scan (`is_binary` of a tree node), the file preview, the content search and the generated output alike, so they never disagree about a file:
 
 - A file is binary if its extension names a format that is certainly binary: images (not SVG), audio and video, archives and packages, executables, shared libraries and compiler output that is never text (`exe`, `dll`, `so`, `dylib`, `o`, `a`, `class`, `wasm`, ...), PDF and the zipped office formats, SQLite databases, fonts. The case of the extension does not matter.
 - Every other file is what its content says: binary if its first kilobyte holds a NUL byte or, where it is not valid UTF-8, more than 5 % control characters; text otherwise. An empty file is text.
 
 An extension never makes a file text, and extensions that are merely often binary or that text formats share with binary ones (`dat`, `bin`, `db`, `obj` (Wavefront models), `pdb` (Protein Data Bank), `lib`, `tmp`, `bak`, `cache`, `d`, `snap`, `raw`, ...) are left to the content: a Wavefront `model.obj` is embedded, a compiled `main.obj` is recognised by the NUL bytes of its header. A symbolic link is judged by the name it is listed under and the content of the file it points to; a link that leads to no file is not binary (its preview and its block in the output report it as unreadable).
 
-The text of a file is decoded by one rule as well (`decode_text` in `src/core/file_handler.rs`), for the file preview (`showPreviewContent`), the generated output (`showGeneratedContent`) and the content search:
+The text of a file is decoded by one rule as well (`decode_text` in `crates/cfc-core/src/file_handler.rs`), for the file preview (`showPreviewContent`), the generated output (`showGeneratedContent`) and the content search:
 
 1. Binary content (by the rule above) is not decoded.
 2. Valid UTF-8 is used as it is.
