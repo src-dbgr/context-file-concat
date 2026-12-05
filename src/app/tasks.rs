@@ -140,10 +140,11 @@ impl ContentGenerator for RealContentGenerator {
         tree_ignore_patterns: HashSet<String>,
         use_relative_paths: bool,
     ) -> Result<String, CoreError> {
-        FileHandler::generate_concatenated_content_simple(
+        // The generation runs on a blocking thread, so it gets a request of its own.
+        FileHandler::generate_async(
             GenerationRequest {
-                selected_files,
-                root_path,
+                selected_files: selected_files.to_vec(),
+                root_path: root_path.to_path_buf(),
                 include_tree,
                 items_for_tree,
                 tree_ignore_patterns,
@@ -154,7 +155,7 @@ impl ContentGenerator for RealContentGenerator {
             },
             self.cancel_flag.clone(),
             // Nobody follows the progress of a generation (yet).
-            &(),
+            (),
         )
         .await
     }
@@ -175,8 +176,9 @@ impl Scanner for RealScanner {
         let scanner = DirectoryScanner::new(self.ignore_patterns.clone())
             .with_max_file_size(self.max_file_size);
         scanner
-            .scan(request, self.cancel_flag.clone(), progress_callback)
+            .scan_async(request, self.cancel_flag.clone(), progress_callback)
             .await
+            .map(|listing| (listing.items, listing.active_ignore_patterns))
     }
 
     async fn scan_in_batches(
@@ -188,7 +190,7 @@ impl Scanner for RealScanner {
         let scanner = DirectoryScanner::new(self.ignore_patterns.clone())
             .with_max_file_size(self.max_file_size);
         scanner
-            .scan_in_batches(
+            .scan_in_batches_async(
                 request,
                 self.cancel_flag.clone(),
                 progress_callback,
