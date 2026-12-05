@@ -735,3 +735,34 @@ async fn cancelled_generation_task_does_not_reset_state_of_newer_generation() {
         crate::app::state::StatusNotice::GenerationCancelled
     );
 }
+
+/// The text the user reads when a document grows beyond the limit after all: the
+/// application words it (the limit in mebibytes, and what to do), not the core.
+#[tokio::test]
+async fn a_document_beyond_the_limit_is_reported_in_the_words_of_the_application() {
+    let mut harness = TestHarness::new();
+    let generator = MockContentGenerator::new();
+    generator.set_result(Err(CoreError::OutputTooLarge {
+        limit: MAX_OUTPUT_SIZE,
+    }));
+    let token = harness.state.lock().begin_generation();
+
+    generation_task(
+        harness.proxy.clone(),
+        harness.state.clone(),
+        generator,
+        MockTokenizer { token_count: 0 },
+        token,
+        harness.plan(),
+    )
+    .await;
+
+    let events = harness.drain_events();
+    match &events[0] {
+        UserEvent::ShowError(message) => assert_eq!(
+            message,
+            "The output would be larger than 200 MiB. Select fewer files."
+        ),
+        _ => panic!("Expected a ShowError event first."),
+    }
+}

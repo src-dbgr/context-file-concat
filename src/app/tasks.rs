@@ -398,6 +398,22 @@ pub async fn generation_task<P, G, T>(
     publish_generation_outcome(outcome, &proxy, &state, &token);
 }
 
+/// What the user is told when a generation has failed.
+///
+/// The core says what went wrong; what to do about it is the application's to say.
+/// A document beyond the limit is the one failure with an advice of its own: the
+/// limit is [`MAX_OUTPUT_SIZE`], a whole number of mebibytes, and the way out is a
+/// smaller selection.
+fn generation_error_message(error: &CoreError) -> String {
+    match error {
+        CoreError::OutputTooLarge { limit } => format!(
+            "The output would be larger than {} MiB. Select fewer files.",
+            limit / (1024 * 1024)
+        ),
+        other => other.to_string(),
+    }
+}
+
 /// Ends the generation identified by `token` and reports its outcome to the UI.
 ///
 /// The outcome of a generation that is no longer the current one (superseded or
@@ -433,7 +449,7 @@ fn publish_generation_outcome<P: EventProxy>(
                 return;
             }
             tracing::error!("Generation failed: {}", e);
-            proxy.send_event(UserEvent::ShowError(e.to_string()));
+            proxy.send_event(UserEvent::ShowError(generation_error_message(&e)));
         }
     }
     send_snapshot(proxy, &state_guard);

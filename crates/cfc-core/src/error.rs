@@ -57,14 +57,34 @@ pub enum CoreError {
     Cancelled,
 
     /// The output document would be larger than the caller allows (`limit` bytes).
-    #[error(
-        "The output would be larger than {} MiB. Select fewer files.",
-        .limit / (1024 * 1024)
-    )]
+    /// The message names the limit in the unit that suits it (`512 bytes`,
+    /// `1.5 KiB`, `200 MiB`); what to do about it is for the caller to say.
+    #[error("The output would be larger than the limit of {}", ByteSize(*.limit))]
     OutputTooLarge {
         /// The most the document was allowed to weigh, in bytes.
         limit: u64,
     },
+}
+
+/// A number of bytes as a person reads it: in bytes below 1 KiB, else in KiB, MiB or
+/// GiB (powers of 1024), with one decimal unless it is a whole number of the unit.
+struct ByteSize(u64);
+
+impl std::fmt::Display for ByteSize {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const UNITS: [(u64, &str); 3] = [(1 << 30, "GiB"), (1 << 20, "MiB"), (1 << 10, "KiB")];
+        let bytes = self.0;
+        let Some((unit, name)) = UNITS.into_iter().find(|(unit, _)| bytes >= *unit) else {
+            return write!(f, "{bytes} bytes");
+        };
+        if bytes.is_multiple_of(unit) {
+            write!(f, "{} {name}", bytes / unit)
+        } else {
+            // Rounded down: the limit is never shown as more than it is.
+            let tenths = (u128::from(bytes) * 10 / u128::from(unit)) as u64;
+            write!(f, "{}.{} {name}", tenths / 10, tenths % 10)
+        }
+    }
 }
 
 impl CoreError {
@@ -117,5 +137,27 @@ mod tests {
             CoreError::Cancelled.to_string(),
             "Operation was cancelled by the user"
         );
+    }
+
+    #[test]
+    fn a_limit_is_named_in_the_unit_that_suits_it() {
+        let message = |limit| CoreError::OutputTooLarge { limit }.to_string();
+        let limit_in = |limit| {
+            let message = message(limit);
+            message
+                .strip_prefix("The output would be larger than the limit of ")
+                .unwrap_or_else(|| panic!("{message}"))
+                .to_string()
+        };
+        assert_eq!(limit_in(0), "0 bytes");
+        assert_eq!(limit_in(10), "10 bytes");
+        assert_eq!(limit_in(1023), "1023 bytes");
+        assert_eq!(limit_in(1024), "1 KiB");
+        assert_eq!(limit_in(1536), "1.5 KiB");
+        assert_eq!(limit_in(1024 * 1024 - 1), "1023.9 KiB");
+        assert_eq!(limit_in(200 * 1024 * 1024), "200 MiB");
+        assert_eq!(limit_in(200 * 1024 * 1024 + 1), "200.0 MiB");
+        assert_eq!(limit_in(3 << 30), "3 GiB");
+        assert_eq!(limit_in(u64::MAX), "17179869183.9 GiB");
     }
 }
