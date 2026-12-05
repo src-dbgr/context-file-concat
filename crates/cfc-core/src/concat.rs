@@ -7,13 +7,13 @@
 //! and adds what a caller wants to know afterwards ([`Report`]).
 
 use crate::file_handler::display_path;
-use crate::scanner::path_below;
+use crate::scanner::{linked_directory_above, path_below};
 use crate::{
     is_blank, select_files, AppendedFile, CancellationToken, ContentSearch, CoreError,
     DirectoryScanner, FileHandler, FileItem, FileNameMatcher, Format, GenerationRequest, Header,
     IgnoreRules, ScanProgress, ScanRequest, SearchEngine, SkipReason, DEFAULT_MAX_FILE_SIZE,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -152,6 +152,10 @@ impl<'a> Concat<'a> {
     /// anchored at the root, on top of the `.gitignore` files of the project. What
     /// they match is not listed: it is neither embedded nor part of the tree. See
     /// [`IgnoreRules`](crate::IgnoreRules).
+    ///
+    /// A pattern that is not a valid glob fails the run with
+    /// [`CoreError::InvalidPattern`]; that holds for every method that takes
+    /// patterns.
     pub fn ignore<P: Into<String>>(mut self, patterns: impl IntoIterator<Item = P>) -> Self {
         self.ignore_patterns
             .extend(patterns.into_iter().map(Into::into));
@@ -182,8 +186,9 @@ impl<'a> Concat<'a> {
     /// `!*_test.rs` takes back files another pattern took. As with ignore patterns,
     /// a negation cannot reach into a directory that was taken as a whole: write
     /// `src/*` rather than `src/` to take back single files of it. Several calls
-    /// add up; a file has to be matched by the set as a whole. Without patterns
-    /// nothing is narrowed down.
+    /// add up; a file has to be matched by the set as a whole. If this is never
+    /// called, nothing is narrowed down; patterns that match nothing (a comment
+    /// line, a blank one, a name no file has) take nothing, so nothing is embedded.
     ///
     /// Unlike [`ignore`](Self::ignore) this does not touch the scan: the directory
     /// tree still shows the whole project.
@@ -198,9 +203,9 @@ impl<'a> Concat<'a> {
     /// A path is relative to the root, or absolute and then below the root as the
     /// run sees it (see [`new`](Self::new)); the rule is that of the scan
     /// ([`ScanRequest::directory_level`]): the root followed by names, nothing
-    /// that leaves the project on its way. A run with a path outside the project
-    /// fails with [`CoreError::OutsideProject`] or [`CoreError::PathStrip`] before
-    /// it reads anything.
+    /// that leaves the project on its way. A run with a path that is not one of the
+    /// project fails with [`CoreError::OutsideProject`], before it scans; with a
+    /// path that names a directory it fails with [`CoreError::NotAFile`].
     ///
     /// A file that is named here is embedded even if the scan does not list it
     /// (an ignore file or a pattern hides it, it is beyond the size limit, it does
@@ -208,6 +213,13 @@ impl<'a> Concat<'a> {
     /// there is no content ([`SkipReason`]). The other filters still apply to the
     /// files named; under [`content_contains`](Self::content_contains) only files
     /// the scan has listed can match.
+    ///
+    /// A scan does not follow links to directories, so what lies behind one is no
+    /// part of a project, and naming it does not make it one: a file below a
+    /// directory that is a symbolic link is refused with
+    /// [`CoreError::OutsideProject`], wherever the link leads. A file that is
+    /// itself a link is read through the link, as the scan lists and every run
+    /// embeds such a file.
     pub fn only_files<P: Into<PathBuf>>(mut self, files: impl IntoIterator<Item = P>) -> Self {
         self.only_files
             .get_or_insert_with(Vec::new)
@@ -336,8 +348,9 @@ impl<'a> Concat<'a> {
     /// the document on request.
     ///
     /// Fails with [`CoreError::Io`] if the root is not a directory, with
-    /// [`CoreError::OutsideProject`] or [`CoreError::PathStrip`] if a file of
-    /// [`only_files`](Self::only_files) is not one of the project, and with
+    /// [`CoreError::InvalidPattern`] if a pattern is not a valid glob, with
+    /// [`CoreError::OutsideProject`] or [`CoreError::NotAFile`] if a path of
+    /// [`only_files`](Self::only_files) is not a file of the project, and with
     /// [`CoreError::Cancelled`] if the run was cancelled.
     pub fn plan(self) -> Result<ConcatPlan<'a>, CoreError> {
         let Self {
@@ -373,13 +386,28 @@ impl<'a> Concat<'a> {
         // Absolute and without `.` or `..`: the tree is headed by the name of the
         // directory, and the paths of the files are shown relative to its parent.
         let root = resolve_root(&root)?;
-        // The files that are asked for by name, as paths of the project. Checked
-        // before anything is read.
+        // What somebody has just written is checked before anything is read. The
+        // patterns: a typo is an error here, not a rule without effect.
+        IgnoreRules::try_new(&root, &ignore_patterns)?;
+        IgnoreRules::try_new(&root, &tree_ignore_patterns)?;
+        // The patterns to include are ignore rules asked the other way round: a
+        // file is taken if they "ignore" it. `None`: nothing was asked for.
+        let included = match include_patterns.is_empty() {
+            true => None,
+            false => Some(IgnoreRules::try_new(&root, &include_patterns)?),
+        };
+        // The files that are asked for by name, as paths of the project.
         let only_files = only_files
             .map(|files| {
                 files
                     .iter()
-                    .map(|file| path_below(&root, &root.join(file)).map(|(path, _)| path))
+                    .map(|file| {
+                        let path = root.join(file);
+                        match path_below(&root, &path) {
+                            Ok((path, _)) => Ok(path),
+                            Err(_) => Err(CoreError::OutsideProject { path }),
+                        }
+                    })
                     .collect::<Result<HashSet<PathBuf>, CoreError>>()
             })
             .transpose()?;
@@ -401,16 +429,22 @@ impl<'a> Concat<'a> {
         cancelled()?;
         let mut items = listing.items;
 
-        // 2. Select: by path first, which costs nothing, then by content. The
-        //    patterns to include are ignore rules asked the other way round: a file
-        //    is taken if they "ignore" it.
+        // The files that were named and that the scan has not listed, as the file
+        // system shows them now.
+        let named_beside_the_listing = match &only_files {
+            Some(files) => named_files_beside_the_listing(&root, files, &items)?,
+            None => Vec::new(),
+        };
+
+        // 2. Select: by path first, which costs nothing, then by content.
         let name_matchers = name_matchers(&name_query, &extensions, case_sensitive);
-        let included = IgnoreRules::new(&root, &include_patterns);
         let passes_path_filters = |path: &Path| {
             name_matchers
                 .iter()
                 .any(|matcher| matcher.matches_all(path))
-                && (included.is_empty() || included.is_ignored(path, false))
+                && included
+                    .as_ref()
+                    .is_none_or(|included| included.is_ignored(path, false))
                 && only_files.as_ref().is_none_or(|files| files.contains(path))
         };
         let content_matches = if is_blank(&content_query) {
@@ -439,15 +473,14 @@ impl<'a> Concat<'a> {
             |item: &FileItem| passes_filters(item) && (binary_markers || !item.is_binary);
         let mut selected_files = select_files(&items, is_selected);
         // A file that was asked for by name is taken as named, listed or not; what
-        // it is turns out when it is read.
-        if let (Some(files), None) = (&only_files, &content_matches) {
-            let listed: HashSet<&Path> = items.iter().map(|item| item.path.as_path()).collect();
-            selected_files.extend(
-                files
-                    .iter()
-                    .filter(|file| !listed.contains(file.as_path()) && passes_path_filters(file))
-                    .cloned(),
-            );
+        // it is turns out when it is read. Its content has not been searched, so
+        // under a content filter it is no match.
+        let named_and_selected: Vec<&FileItem> = named_beside_the_listing
+            .iter()
+            .filter(|item| content_matches.is_none() && passes_path_filters(&item.path))
+            .collect();
+        if !named_and_selected.is_empty() {
+            selected_files.extend(named_and_selected.iter().map(|item| item.path.clone()));
             selected_files.sort();
         }
 
@@ -482,7 +515,10 @@ impl<'a> Concat<'a> {
 
         // The size of the document, from the sizes the scan has recorded.
         let expected_output_size = FileHandler::estimate_output_size(
-            items.iter().filter(|item| is_selected(item)),
+            items
+                .iter()
+                .filter(|item| is_selected(item))
+                .chain(named_and_selected),
             tree.then_some(items.as_slice()),
             max_file_size,
             format,
@@ -551,6 +587,62 @@ fn name_matchers(
         matchers.push(FileNameMatcher::new(name_query, "", case_sensitive));
     }
     matchers
+}
+
+/// What the estimate of a document counts for a named file that cannot be looked
+/// at: room for the marker that will stand in for it.
+const UNREADABLE_SIZE_ESTIMATE: u64 = 160;
+
+/// The files of `named` (paths of the project, see [`path_below`]) that are not
+/// among `items`, as items with the size the file system reports for them now.
+///
+/// These are the files a run takes on the word of its caller instead of from the
+/// scan, so what the scan guarantees for its listing is checked for each of them
+/// here: it is not reached through a linked directory
+/// ([`CoreError::OutsideProject`]), and it is no directory
+/// ([`CoreError::NotAFile`], also for a named path the scan has listed as one). A
+/// file that does not exist is no error: the document says so in its place.
+fn named_files_beside_the_listing(
+    root: &Path,
+    named: &HashSet<PathBuf>,
+    items: &[FileItem],
+) -> Result<Vec<FileItem>, CoreError> {
+    let listed: HashMap<&Path, &FileItem> = items
+        .iter()
+        .map(|item| (item.path.as_path(), item))
+        .collect();
+    // In the order of the paths, so that the same error is reported every time.
+    let mut named: Vec<&PathBuf> = named.iter().collect();
+    named.sort();
+
+    let mut beside = Vec::new();
+    for path in named {
+        let not_a_file = || CoreError::NotAFile { path: path.clone() };
+        if let Some(item) = listed.get(path.as_path()) {
+            if item.is_directory {
+                return Err(not_a_file());
+            }
+            continue;
+        }
+        if linked_directory_above(root, path).is_some() {
+            return Err(CoreError::OutsideProject { path: path.clone() });
+        }
+        let size = match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_dir() => return Err(not_a_file()),
+            Ok(metadata) => metadata.len(),
+            Err(_) => UNREADABLE_SIZE_ESTIMATE,
+        };
+        beside.push(FileItem {
+            path: path.clone(),
+            size,
+            depth: path
+                .strip_prefix(root)
+                .map_or(0, |below| below.components().count()),
+            parent: path.parent().map(Path::to_path_buf),
+            ..Default::default()
+        });
+    }
+    Ok(beside)
 }
 
 /// The directory a run works on: `root` as an absolute path without `.` and `..`,
@@ -1728,10 +1820,11 @@ mod tests {
             matches!(leaving, CoreError::OutsideProject { .. }),
             "{leaving:?}"
         );
-        let elsewhere = refused(dir.path().join("other.txt"));
-        assert!(
-            matches!(elsewhere, CoreError::PathStrip { .. }),
-            "{elsewhere:?}"
+        // Absolute and not below the root: the same error, with the path.
+        let other = dir.path().join("other.txt");
+        assert_eq!(
+            refused(other.clone()),
+            CoreError::OutsideProject { path: other }
         );
         assert_eq!(reports, 0);
     }
@@ -1755,6 +1848,161 @@ mod tests {
         assert_eq!(
             reported(&root, concat(&root).ignore_files(false).ignore(["*.log"])),
             with_them
+        );
+    }
+
+    /// A pattern that is no glob is an error, whichever kind of pattern it is: a
+    /// typo must not silently leave a run without the rule that was meant.
+    #[test]
+    fn a_pattern_that_is_no_glob_fails_the_run_before_it_scans() {
+        let (_dir, root) = project();
+        let invalid = |error: CoreError| {
+            assert!(
+                matches!(&error, CoreError::InvalidPattern { pattern, .. } if pattern == "[a"),
+                "{error:?}"
+            );
+        };
+        let mut reports = 0;
+
+        invalid(
+            concat(&root)
+                .include(["*.rs", "[a"])
+                .on_progress(|_| reports += 1)
+                .run()
+                .unwrap_err(),
+        );
+        invalid(concat(&root).ignore(["[a"]).run().unwrap_err());
+        invalid(concat(&root).tree_ignore(["[a"]).run().unwrap_err());
+        invalid(concat(&root).include(["[a"]).plan().err().unwrap());
+        assert_eq!(reports, 0);
+    }
+
+    /// Patterns to include that take nothing leave nothing: they do not turn into
+    /// "no filter".
+    #[test]
+    fn include_patterns_without_effect_take_nothing() {
+        let (_dir, root) = project();
+
+        for patterns in [
+            vec!["# a comment"],
+            vec![""],
+            vec!["  ", "#"],
+            vec!["!*.rs"],
+        ] {
+            assert_eq!(
+                reported(&root, concat(&root).include(patterns.clone())),
+                NOTHING,
+                "{patterns:?}"
+            );
+        }
+        // Beside a pattern that takes, they change nothing.
+        assert_eq!(
+            reported(&root, concat(&root).include(["# a comment", "", "*.md"])),
+            ["docs/guide.md"]
+        );
+    }
+
+    #[test]
+    fn a_directory_that_is_named_as_a_file_is_refused() {
+        let (_dir, root) = project();
+        let refused = |path: &str| concat(&root).only_files([path]).run().unwrap_err();
+
+        // Listed by the scan, and not (`.gitignore` hides it).
+        assert_eq!(
+            refused("src"),
+            CoreError::NotAFile {
+                path: root.join("src")
+            }
+        );
+        assert_eq!(
+            refused("target"),
+            CoreError::NotAFile {
+                path: root.join("target")
+            }
+        );
+        // Also when it would not have been embedded for another reason.
+        let error = concat(&root)
+            .only_files(["target"])
+            .content_contains("main")
+            .run()
+            .unwrap_err();
+        assert!(matches!(error, CoreError::NotAFile { .. }), "{error:?}");
+    }
+
+    /// What lies behind a link to a directory is no part of the project: the scan
+    /// does not go there, and a name does not lead there either.
+    #[cfg(unix)]
+    #[test]
+    fn a_named_file_behind_a_linked_directory_is_refused() {
+        let (dir, root) = project();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "not of this project\n").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
+        // A link that stays inside the project is no way in either: the scan lists
+        // the files where they are.
+        std::os::unix::fs::symlink(root.join("src"), root.join("docs/code")).unwrap();
+
+        for named in [
+            "linked/secret.txt",
+            "docs/code/main.rs",
+            "linked/deeper/x.txt",
+        ] {
+            let error = concat(&root).only_files([named]).run().unwrap_err();
+            assert_eq!(
+                error,
+                CoreError::OutsideProject {
+                    path: root.join(named)
+                },
+                "{named}"
+            );
+        }
+        // The scan agrees: nothing of it is listed.
+        let document = concat(&root).ignore_files(false).run().unwrap().document;
+        assert!(!document.contains("not of this project") && !document.contains("secret.txt"));
+
+        // A file that is itself a link is read through it, named or not: that is
+        // how the scan lists it and every run embeds it.
+        std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("pointer.txt")).unwrap();
+        let listed = concat(&root).extension("txt").run().unwrap();
+        assert!(listed
+            .document
+            .contains("pointer.txt\n===FILE-START===\nnot of this project\n"));
+        let named = concat(&root).only_files(["pointer.txt"]).run().unwrap();
+        assert_eq!(embedded(&root, &named.report), ["pointer.txt"]);
+    }
+
+    /// The estimate counts the files that are named and not listed as well.
+    #[test]
+    fn the_estimate_covers_named_files_the_scan_has_not_listed() {
+        let (_dir, root) = project();
+        fs::write(root.join("target/big.log"), "x".repeat(5000)).unwrap();
+        let configured = || {
+            concat(&root).tree(false).only_files([
+                "target/big.log",
+                "target/out.log",
+                "nowhere.txt",
+                "notes.txt",
+            ])
+        };
+
+        let plan = configured().plan().unwrap();
+        assert_eq!(plan.files().len(), 4);
+        let estimate = plan.estimated_size();
+        let size = plan.run().unwrap().report.bytes;
+
+        assert!(size > 5000);
+        assert!(
+            size <= estimate && estimate < size + 1000,
+            "{size} vs. {estimate}"
+        );
+        // Beyond the size limit it is a marker, in the estimate as in the document.
+        let plan = configured().max_file_size(1000).plan().unwrap();
+        let estimate = plan.estimated_size();
+        let size = plan.run().unwrap().report.bytes;
+        assert!(
+            size < 1000 && size <= estimate && estimate < size + 1000,
+            "{size} vs. {estimate}"
         );
     }
 }
