@@ -3,18 +3,18 @@
 //! Content generation is split into four concerns:
 //! - [`OutputDocument`] formats the output document (pure, no IO),
 //! - [`SelectedEntries`] reads and decodes the selected files (blocking IO),
-//! - [`ReadAhead`] runs that on several threads, a bounded amount ahead of the
+//! - [`read_ahead`] runs that on several threads, a bounded amount ahead of the
 //!   document, and hands the files out in the order of the selection,
-//! - [`FileHandler::generate_concatenated_content_simple`] orchestrates them, keeping
-//!   the blocking work off the async runtime and honouring cancellation. What to
+//! - [`FileHandler::generate`] orchestrates them and honours cancellation. What to
 //!   generate is described by a [`GenerationRequest`]; a [`GenerationObserver`] can
 //!   follow the progress.
 //!
 //! How large a document will be can be told beforehand, without IO, from the sizes
 //! the scan has recorded: [`FileHandler::estimate_output_size`].
 
+use crate::cancellation::Cancellation;
 use crate::file_detection::{self, has_binary_extension};
-use crate::read_ahead::{Limits, Probed, ReadAhead, Source};
+use crate::read_ahead::{read_ahead, Limits, Probed, Source};
 #[cfg(test)]
 use crate::DEFAULT_MAX_FILE_SIZE;
 use crate::{CoreError, FileItem, TreeGenerator};
@@ -22,8 +22,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// Placeholder emitted instead of the content of binary / undecodable files.
 const BINARY_CONTENT_MARKER: &str = "[BINARY OR NON-UTF8 FILE - CONTENT SKIPPED]";
@@ -125,18 +124,18 @@ fn display_path(
 /// file, `None` for a directory (which the generation skips silently).
 ///
 /// This is what the generation reads ahead of the document it builds (see
-/// [`ReadAhead`]). Both steps perform blocking IO.
+/// [`read_ahead`]). Both steps perform blocking IO.
 ///
 /// An entry never fails: a file that cannot be read (e.g. deleted since the scan)
 /// yields an inline marker, so that a single bad file does not abort the whole
 /// generation.
-struct SelectedEntries {
-    paths: Vec<PathBuf>,
+struct SelectedEntries<'a> {
+    paths: &'a [PathBuf],
     /// Files larger than this many bytes yield a marker instead of their content.
     max_file_size: u64,
 }
 
-impl Source for SelectedEntries {
+impl Source for SelectedEntries<'_> {
     type Entry = Option<String>;
 
     fn len(&self) -> usize {
@@ -289,9 +288,9 @@ fn decode_windows_1252(bytes: &[u8]) -> String {
 /// | 6       | 0.76 s                |
 /// | 8       | 0.80 s                |
 ///
-/// Each of these threads is one of Tokio's blocking pool, held from the first file to
-/// the last: also while it waits for the document to catch up. Several generations
-/// at a time hold as many each.
+/// Each of these threads is started for the generation and lives from its first file
+/// to its last: also while it waits for the document to catch up. Several generations
+/// at a time have as many each.
 const MAX_READ_THREADS: usize = 4;
 
 /// The most files that are being read or waiting to be appended beyond those the
@@ -389,11 +388,16 @@ fn drop_incomplete_utf8_tail(bytes: &mut Vec<u8>) {
 }
 
 /// What a generation produces: which files, in which layout, under which limits.
-pub struct GenerationRequest<'a> {
+///
+/// The request owns what it names, so that the same request serves the blocking
+/// generation and the one that runs it on another thread (`generate_async`, with the
+/// feature `tokio`).
+#[derive(Debug, Clone)]
+pub struct GenerationRequest {
     /// The files whose content is embedded, in output order.
-    pub selected_files: &'a [PathBuf],
+    pub selected_files: Vec<PathBuf>,
     /// The project root; display paths and the tree are relative to it.
-    pub root_path: &'a Path,
+    pub root_path: PathBuf,
     /// `true` if the document starts with a directory tree of the project.
     pub include_tree: bool,
     /// The listing the tree is drawn from (see [`TreeGenerator::generate_tree`]).
@@ -425,12 +429,23 @@ pub struct GenerationRequest<'a> {
 /// trait is nevertheless the way to learn that a file has been appended: it is how
 /// the tests cancel a generation at an exact point between two files instead of
 /// racing against it, and where a progress display would hook in.
-pub trait GenerationObserver: Sync {
+///
+/// The observer is called on the thread that builds the document: the one that called
+/// [`FileHandler::generate`].
+pub trait GenerationObserver {
     /// The block of `file_path` has been appended to the document.
     fn file_appended(&self, _file_path: &Path) {}
 }
 
 impl GenerationObserver for () {}
+
+/// A shared observer, for a caller that hands its observer over (`generate_async`)
+/// and wants to keep it.
+impl<O: GenerationObserver + ?Sized> GenerationObserver for std::sync::Arc<O> {
+    fn file_appended(&self, file_path: &Path) {
+        (**self).file_appended(file_path);
+    }
+}
 
 /// A utility struct for handling file-related operations.
 ///
@@ -441,39 +456,54 @@ impl FileHandler {
     /// Generates a single string by concatenating the content of selected files.
     ///
     /// It includes a header with metadata, an optional directory tree, and formatted
-    /// content blocks for each selected file. This operation is cancellable between
-    /// files. File IO runs on the blocking thread pool, not on the async runtime.
+    /// content blocks for each selected file. The call blocks until the document is
+    /// built; raising `cancel_flag` (from another thread, or from the observer) ends
+    /// it between two files with [`CoreError::Cancelled`]. No async runtime is
+    /// involved; with the feature `tokio` there is `generate_async` for callers that
+    /// have one.
     ///
-    /// The files are read on several threads, a bounded amount ahead of the document
-    /// (`READ_AHEAD_FILES`, `READ_AHEAD_BYTES`). The document is the same as if
-    /// they were read one after the other, and so is what the observer is told.
+    /// The files are read on several threads of the generation's own, a bounded
+    /// amount ahead of the document (`READ_AHEAD_FILES`, `READ_AHEAD_BYTES`,
+    /// `MAX_READ_THREADS`). The document is put together on the calling thread, where
+    /// the observer is called as well. It is the same as if the files were read one
+    /// after the other, and so is what the observer is told.
     ///
-    /// When the generation returns, successfully or not, it reads no file any more:
-    /// it has waited for the reads that were running. That wait is as long as the
-    /// slowest of them, so a file that hangs when it is opened or read (a FIFO, a
-    /// network drive that does not answer) among the up to `READ_AHEAD_FILES` files
-    /// ahead delays the return of a generation that was cancelled through the flag or
-    /// refused for its size, although its own file never was that one. When the
-    /// future is dropped instead (the task is aborted), nothing can be waited for: no
-    /// further file is opened, and at most `MAX_READ_THREADS` reads that were
-    /// running at that moment still run to their end.
+    /// When the generation returns, successfully or not, it reads no file any more
+    /// and none of its threads is left: it has waited for the reads that were
+    /// running. That wait is as long as the slowest of them, so a file that hangs
+    /// when it is opened or read (a FIFO, a network drive that does not answer) among
+    /// the up to `READ_AHEAD_FILES` files ahead delays the return of a generation
+    /// that was cancelled or refused for its size, although its own file never was
+    /// that one.
     ///
     /// Files that cannot be read get an inline marker instead of aborting the generation.
     /// A document never grows beyond `max_output_size`: the generation ends with
     /// [`CoreError::OutputTooLarge`] before the part is appended that would exceed it.
-    pub async fn generate_concatenated_content_simple(
-        request: GenerationRequest<'_>,
-        cancel_flag: Arc<AtomicBool>,
+    /// [`CoreError::WorkerFailed`] is what a generation ends with whose reading
+    /// threads panicked or could not be started. A panic of the observer is passed on
+    /// to the caller, after the reading threads have ended.
+    pub fn generate(
+        request: GenerationRequest,
+        cancel_flag: &AtomicBool,
         observer: &impl GenerationObserver,
     ) -> Result<String, CoreError> {
-        Self::generate_reading_ahead(request, cancel_flag, observer, read_ahead_limits()).await
+        Self::generate_until(request, Cancellation::requested_by(cancel_flag), observer)
     }
 
-    /// [`Self::generate_concatenated_content_simple`], reading `limits` ahead of the
-    /// document. The document does not depend on them.
-    async fn generate_reading_ahead(
-        request: GenerationRequest<'_>,
-        cancel_flag: Arc<AtomicBool>,
+    /// [`Self::generate`], ended by whatever `cancellation` stands for.
+    pub(crate) fn generate_until(
+        request: GenerationRequest,
+        cancellation: Cancellation<'_>,
+        observer: &impl GenerationObserver,
+    ) -> Result<String, CoreError> {
+        Self::generate_reading_ahead(request, cancellation, observer, read_ahead_limits())
+    }
+
+    /// [`Self::generate_until`], reading `limits` ahead of the document. The document
+    /// does not depend on them.
+    fn generate_reading_ahead(
+        request: GenerationRequest,
+        cancellation: Cancellation<'_>,
         observer: &impl GenerationObserver,
         limits: Limits,
     ) -> Result<String, CoreError> {
@@ -505,7 +535,7 @@ impl FileHandler {
 
         if include_tree {
             let tree =
-                TreeGenerator::generate_tree(&items_for_tree, root_path, &tree_ignore_patterns);
+                TreeGenerator::generate_tree(&items_for_tree, &root_path, &tree_ignore_patterns);
             if !fits(document.len(), OutputDocument::tree_section_len(&tree)) {
                 return Err(too_large());
             }
@@ -515,29 +545,26 @@ impl FileHandler {
         drop(items_for_tree);
 
         // The files are read ahead of the document, on several threads; the document
-        // is put together here, in the order of the selection.
-        let mut entries = ReadAhead::start(
-            SelectedEntries {
-                paths: selected_files.to_vec(),
-                max_file_size,
-            },
-            limits,
-        );
-        let appended = async {
-            for file_path in selected_files {
-                // Check for cancellation at the start of each file processing step.
-                // `SeqCst` provides the strongest memory ordering guarantee, ensuring
-                // that changes to the flag from other threads are immediately visible.
-                if cancel_flag.load(Ordering::SeqCst) {
+        // is put together here, in the order of the selection. However that ends, no
+        // file is read once `read_ahead` has returned.
+        let entries = SelectedEntries {
+            paths: &selected_files,
+            max_file_size,
+        };
+        read_ahead(&entries, limits, |entries| {
+            for file_path in &selected_files {
+                // Checked at the start of each file, so a cancellation takes effect
+                // between two files.
+                if cancellation.is_cancelled() {
                     return Err(CoreError::Cancelled);
                 }
 
                 // Directories in the selection list are silently skipped.
-                let Some(body) = entries.next().await?.flatten() else {
+                let Some(body) = entries.next()?.flatten() else {
                     continue;
                 };
 
-                let display_path = display_path(file_path, root_path, use_relative_paths)?;
+                let display_path = display_path(file_path, &root_path, use_relative_paths)?;
                 let block_len = OutputDocument::file_block_len(&display_path, &body);
                 if !fits(document.len(), block_len) {
                     return Err(too_large());
@@ -546,11 +573,7 @@ impl FileHandler {
                 observer.file_appended(file_path);
             }
             Ok(())
-        }
-        .await;
-        // However the generation ends, no file is read once it has returned.
-        entries.stop().await;
-        appended?;
+        })?;
         Ok(document.finish())
     }
 
@@ -680,21 +703,36 @@ mod tests {
     use std::fs::{self, File};
     use std::io::Write;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use tempfile::TempDir;
 
+    /// A generation that reads `limits` ahead and is cancelled through `cancel_flag`.
+    fn generate_reading_ahead(
+        request: GenerationRequest,
+        cancel_flag: &AtomicBool,
+        observer: &impl GenerationObserver,
+        limits: Limits,
+    ) -> Result<String, CoreError> {
+        FileHandler::generate_reading_ahead(
+            request,
+            Cancellation::requested_by(cancel_flag),
+            observer,
+            limits,
+        )
+    }
+
     /// Runs a generation with the default size limit and without an observer.
-    async fn generate(
+    fn generate(
         selected_files: &[PathBuf],
         root_path: &Path,
         include_tree: bool,
         items_for_tree: Vec<FileItem>,
         tree_ignore_patterns: HashSet<String>,
         use_relative_paths: bool,
-        cancel_flag: Arc<AtomicBool>,
+        cancel_flag: &AtomicBool,
     ) -> Result<String, CoreError> {
-        FileHandler::generate_concatenated_content_simple(
+        FileHandler::generate(
             request(
                 selected_files,
                 root_path,
@@ -706,21 +744,20 @@ mod tests {
             cancel_flag,
             &(),
         )
-        .await
     }
 
     /// A request with the default size limit.
-    fn request<'a>(
-        selected_files: &'a [PathBuf],
-        root_path: &'a Path,
+    fn request(
+        selected_files: &[PathBuf],
+        root_path: &Path,
         include_tree: bool,
         items_for_tree: Vec<FileItem>,
         tree_ignore_patterns: HashSet<String>,
         use_relative_paths: bool,
-    ) -> GenerationRequest<'a> {
+    ) -> GenerationRequest {
         GenerationRequest {
-            selected_files,
-            root_path,
+            selected_files: selected_files.to_vec(),
+            root_path: root_path.to_path_buf(),
             include_tree,
             items_for_tree,
             tree_ignore_patterns,
@@ -732,11 +769,11 @@ mod tests {
     }
 
     /// A request without a tree whose document may weigh `max_output_size` bytes.
-    fn request_with_limit<'a>(
-        selected_files: &'a [PathBuf],
-        root_path: &'a Path,
+    fn request_with_limit(
+        selected_files: &[PathBuf],
+        root_path: &Path,
         max_output_size: u64,
-    ) -> GenerationRequest<'a> {
+    ) -> GenerationRequest {
         GenerationRequest {
             max_output_size,
             ..request(
@@ -822,8 +859,8 @@ mod tests {
             .collect()
     }
 
-    #[tokio::test]
-    async fn concatenated_content_relative_with_tree() {
+    #[test]
+    fn concatenated_content_relative_with_tree() {
         let (_dir, root) = setup_test_environment();
         let project_name = root.file_name().unwrap().to_str().unwrap();
 
@@ -838,9 +875,8 @@ mod tests {
             all_items,
             HashSet::new(),
             true,
-            Arc::new(AtomicBool::new(false)),
+            &AtomicBool::new(false),
         )
-        .await
         .unwrap();
 
         let content = portable_paths(&content);
@@ -854,8 +890,8 @@ mod tests {
         });
     }
 
-    #[tokio::test]
-    async fn concatenated_content_absolute_no_tree() {
+    #[test]
+    fn concatenated_content_absolute_no_tree() {
         let (_dir, root) = setup_test_environment();
         let selected_files = vec![root.join("src/main.rs"), root.join("README.md")];
         let content = generate(
@@ -865,9 +901,8 @@ mod tests {
             vec![],
             HashSet::new(),
             false,
-            Arc::new(AtomicBool::new(false)),
+            &AtomicBool::new(false),
         )
-        .await
         .unwrap();
 
         let content = portable_paths(&content.replace(root.to_str().unwrap(), "[ROOT]"));
@@ -878,8 +913,8 @@ mod tests {
         });
     }
 
-    #[tokio::test]
-    async fn concatenated_content_with_tree_ignores() {
+    #[test]
+    fn concatenated_content_with_tree_ignores() {
         let (_dir, root) = setup_test_environment();
         let project_name = root.file_name().unwrap().to_str().unwrap();
         let selected_files = vec![
@@ -907,9 +942,8 @@ mod tests {
             all_items,
             tree_ignore_patterns,
             true,
-            Arc::new(AtomicBool::new(false)),
+            &AtomicBool::new(false),
         )
-        .await
         .unwrap();
 
         let content = portable_paths(&content);
@@ -923,8 +957,8 @@ mod tests {
         });
     }
 
-    #[tokio::test]
-    async fn content_reading_edge_cases() {
+    #[test]
+    fn content_reading_edge_cases() {
         let (_dir, root) = setup_test_environment();
         let project_name = root.file_name().unwrap().to_str().unwrap();
         let selected_files = vec![root.join("huge_file.log"), root.join("assets/data.bin")];
@@ -935,9 +969,8 @@ mod tests {
             vec![],
             HashSet::new(),
             true,
-            Arc::new(AtomicBool::new(false)),
+            &AtomicBool::new(false),
         )
-        .await
         .unwrap();
 
         let content = portable_paths(&content);
@@ -974,7 +1007,7 @@ mod tests {
     }
 
     /// Runs a generation without tree and with relative paths for the given selection.
-    async fn generate_plain(selected_files: &[PathBuf], root: &Path) -> Result<String, CoreError> {
+    fn generate_plain(selected_files: &[PathBuf], root: &Path) -> Result<String, CoreError> {
         generate(
             selected_files,
             root,
@@ -982,9 +1015,8 @@ mod tests {
             vec![],
             HashSet::new(),
             true,
-            Arc::new(AtomicBool::new(false)),
+            &AtomicBool::new(false),
         )
-        .await
     }
 
     /// Extracts the body of the file block whose display path ends with `name`.
@@ -997,8 +1029,8 @@ mod tests {
         &content[start..start + end]
     }
 
-    #[tokio::test]
-    async fn generate_content_marks_unreadable_file_and_continues() {
+    #[test]
+    fn generate_content_marks_unreadable_file_and_continues() {
         let (_dir, root) = setup_test_environment();
 
         let selected_files = vec![
@@ -1008,7 +1040,6 @@ mod tests {
         ];
 
         let content = generate_plain(&selected_files, &root)
-            .await
             .expect("an unreadable file must not abort the generation");
 
         assert_eq!(
@@ -1027,14 +1058,14 @@ mod tests {
         assert!(file_block_body(&content, "src/main.rs").starts_with("fn main() {"));
     }
 
-    #[tokio::test]
-    async fn latin1_text_file_is_included_with_its_characters_intact() {
+    #[test]
+    fn latin1_text_file_is_included_with_its_characters_intact() {
         let (_dir, root) = setup_test_environment();
         let latin1_path = root.join("legacy.txt");
         // "Größe: Können wir? Ja." encoded as Latin-1: 0xF6, 0xDF are not valid UTF-8.
         fs::write(&latin1_path, b"Gr\xf6\xdfe: K\xf6nnen wir? Ja.\n").unwrap();
 
-        let content = generate_plain(&[latin1_path], &root).await.unwrap();
+        let content = generate_plain(&[latin1_path], &root).unwrap();
 
         assert_eq!(
             file_block_body(&content, "legacy.txt"),
@@ -1060,14 +1091,14 @@ mod tests {
         assert_eq!(decode_windows_1252(b"\x81"), "\u{0081}");
     }
 
-    #[tokio::test]
-    async fn non_utf8_file_with_nul_bytes_is_skipped_as_binary() {
+    #[test]
+    fn non_utf8_file_with_nul_bytes_is_skipped_as_binary() {
         let (_dir, root) = setup_test_environment();
         // A text extension must not override binary-looking content (e.g. UTF-16).
         let binary_path = root.join("utf16.txt");
         fs::write(&binary_path, b"\xff\xfeh\x00i\x00").unwrap();
 
-        let content = generate_plain(&[binary_path], &root).await.unwrap();
+        let content = generate_plain(&[binary_path], &root).unwrap();
 
         assert_eq!(
             file_block_body(&content, "utf16.txt"),
@@ -1106,8 +1137,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn concatenated_content_handles_empty_selection() {
+    #[test]
+    fn concatenated_content_handles_empty_selection() {
         let (_dir, root) = setup_test_environment();
         let project_name = root.file_name().unwrap().to_str().unwrap();
 
@@ -1121,9 +1152,8 @@ mod tests {
             vec![], // no items for tree either
             HashSet::new(),
             true,
-            Arc::new(AtomicBool::new(false)),
+            &AtomicBool::new(false),
         )
-        .await
         .unwrap();
 
         let content = portable_paths(&content);
@@ -1138,8 +1168,8 @@ mod tests {
         });
     }
 
-    #[tokio::test]
-    async fn concatenated_content_handles_file_without_final_newline() {
+    #[test]
+    fn concatenated_content_handles_file_without_final_newline() {
         let (_dir, root) = setup_test_environment();
         let project_name = root.file_name().unwrap().to_str().unwrap();
 
@@ -1160,9 +1190,8 @@ mod tests {
             vec![],
             HashSet::new(),
             true,
-            Arc::new(AtomicBool::new(false)),
+            &AtomicBool::new(false),
         )
-        .await
         .unwrap();
 
         let content = portable_paths(&content);
@@ -1178,8 +1207,8 @@ mod tests {
         });
     }
 
-    #[tokio::test]
-    async fn concatenated_content_handles_special_path_characters() {
+    #[test]
+    fn concatenated_content_handles_special_path_characters() {
         let (_dir, root) = setup_test_environment();
         let project_name = root.file_name().unwrap().to_str().unwrap();
 
@@ -1207,9 +1236,8 @@ mod tests {
             all_items,
             HashSet::new(),
             true,
-            Arc::new(AtomicBool::new(false)),
+            &AtomicBool::new(false),
         )
-        .await
         .unwrap();
 
         // --- Assert ---
@@ -1225,8 +1253,8 @@ mod tests {
         });
     }
 
-    #[tokio::test]
-    async fn content_reading_handles_exact_size_boundary() {
+    #[test]
+    fn content_reading_handles_exact_size_boundary() {
         let (_dir, root) = setup_test_environment();
         let project_name = root.file_name().unwrap().to_str().unwrap();
 
@@ -1254,9 +1282,8 @@ mod tests {
             vec![],
             HashSet::new(),
             true,
-            Arc::new(AtomicBool::new(false)),
+            &AtomicBool::new(false),
         )
-        .await
         .unwrap();
 
         // --- Assert ---
@@ -1272,8 +1299,8 @@ mod tests {
         });
     }
 
-    #[tokio::test]
-    async fn concatenated_content_skips_directories_in_selection() {
+    #[test]
+    fn concatenated_content_skips_directories_in_selection() {
         let (_dir, root) = setup_test_environment();
         let project_name = root.file_name().unwrap().to_str().unwrap();
 
@@ -1287,9 +1314,8 @@ mod tests {
             vec![],
             HashSet::new(),
             true,
-            Arc::new(AtomicBool::new(false)),
+            &AtomicBool::new(false),
         )
-        .await
         .unwrap();
 
         // The snapshot should only contain the content of main.rs.
@@ -1305,8 +1331,8 @@ mod tests {
         });
     }
 
-    #[tokio::test]
-    async fn concatenated_content_handles_root_path_without_parent() {
+    #[test]
+    fn concatenated_content_handles_root_path_without_parent() {
         // This test covers the `else` branch of `root_path.parent()`
         let (_dir, mut root) = setup_test_environment();
         let readme_path = root.join("README.md");
@@ -1322,9 +1348,8 @@ mod tests {
             vec![],
             HashSet::new(),
             true,
-            Arc::new(AtomicBool::new(false)),
+            &AtomicBool::new(false),
         )
-        .await
         .unwrap();
 
         // In this case, `use_relative_paths` falls back to the full, absolute path.
@@ -1351,8 +1376,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn generate_content_can_be_cancelled_deterministically() {
+    #[test]
+    fn generate_content_can_be_cancelled_deterministically() {
         let (_dir, root) = setup_test_environment();
         let selected_files = vec![root.join("src/main.rs"), root.join("README.md")];
         let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -1361,12 +1386,11 @@ mod tests {
             appended: Default::default(),
         };
 
-        let result = FileHandler::generate_concatenated_content_simple(
+        let result = FileHandler::generate(
             request(&selected_files, &root, false, vec![], HashSet::new(), true),
-            cancel_flag,
+            &cancel_flag,
             &observer,
-        )
-        .await;
+        );
 
         assert!(
             matches!(result, Err(CoreError::Cancelled)),
@@ -1379,8 +1403,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn observer_is_told_about_every_appended_file_but_not_about_directories() {
+    #[test]
+    fn observer_is_told_about_every_appended_file_but_not_about_directories() {
         let (_dir, root) = setup_test_environment();
         let selected_files = vec![
             root.join("src/main.rs"),
@@ -1392,12 +1416,11 @@ mod tests {
             appended: Default::default(),
         };
 
-        FileHandler::generate_concatenated_content_simple(
+        FileHandler::generate(
             request(&selected_files, &root, false, vec![], HashSet::new(), true),
-            Arc::new(AtomicBool::new(false)),
+            &AtomicBool::new(false),
             &observer,
         )
-        .await
         .unwrap();
 
         assert_eq!(
@@ -1406,8 +1429,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn size_limit_of_the_request_decides_which_files_are_inlined() {
+    #[test]
+    fn size_limit_of_the_request_decides_which_files_are_inlined() {
         let (_dir, root) = setup_test_environment();
         let small = root.join("small.txt");
         let large = root.join("large.txt");
@@ -1417,13 +1440,7 @@ mod tests {
         let mut request = request(&selected_files, &root, false, vec![], HashSet::new(), true);
         request.max_file_size = 5;
 
-        let content = FileHandler::generate_concatenated_content_simple(
-            request,
-            Arc::new(AtomicBool::new(false)),
-            &(),
-        )
-        .await
-        .unwrap();
+        let content = FileHandler::generate(request, &AtomicBool::new(false), &()).unwrap();
 
         assert_eq!(file_block_body(&content, "small.txt"), "12345\n");
         assert_eq!(
@@ -1461,43 +1478,39 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn generation_stops_before_the_document_exceeds_its_size_limit() {
+    #[test]
+    fn generation_stops_before_the_document_exceeds_its_size_limit() {
         let (_dir, root) = setup_test_environment();
         let first = root.join("first.txt");
         let second = root.join("second.txt");
         fs::write(&first, "a".repeat(600)).unwrap();
         fs::write(&second, "b".repeat(600)).unwrap();
         let selected_files = vec![first.clone(), second];
-        async fn generate_within(
+        fn generate_within(
             selected_files: &[PathBuf],
             root: &Path,
             max_output_size: u64,
             observer: &impl GenerationObserver,
         ) -> Result<String, CoreError> {
-            FileHandler::generate_concatenated_content_simple(
+            FileHandler::generate(
                 request_with_limit(selected_files, root, max_output_size),
-                Arc::new(AtomicBool::new(false)),
+                &AtomicBool::new(false),
                 observer,
             )
-            .await
         }
         let files = selected_files.as_slice();
 
         // Without a limit: this is how large the document is.
-        let unlimited = generate_within(files, &root, u64::MAX, &()).await.unwrap();
+        let unlimited = generate_within(files, &root, u64::MAX, &()).unwrap();
         let size = unlimited.len() as u64;
         assert!((1200..1400).contains(&size), "{size}");
 
         // A limit of exactly its size is met, a byte less is not.
         assert_eq!(
-            generate_within(files, &root, size, &())
-                .await
-                .unwrap()
-                .len() as u64,
+            generate_within(files, &root, size, &()).unwrap().len() as u64,
             size
         );
-        let result = generate_within(files, &root, size - 1, &()).await;
+        let result = generate_within(files, &root, size - 1, &());
         assert!(
             matches!(result, Err(CoreError::OutputTooLarge { limit }) if limit == size - 1),
             "{result:?}"
@@ -1510,50 +1523,37 @@ mod tests {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             appended: Default::default(),
         };
-        let result = generate_within(files, &root, 1000, &observer).await;
+        let result = generate_within(files, &root, 1000, &observer);
         assert!(matches!(result, Err(CoreError::OutputTooLarge { .. })));
         assert_eq!(*observer.appended.lock().unwrap(), vec![first]);
     }
 
     /// The expected size is a hint: it neither lifts the limit nor reserves beyond it.
-    #[tokio::test]
-    async fn expected_size_does_not_change_what_is_generated() {
+    #[test]
+    fn expected_size_does_not_change_what_is_generated() {
         let (_dir, root) = setup_test_environment();
         let selected_files = vec![root.join("README.md")];
         let generate_expecting = |expected_output_size| {
             let mut request = request_with_limit(&selected_files, &root, 4096);
             request.expected_output_size = expected_output_size;
-            async move {
-                FileHandler::generate_concatenated_content_simple(
-                    request,
-                    Arc::new(AtomicBool::new(false)),
-                    &(),
-                )
-                .await
-                .unwrap()
-            }
+            FileHandler::generate(request, &AtomicBool::new(false), &()).unwrap()
         };
         let body_of = |document: String| file_block_body(&document, "README.md").to_string();
 
-        let plain = body_of(generate_expecting(0).await);
+        let plain = body_of(generate_expecting(0));
         assert_eq!(plain, "This is the main readme.\n");
-        assert_eq!(body_of(generate_expecting(100).await), plain);
-        assert_eq!(body_of(generate_expecting(u64::MAX).await), plain);
+        assert_eq!(body_of(generate_expecting(100)), plain);
+        assert_eq!(body_of(generate_expecting(u64::MAX)), plain);
     }
 
-    #[tokio::test]
-    async fn a_tree_alone_can_exceed_the_size_limit() {
+    #[test]
+    fn a_tree_alone_can_exceed_the_size_limit() {
         let (_dir, root) = setup_test_environment();
         let items = create_file_items(&root, &["src", "src/main.rs", "README.md"]);
         let mut request = request(&[], &root, true, items, HashSet::new(), true);
         request.max_output_size = 80;
 
-        let result = FileHandler::generate_concatenated_content_simple(
-            request,
-            Arc::new(AtomicBool::new(false)),
-            &(),
-        )
-        .await;
+        let result = FileHandler::generate(request, &AtomicBool::new(false), &());
         assert!(matches!(
             result,
             Err(CoreError::OutputTooLarge { limit: 80 })
@@ -1571,8 +1571,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn estimated_size_is_close_to_the_generated_document_and_not_below_it() {
+    #[test]
+    fn estimated_size_is_close_to_the_generated_document_and_not_below_it() {
         let (_dir, root) = setup_test_environment();
         fs::write(root.join("src/big.rs"), "let x = 1;\n".repeat(4000)).unwrap();
         let listed = [
@@ -1604,9 +1604,8 @@ mod tests {
                 items.clone(),
                 HashSet::new(),
                 true,
-                Arc::new(AtomicBool::new(false)),
+                &AtomicBool::new(false),
             )
-            .await
             .unwrap();
             let actual = document.len() as u64;
 
@@ -1651,8 +1650,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn generate_content_cancelled_before_start_returns_cancelled() {
+    #[test]
+    fn generate_content_cancelled_before_start_returns_cancelled() {
         let (_dir, root) = setup_test_environment();
         // Even an unreadable file must not mask a cancellation.
         let selected_files = vec![root.join("does_not_exist.txt")];
@@ -1664,9 +1663,8 @@ mod tests {
             vec![],
             HashSet::new(),
             true,
-            Arc::new(AtomicBool::new(true)),
-        )
-        .await;
+            &AtomicBool::new(true),
+        );
 
         assert!(matches!(result, Err(CoreError::Cancelled)));
     }
@@ -1739,7 +1737,7 @@ mod tests {
         selected.iter().filter(|p| !p.is_dir()).cloned().collect()
     }
 
-    fn mixed_request<'a>(selected: &'a [PathBuf], root: &'a Path) -> GenerationRequest<'a> {
+    fn mixed_request(selected: &[PathBuf], root: &Path) -> GenerationRequest {
         GenerationRequest {
             max_file_size: 30_000,
             ..request(selected, root, false, vec![], HashSet::new(), true)
@@ -1751,20 +1749,15 @@ mod tests {
         document.split_once('\n').unwrap().1
     }
 
-    #[tokio::test]
-    async fn document_does_not_depend_on_how_far_is_read_ahead() {
+    #[test]
+    fn document_does_not_depend_on_how_far_is_read_ahead() {
         let (_dir, root) = setup_test_environment();
         let selected = mixed_selection(&root, 40);
         let never = || Arc::new(AtomicBool::new(false));
 
-        let one_by_one = FileHandler::generate_reading_ahead(
-            mixed_request(&selected, &root),
-            never(),
-            &(),
-            ONE_BY_ONE,
-        )
-        .await
-        .unwrap();
+        let one_by_one =
+            generate_reading_ahead(mixed_request(&selected, &root), &never(), &(), ONE_BY_ONE)
+                .unwrap();
 
         // The blocks are those of the selection, in its order, each kind as expected.
         let block_starts: Vec<&str> = one_by_one
@@ -1794,14 +1787,9 @@ mod tests {
             ..FAR_AHEAD
         };
         for limits in [FAR_AHEAD, tight, read_ahead_limits()] {
-            let read_ahead = FileHandler::generate_reading_ahead(
-                mixed_request(&selected, &root),
-                never(),
-                &(),
-                limits,
-            )
-            .await
-            .unwrap();
+            let read_ahead =
+                generate_reading_ahead(mixed_request(&selected, &root), &never(), &(), limits)
+                    .unwrap();
             assert!(
                 without_date(&read_ahead) == without_date(&one_by_one),
                 "The document differs when read with {limits:?}"
@@ -1809,110 +1797,175 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn observer_hears_of_the_files_in_the_order_of_the_selection_when_reading_ahead() {
+    #[test]
+    fn observer_hears_of_the_files_in_the_order_of_the_selection_when_reading_ahead() {
         let (_dir, root) = setup_test_environment();
         let selected = mixed_selection(&root, 40);
         let observer = Recorder::default();
 
-        FileHandler::generate_reading_ahead(
+        generate_reading_ahead(
             mixed_request(&selected, &root),
-            Arc::new(AtomicBool::new(false)),
+            &AtomicBool::new(false),
             &observer,
             FAR_AHEAD,
         )
-        .await
         .unwrap();
 
         assert_eq!(*observer.appended.lock().unwrap(), files_of(&selected));
     }
 
-    /// The workers queue for the one thread there is; the first of them does all the
-    /// reading, and the generation neither waits for a thread it cannot get nor
-    /// changes its result.
+    /// A generation that ends early takes its threads with it: the next one is none
+    /// the worse for it.
     #[test]
-    fn generation_works_with_a_single_blocking_thread() {
+    fn a_generation_that_ends_early_leaves_nothing_behind_for_the_next_one() {
         let (_dir, root) = setup_test_environment();
         let selected = mixed_selection(&root, 20);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .max_blocking_threads(1)
-            .build()
-            .unwrap();
-
-        runtime.block_on(async {
-            let generate = |limits| {
-                FileHandler::generate_reading_ahead(
-                    mixed_request(&selected, &root),
-                    Arc::new(AtomicBool::new(false)),
-                    &(),
-                    limits,
-                )
-            };
-            let one_by_one = generate(ONE_BY_ONE).await.unwrap();
-            for limits in [FAR_AHEAD, read_ahead_limits()] {
-                let read_ahead = generate(limits).await.unwrap();
-                assert!(
-                    without_date(&read_ahead) == without_date(&one_by_one),
-                    "The document differs when read with {limits:?}"
-                );
-            }
-
-            // A generation that ends early leaves the thread to the next one.
-            let observer = Recorder {
-                cancel_after: Some(3),
-                ..Recorder::default()
-            };
-            let cancelled = FileHandler::generate_reading_ahead(
+        let generate = |limits| {
+            generate_reading_ahead(
                 mixed_request(&selected, &root),
-                observer.cancel_flag.clone(),
-                &observer,
-                read_ahead_limits(),
-            )
-            .await;
-            assert!(matches!(cancelled, Err(CoreError::Cancelled)));
-            let again = generate(read_ahead_limits()).await.unwrap();
-            assert!(without_date(&again) == without_date(&one_by_one));
-        });
-    }
-
-    /// Generations at the same time share the blocking pool and nothing else.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn generations_at_the_same_time_do_not_disturb_each_other() {
-        let (_dir, root) = setup_test_environment();
-        let selected = mixed_selection(&root, 20);
-        let reversed: Vec<PathBuf> = selected.iter().rev().cloned().collect();
-        let generate = |selected, limits| {
-            FileHandler::generate_reading_ahead(
-                mixed_request(selected, &root),
-                Arc::new(AtomicBool::new(false)),
+                &AtomicBool::new(false),
                 &(),
                 limits,
             )
         };
-        let expected = generate(&selected, ONE_BY_ONE).await.unwrap();
-        let expected_reversed = generate(&reversed, ONE_BY_ONE).await.unwrap();
+        let one_by_one = generate(ONE_BY_ONE).unwrap();
 
-        let (a, b, c, d, e, f) = tokio::join!(
-            generate(&selected, read_ahead_limits()),
-            generate(&reversed, read_ahead_limits()),
-            generate(&selected, FAR_AHEAD),
-            generate(&reversed, FAR_AHEAD),
-            generate(&selected, read_ahead_limits()),
-            generate(&reversed, ONE_BY_ONE),
+        let observer = Recorder {
+            cancel_after: Some(3),
+            ..Recorder::default()
+        };
+        let cancelled = generate_reading_ahead(
+            mixed_request(&selected, &root),
+            &observer.cancel_flag,
+            &observer,
+            read_ahead_limits(),
         );
+        assert!(matches!(cancelled, Err(CoreError::Cancelled)));
 
-        for document in [a, c, e] {
-            assert!(without_date(&document.unwrap()) == without_date(&expected));
+        let again = generate(read_ahead_limits()).unwrap();
+        assert!(without_date(&again) == without_date(&one_by_one));
+    }
+
+    /// Generations at the same time, each on a thread of the caller, share nothing.
+    #[test]
+    fn generations_at_the_same_time_do_not_disturb_each_other() {
+        let (_dir, root) = setup_test_environment();
+        let selected = mixed_selection(&root, 20);
+        let reversed: Vec<PathBuf> = selected.iter().rev().cloned().collect();
+        let generate = |selected: &[PathBuf], limits| {
+            generate_reading_ahead(
+                mixed_request(selected, &root),
+                &AtomicBool::new(false),
+                &(),
+                limits,
+            )
+            .unwrap()
+        };
+        let expected = generate(&selected, ONE_BY_ONE);
+        let expected_reversed = generate(&reversed, ONE_BY_ONE);
+
+        let documents: Vec<(bool, String)> = std::thread::scope(|threads| {
+            let generations: Vec<_> = [
+                (false, read_ahead_limits()),
+                (true, read_ahead_limits()),
+                (false, FAR_AHEAD),
+                (true, FAR_AHEAD),
+                (false, read_ahead_limits()),
+                (true, ONE_BY_ONE),
+            ]
+            .into_iter()
+            .map(|(is_reversed, limits)| {
+                let selected = if is_reversed { &reversed } else { &selected };
+                let generate = &generate;
+                threads.spawn(move || (is_reversed, generate(selected, limits)))
+            })
+            .collect();
+            generations
+                .into_iter()
+                .map(|generation| generation.join().unwrap())
+                .collect()
+        });
+
+        assert_eq!(documents.len(), 6);
+        for (is_reversed, document) in documents {
+            let expected = if is_reversed {
+                &expected_reversed
+            } else {
+                &expected
+            };
+            assert!(without_date(&document) == without_date(expected));
         }
-        for document in [b, d, f] {
-            assert!(without_date(&document.unwrap()) == without_date(&expected_reversed));
+    }
+
+    /// The observer is called on the thread of the caller, so it needs neither be
+    /// shared between threads nor outlive the call; a shared one works as well.
+    #[test]
+    fn the_observer_is_called_on_the_calling_thread() {
+        struct OnThread {
+            expected: std::thread::ThreadId,
+            // Neither `Send` nor `Sync`.
+            calls: std::rc::Rc<std::cell::Cell<usize>>,
         }
+        impl GenerationObserver for OnThread {
+            fn file_appended(&self, _file_path: &Path) {
+                assert_eq!(std::thread::current().id(), self.expected);
+                self.calls.set(self.calls.get() + 1);
+            }
+        }
+        let (_dir, root) = setup_test_environment();
+        let selected = mixed_selection(&root, 5);
+        let observer = OnThread {
+            expected: std::thread::current().id(),
+            calls: Default::default(),
+        };
+
+        FileHandler::generate(
+            mixed_request(&selected, &root),
+            &AtomicBool::new(false),
+            &observer,
+        )
+        .unwrap();
+        assert_eq!(observer.calls.get(), files_of(&selected).len());
+
+        let shared = Arc::new(Recorder::default());
+        FileHandler::generate(
+            mixed_request(&selected, &root),
+            &AtomicBool::new(false),
+            &Arc::clone(&shared),
+        )
+        .unwrap();
+        assert_eq!(*shared.appended.lock().unwrap(), files_of(&selected));
+    }
+
+    /// A panic of the observer reaches the caller, and the reading threads have
+    /// ended by then (the call would not return otherwise).
+    #[test]
+    fn a_panic_of_the_observer_is_passed_on_to_the_caller() {
+        struct Panics;
+        impl GenerationObserver for Panics {
+            fn file_appended(&self, _file_path: &Path) {
+                panic!("the observer gives up");
+            }
+        }
+        let (_dir, root) = setup_test_environment();
+        let selected = mixed_selection(&root, 20);
+
+        let panic = std::panic::catch_unwind(|| {
+            FileHandler::generate(
+                mixed_request(&selected, &root),
+                &AtomicBool::new(false),
+                &Panics,
+            )
+        })
+        .unwrap_err();
+
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"the observer gives up"));
     }
 
     /// The files read ahead do not get into the document, and nobody hears of them,
     /// once the generation is cancelled.
-    #[tokio::test]
-    async fn cancellation_takes_effect_between_two_files_however_far_is_read_ahead() {
+    #[test]
+    fn cancellation_takes_effect_between_two_files_however_far_is_read_ahead() {
         let (_dir, root) = setup_test_environment();
         let selected = mixed_selection(&root, 40);
 
@@ -1921,13 +1974,12 @@ mod tests {
                 cancel_after: Some(11),
                 ..Recorder::default()
             };
-            let result = FileHandler::generate_reading_ahead(
+            let result = generate_reading_ahead(
                 mixed_request(&selected, &root),
-                observer.cancel_flag.clone(),
+                &observer.cancel_flag,
                 &observer,
                 limits,
-            )
-            .await;
+            );
 
             assert!(matches!(result, Err(CoreError::Cancelled)), "{result:?}");
             assert_eq!(
@@ -1940,8 +1992,8 @@ mod tests {
 
     /// The limit is checked for every file in turn: what was read ahead neither gets
     /// into the document nor counts towards its size.
-    #[tokio::test]
-    async fn size_limit_ends_the_generation_at_the_same_file_however_far_is_read_ahead() {
+    #[test]
+    fn size_limit_ends_the_generation_at_the_same_file_however_far_is_read_ahead() {
         let (_dir, root) = setup_test_environment();
         let selected: Vec<PathBuf> = (0..200)
             .map(|i| {
@@ -1952,25 +2004,23 @@ mod tests {
             .collect();
         // The document of the first 100 files is the limit: the 101st does not fit.
         // (100 and 200: the headers, which name the number of files, weigh the same.)
-        let limit = FileHandler::generate_reading_ahead(
+        let limit = generate_reading_ahead(
             request_with_limit(&selected[..100], &root, u64::MAX),
-            Arc::new(AtomicBool::new(false)),
+            &AtomicBool::new(false),
             &(),
             ONE_BY_ONE,
         )
-        .await
         .unwrap()
         .len() as u64;
 
         for limits in [ONE_BY_ONE, FAR_AHEAD, read_ahead_limits()] {
             let observer = Recorder::default();
-            let result = FileHandler::generate_reading_ahead(
+            let result = generate_reading_ahead(
                 request_with_limit(&selected, &root, limit),
-                Arc::new(AtomicBool::new(false)),
+                &AtomicBool::new(false),
                 &observer,
                 limits,
-            )
-            .await;
+            );
 
             assert!(
                 matches!(result, Err(CoreError::OutputTooLarge { limit: l }) if l == limit),
@@ -1990,7 +2040,7 @@ mod tests {
     fn selected_entries_settle_without_reading_what_needs_no_content() {
         let (_dir, root) = setup_test_environment();
         let entries = SelectedEntries {
-            paths: vec![
+            paths: &[
                 root.join("README.md"),
                 root.join("src"),
                 root.join("huge_file.log"),
@@ -2033,16 +2083,14 @@ mod tests {
         insta::assert_snapshot!(preview);
     }
 
-    #[tokio::test]
-    async fn preview_and_generation_show_the_same_text_for_a_latin1_file() {
+    #[test]
+    fn preview_and_generation_show_the_same_text_for_a_latin1_file() {
         let (_dir, root) = setup_test_environment();
         let path = root.join("latin1.txt");
         fs::write(&path, b"Gr\xF6\xDFe: 5 \x80\r\nzweite Zeile\n").unwrap();
 
         let preview = FileHandler::get_file_preview(&path, 10).unwrap();
-        let generated = generate_plain(std::slice::from_ref(&path), &root)
-            .await
-            .unwrap();
+        let generated = generate_plain(std::slice::from_ref(&path), &root).unwrap();
 
         assert_eq!(preview, "Größe: 5 €\nzweite Zeile\n");
         assert_eq!(
@@ -2066,8 +2114,8 @@ mod tests {
     /// The scan, the preview, the content search and the generated output apply one
     /// rule, so they agree about every file: what is listed as text can be previewed,
     /// searched and embedded, and what is listed as binary is a marker everywhere.
-    #[tokio::test]
-    async fn scan_preview_search_and_generation_agree_on_what_is_binary() {
+    #[test]
+    fn scan_preview_search_and_generation_agree_on_what_is_binary() {
         use crate::ContentSearch;
 
         let (_dir, root) = setup_test_environment();
@@ -2100,7 +2148,7 @@ mod tests {
 
         let items = create_file_items(&root, &names);
         let found = ContentSearch::new("needle", false).matching_paths(&items);
-        let generated = generate_plain(&paths, &root).await.unwrap();
+        let generated = generate_plain(&paths, &root).unwrap();
 
         for ((name, _, is_binary), item) in cases.iter().zip(&items) {
             let preview = FileHandler::get_file_preview(&item.path, 10).unwrap();
@@ -2329,16 +2377,14 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn preview_and_generation_show_the_same_text_for_utf8_with_a_stray_byte() {
+    #[test]
+    fn preview_and_generation_show_the_same_text_for_utf8_with_a_stray_byte() {
         let (_dir, root) = setup_test_environment();
         let path = root.join("mixed.txt");
         fs::write(&path, b"Gr\xC3\xB6\xC3\x9Fe\nkaputt: \x99\n\xC3\x84rger\n").unwrap();
 
         let preview = FileHandler::get_file_preview(&path, 10).unwrap();
-        let generated = generate_plain(std::slice::from_ref(&path), &root)
-            .await
-            .unwrap();
+        let generated = generate_plain(std::slice::from_ref(&path), &root).unwrap();
 
         let expected = "Größe\nkaputt: \u{FFFD}\nÄrger\n";
         assert_eq!(preview, expected);

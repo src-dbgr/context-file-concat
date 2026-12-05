@@ -13,9 +13,10 @@ pub enum CoreError {
     #[error("I/O error for path {1}: {0}")]
     Io(String, PathBuf),
 
-    /// Represents an error that occurred when a Tokio task was joined.
-    #[error("Task join error: {0}")]
-    Join(String),
+    /// A thread the operation ran on did not do its work: it panicked, or it could
+    /// not be started. The text says which and why.
+    #[error("A background thread failed: {0}")]
+    WorkerFailed(String),
 
     /// Represents a failure to strip a path prefix.
     #[error("Failed to strip prefix from path: {0}")]
@@ -41,13 +42,7 @@ pub enum CoreError {
     },
 }
 
-// Manual From implementations because the source errors are not Clone
-impl From<tokio::task::JoinError> for CoreError {
-    fn from(e: tokio::task::JoinError) -> Self {
-        CoreError::Join(e.to_string())
-    }
-}
-
+// A manual From implementation because the source error is not Clone
 impl From<StripPrefixError> for CoreError {
     fn from(e: StripPrefixError) -> Self {
         CoreError::PathStrip(e.to_string())

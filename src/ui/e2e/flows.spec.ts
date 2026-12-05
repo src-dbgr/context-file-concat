@@ -736,6 +736,11 @@ test("A11y sanity on main screen (no critical issues)", async ({ page }) => {
   // The screen the check is about: the seeded tree is rendered, not a frame
   // half way from the empty start screen to it.
   await expect(page.locator(".tree .tree-item-container")).toHaveCount(5);
+  // Buttons enabled by the seeded state fade in from the disabled opacity
+  // (`button { transition: all }`); contrast is measured once they have.
+  await page.waitForFunction(() =>
+    document.getAnimations().every((a) => a.playState !== "running"),
+  );
 
   const results = await new AxeBuilder({ page }).analyze();
   // The rule and the elements, so that a failure says what is wrong.

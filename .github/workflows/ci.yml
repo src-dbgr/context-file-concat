@@ -108,12 +108,30 @@ jobs:
         env:
           INSTA_UPDATE: "no"
         run: cargo test --locked --workspace
+      # The core alone, without the feature the application switches on (`tokio`): it
+      # has to build, pass its tests and its example without an async runtime.
+      - name: Clippy of cfc-core without features
+        if: runner.os == 'Linux'
+        run: cargo clippy -p cfc-core --no-default-features --all-targets --locked -- -D warnings
+      - name: Tests of cfc-core without features
+        if: runner.os == 'Linux'
+        env:
+          INSTA_UPDATE: "no"
+        run: cargo test -p cfc-core --no-default-features --locked
+      - name: cfc-core without features does not depend on Tokio
+        if: runner.os == 'Linux'
+        run: |
+          tree="$(cargo tree -p cfc-core --no-default-features -e normal --locked)"
+          if grep -w tokio <<<"$tree"; then
+            echo "::error::cfc-core depends on tokio without its feature"
+            exit 1
+          fi
       # The documentation of the core is its API description: no broken or private links.
       - name: Documentation of cfc-core (warnings are errors)
         if: runner.os == 'Linux'
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc -p cfc-core --no-deps --locked
+        run: cargo doc -p cfc-core --no-deps --locked --all-features
 
   # Keeps `rust-version` in Cargo.toml honest: the locked dependency tree must build
   # with exactly that toolchain.
