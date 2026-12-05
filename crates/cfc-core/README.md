@@ -37,7 +37,8 @@ fn main() -> Result<(), cfc_core::CoreError> {
 
 | To                                   | Use                                                                          |
 | ------------------------------------ | ---------------------------------------------------------------------------- |
-| narrow the selection down            | `ignore`, `extension`, `name_contains`, `content_contains`, `case_sensitive` |
+| decide what the scan sees            | `ignore` (patterns on top of the ignore files), `ignore_files(false)` (do not respect `.gitignore`/`.ignore`) |
+| narrow the selection down            | `include` (patterns, gitignore syntax), `only_files` (an explicit list), `extension`/`extensions`, `name_contains`, `content_contains`, `case_sensitive` |
 | shape the document                   | `format`, `header`, `tree`, `tree_ignore`, `prune_empty_directories`, `relative_paths`, `binary_markers` |
 | limit it                             | `max_file_size`, `max_output_size`                                           |
 | cancel a run, follow its progress    | `cancel_with(CancellationToken)`, `on_progress(\|progress\| ...)`             |

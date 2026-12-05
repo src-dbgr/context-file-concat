@@ -7,7 +7,10 @@
 //!
 //!   --format <plain|markdown|xml>   the layout of the document (default: plain)
 //!   --ignore <pattern>              ignore pattern in gitignore syntax (repeatable)
-//!   --ext <extension>               only files with this extension
+//!   --no-ignore-files               do not respect .gitignore and .ignore files
+//!   --include <pattern>             only files the pattern matches (repeatable)
+//!   --file <path>                   only this file, relative to the project (repeatable)
+//!   --ext <extension>               only files with this extension (repeatable)
 //!   --name <text>                   only files whose name contains the text
 //!   --grep <text>                   only files whose content contains the text
 //!   --no-tree                       no directory tree
@@ -30,7 +33,8 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 const USAGE: &str = "usage: concat <project> [<output file>] [--format plain|markdown|xml] \
-[--ignore <pattern>]... [--ext <extension>] [--name <text>] [--grep <text>] [--no-tree] \
+[--ignore <pattern>]... [--no-ignore-files] [--include <pattern>]... [--file <path>]... \
+[--ext <extension>]... [--name <text>] [--grep <text>] [--no-tree] \
 [--absolute] [--no-header | --timestamp <text>] [--max-output <bytes>] [--stream] [--tokens]";
 
 /// What the command line asks for.
@@ -40,7 +44,11 @@ struct Arguments {
     output: Option<PathBuf>,
     format: Format,
     ignore: Vec<String>,
-    extension: String,
+    ignore_files: bool,
+    include: Vec<String>,
+    /// `None`: no file was named, so all of them are candidates.
+    files: Option<Vec<String>>,
+    extensions: Vec<String>,
     name: String,
     grep: String,
     tree: bool,
@@ -59,7 +67,10 @@ impl Arguments {
             output: None,
             format: Format::default(),
             ignore: Vec::new(),
-            extension: String::new(),
+            ignore_files: true,
+            include: Vec::new(),
+            files: None,
+            extensions: Vec::new(),
             name: String::new(),
             grep: String::new(),
             tree: true,
@@ -74,7 +85,10 @@ impl Arguments {
             match arg.as_str() {
                 "--format" => parsed.format = value()?.parse().map_err(|e| format!("{e}"))?,
                 "--ignore" => parsed.ignore.push(value()?),
-                "--ext" => parsed.extension = value()?,
+                "--no-ignore-files" => parsed.ignore_files = false,
+                "--include" => parsed.include.push(value()?),
+                "--file" => parsed.files.get_or_insert_with(Vec::new).push(value()?),
+                "--ext" => parsed.extensions.push(value()?),
                 "--name" => parsed.name = value()?,
                 "--grep" => parsed.grep = value()?,
                 "--no-tree" => parsed.tree = false,
@@ -138,9 +152,15 @@ fn run(arguments: Arguments) -> Result<String, Box<dyn std::error::Error>> {
 
     let started = Instant::now();
     // Scan and select: which files, and how large the document will be.
-    let plan = Concat::new(&arguments.project)
+    let mut concat = Concat::new(&arguments.project)
         .ignore(arguments.ignore)
-        .extension(arguments.extension)
+        .ignore_files(arguments.ignore_files)
+        .include(arguments.include)
+        .extensions(arguments.extensions);
+    if let Some(files) = arguments.files {
+        concat = concat.only_files(files);
+    }
+    let plan = concat
         .name_contains(arguments.name)
         .content_contains(arguments.grep)
         .tree(arguments.tree)

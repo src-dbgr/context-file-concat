@@ -50,8 +50,9 @@
 //! }
 //! ```
 //!
-//! The same builder narrows the selection down ([`Concat::extension`],
-//! [`Concat::name_contains`], [`Concat::content_contains`]), shapes the document
+//! The same builder narrows the selection down ([`Concat::include`],
+//! [`Concat::only_files`], [`Concat::extension`], [`Concat::name_contains`],
+//! [`Concat::content_contains`]), shapes the document
 //! ([`Concat::tree`], [`Concat::relative_paths`], [`Concat::format`],
 //! [`Concat::header`]), limits it ([`Concat::max_file_size`],
 //! [`Concat::max_output_size`]) and makes the run cancellable and observable
