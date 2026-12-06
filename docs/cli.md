@@ -113,6 +113,8 @@ project/
 
 `--tree-ignore` hides from either tree; `--prune-empty-dirs` has nothing to prune in the tree of a selection; `--no-tree` leaves the tree out and cannot be combined with `--tree`.
 
+An entry is one line of the tree, in every format, whatever its name holds: a control character in a name (a file name may hold a line feed, or an escape sequence for a terminal) is shown escaped (`new\nline.txt`, `\r`, `\t`, `\u{1b}`), and so are the Unicode line and paragraph separators. The tree is for a reader; the name of a file as it is comes from `files[].path` and `relative_path` of the JSON. (The path that heads the block of a file is another matter: Markdown shows a line break in it as a space, XML as a character reference, and the plain format, which escapes nothing, as it is.)
+
 #### What a run of named files costs
 
 A run that is given its files by name (`--file`, `--files-from`) and does not show the project (`--no-tree` or `--tree selection`) does not walk the project. It walks the named directories and the directories that lead to what is named, and nothing else: one file of the Linux kernel (97,000 files) takes 14 ms instead of 1.2 s, a list of 2,400 of its files 0.3 s. What such a run embeds and reports is what it would after a scan of everything, by construction: the ignore files of every directory on the way are read, and a named entry is listed exactly if the scan of the project lists it. Only the tree of the project needs the project: with `--file` and the default tree the whole of `ROOT` is scanned, as before.

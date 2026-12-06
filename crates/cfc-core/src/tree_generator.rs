@@ -1,7 +1,9 @@
 //! Generates an ASCII representation of a directory tree.
 
 use crate::{FileItem, IgnoreRules};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -110,6 +112,53 @@ pub(crate) fn items_of_selection(root: &Path, selected: &[PathBuf]) -> Vec<FileI
     items
 }
 
+/// The name of an entry as a tree shows it: on one line, whatever the name holds.
+///
+/// A tree is a layout of lines, one entry per line, and a file name may hold a
+/// line end or any other control character (every byte but `/` and NUL is allowed
+/// in one). Written as it is, such a name breaks its line in two, the second of
+/// which looks like an entry that is not there; an escape sequence in a name does
+/// to a terminal whatever it says. So a control character is shown the way Rust
+/// writes it in a string, and so are the two characters Unicode has for the end of
+/// a line: a line feed as `\n`, a carriage return as `\r`, a tab as `\t`, any
+/// other by its number (`\u{1b}`, `\u{2028}`). Every other character is shown as
+/// it is, a backslash included: the tree is for a reader, and a name is taken from
+/// the paths of the files (the report of a run, the JSON of the tools), not from
+/// the tree.
+///
+/// What is not valid Unicode in a name is replaced (U+FFFD), as everywhere a path
+/// is shown.
+pub(crate) fn shown_name(name: &OsStr) -> Cow<'_, str> {
+    let name = name.to_string_lossy();
+    if !name.chars().any(breaks_a_line) {
+        return name;
+    }
+    let mut shown = String::with_capacity(name.len() + 8);
+    for character in name.chars() {
+        match breaks_a_line(character) {
+            true => push_escaped(&mut shown, character),
+            false => shown.push(character),
+        }
+    }
+    Cow::Owned(shown)
+}
+
+/// `true` for a character that must not be written into a line of a tree as it is:
+/// a control character, or one of the separators of lines and paragraphs.
+fn breaks_a_line(character: char) -> bool {
+    character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
+}
+
+/// Adds `character`, one that breaks a line, to `shown` in its escaped form:
+/// `\n`, `\r` and `\t` for the three that have a short one, the number for the
+/// others (`\u{1b}`).
+fn push_escaped(shown: &mut String, character: char) {
+    match character {
+        '\n' | '\r' | '\t' => shown.extend(character.escape_default()),
+        other => shown.extend(other.escape_unicode()),
+    }
+}
+
 /// A utility struct for generating an ASCII directory tree.
 ///
 /// This struct is stateless and provides methods as associated functions.
@@ -119,6 +168,9 @@ impl TreeGenerator {
     /// Generates a string representing the directory tree from a list of `FileItem`s.
     ///
     /// It filters the items based on tree-specific ignore patterns before rendering.
+    ///
+    /// Every entry is one line, also one whose name holds a line end or another
+    /// control character: such a character is shown escaped (`new\nline.txt`).
     pub fn generate_tree(
         files: &[FileItem],
         root_path: &Path,
@@ -154,7 +206,7 @@ impl TreeGenerator {
 
         // 4. Generate the ASCII representation.
         let mut result = String::new();
-        result.push_str(&root_path.file_name().unwrap_or_default().to_string_lossy());
+        result.push_str(&shown_name(root_path.file_name().unwrap_or_default()));
         result.push_str("/\n");
 
         // Start the recursive rendering from the root path.
@@ -181,7 +233,7 @@ impl TreeGenerator {
             result.push_str(prefix);
             result.push_str(if is_last { "└── " } else { "├── " });
             result.push_str(if item.is_directory { "📁 " } else { "📄 " });
-            result.push_str(&item.path.file_name().unwrap_or_default().to_string_lossy());
+            result.push_str(&shown_name(item.path.file_name().unwrap_or_default()));
             result.push('\n');
 
             if item.is_directory {
@@ -212,6 +264,50 @@ mod tests {
             depth: path.split('/').count(),
             parent: Path::new(path).parent().map(|p| p.to_path_buf()),
         }
+    }
+
+    /// A name with a line end is one line of the tree, and so is one with any
+    /// other character that would break the line or speak to a terminal.
+    #[test]
+    fn a_name_with_a_line_end_stays_on_its_line() {
+        for (name, shown) in [
+            ("new\nline.txt", "new\\nline.txt"),
+            ("carriage\rreturn", "carriage\\rreturn"),
+            ("a\tb", "a\\tb"),
+            ("esc\u{1b}[31mred", "esc\\u{1b}[31mred"),
+            ("nul\u{0}", "nul\\u{0}"),
+            ("del\u{7f}", "del\\u{7f}"),
+            ("c1\u{85}next", "c1\\u{85}next"),
+            ("sep\u{2028}arator\u{2029}", "sep\\u{2028}arator\\u{2029}"),
+            ("\n", "\\n"),
+            // Everything else is as it is.
+            ("plain.txt", "plain.txt"),
+            ("back\\slash", "back\\slash"),
+            ("späce and ünicode 📄.txt", "späce and ünicode 📄.txt"),
+            ("", ""),
+        ] {
+            assert_eq!(shown_name(OsStr::new(name)), shown, "{name:?}");
+            assert!(shown_name(OsStr::new(name)).lines().count() <= 1);
+        }
+
+        let root_path = Path::new("/pro\nject");
+        let files = vec![
+            create_item("/pro\nject/sub", true),
+            create_item("/pro\nject/sub/new\nline.txt", false),
+            create_item("/pro\nject/sub/\r\n", false),
+            create_item("/pro\nject/after.txt", false),
+        ];
+        let tree = TreeGenerator::generate_tree(&files, root_path, &HashSet::new());
+        assert_eq!(
+            tree,
+            "pro\\nject/\n\
+             ├── 📁 sub\n\
+             │   ├── 📄 \\r\\n\n\
+             │   └── 📄 new\\nline.txt\n\
+             └── 📄 after.txt\n"
+        );
+        // One line per entry, and the root.
+        assert_eq!(tree.lines().count(), files.len() + 1);
     }
 
     #[test]
