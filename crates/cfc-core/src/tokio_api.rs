@@ -904,4 +904,153 @@ mod tests {
         let cancelled = count_tokens_async(shared, cancel).await;
         assert!(matches!(cancelled, Err(CoreError::Cancelled)));
     }
+
+    // --- each of the other finishers of the facade, by itself ---
+
+    /// A writer that keeps what it is handed where the test can look at it, and
+    /// can refuse.
+    #[derive(Clone, Default)]
+    struct Kept {
+        bytes: Arc<std::sync::Mutex<Vec<u8>>>,
+        refuse: bool,
+    }
+
+    impl io::Write for Kept {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.refuse {
+                return Err(io::Error::new(io::ErrorKind::StorageFull, "no room"));
+            }
+            self.bytes.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// `Concat::write_to_async`: the bytes of the blocking call, the failure of
+    /// the writer as that of the run, and a run that ends when its future is
+    /// dropped, with what it had written by then.
+    #[tokio::test]
+    async fn the_async_write_of_the_facade_writes_what_the_blocking_one_writes() {
+        let (_dir, root, _) = project(200);
+        let expected = concat(&root).run().unwrap();
+
+        let kept = Kept::default();
+        let report = concat(&root).write_to_async(kept.clone()).await.unwrap();
+        assert_eq!(*kept.bytes.lock().unwrap(), expected.document.as_bytes());
+        assert_eq!(report, expected.report);
+
+        let refusing = Kept {
+            refuse: true,
+            ..Kept::default()
+        };
+        let failed = concat(&root).write_to_async(refusing).await.unwrap_err();
+        assert!(
+            matches!(&failed, CoreError::Write { kind, .. } if *kind == io::ErrorKind::StorageFull),
+            "{failed:?}"
+        );
+
+        // Dropped after its first file: no second one is written.
+        let kept = Kept::default();
+        let (first_file, mut run_is_held) = unbounded_channel();
+        let (go_on, gate) = mpsc::channel::<()>();
+        let (ended, mut end) = unbounded_channel();
+        let ended = ReportsEnd(ended);
+        let mut reported = false;
+        let run = concat(&root)
+            .on_progress(move |progress| {
+                let _owned_by_the_run = &ended;
+                if matches!(progress, crate::Progress::Appended { .. }) && !reported {
+                    reported = true;
+                    first_file.send(()).unwrap();
+                    gate.recv().unwrap();
+                }
+            })
+            .write_to_async(kept.clone());
+        let task = tokio::spawn(run);
+        run_is_held.recv().await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        go_on.send(()).unwrap();
+        end.recv().await.unwrap();
+        let written = String::from_utf8(kept.bytes.lock().unwrap().clone()).unwrap();
+        assert!(written.contains("content 0\n") && !written.contains("content 1\n"));
+    }
+
+    /// `ConcatPlan::run_async`: the document of the blocking call, cancelled
+    /// through the token of the run the plan is of, and ended when its future is
+    /// dropped.
+    #[tokio::test]
+    async fn the_async_run_of_a_plan_is_the_blocking_one() {
+        let (_dir, root, _) = project(200);
+        let expected = concat(&root).run().unwrap();
+
+        let plan = concat(&root).plan().unwrap();
+        let output = plan.run_async().await.unwrap();
+        assert_eq!(output.document, expected.document);
+        assert_eq!(output.report, expected.report);
+
+        let cancel = never();
+        let plan = concat(&root).cancel_with(cancel.clone()).plan().unwrap();
+        cancel.cancel();
+        assert!(matches!(plan.run_async().await, Err(CoreError::Cancelled)));
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let appended = Arc::clone(&count);
+        let (first_file, mut run_is_held) = unbounded_channel();
+        let (go_on, gate) = mpsc::channel::<()>();
+        let (ended, mut end) = unbounded_channel();
+        let ended = ReportsEnd(ended);
+        let plan = concat(&root)
+            .on_progress(move |progress| {
+                let _owned_by_the_run = &ended;
+                // The files of the document: the scan was that of the plan.
+                if !matches!(progress, crate::Progress::Appended { .. }) {
+                    return;
+                }
+                if appended.fetch_add(1, Ordering::SeqCst) == 0 {
+                    first_file.send(()).unwrap();
+                    gate.recv().unwrap();
+                }
+            })
+            .plan()
+            .unwrap();
+        let task = tokio::spawn(plan.run_async());
+        run_is_held.recv().await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        go_on.send(()).unwrap();
+        end.recv().await.unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1, "of 200 files");
+    }
+
+    /// `ConcatPlan::write_to_async`: the bytes and the report of the blocking call,
+    /// and the failures of the generation and of the writer.
+    #[tokio::test]
+    async fn the_async_write_of_a_plan_writes_what_the_blocking_one_writes() {
+        let (_dir, root, _) = project(30);
+        let expected = concat(&root).run().unwrap();
+
+        let kept = Kept::default();
+        let plan = concat(&root).plan().unwrap();
+        let report = plan.write_to_async(kept.clone()).await.unwrap();
+        assert_eq!(*kept.bytes.lock().unwrap(), expected.document.as_bytes());
+        assert_eq!(report, expected.report);
+
+        let refusing = Kept {
+            refuse: true,
+            ..Kept::default()
+        };
+        let plan = concat(&root).plan().unwrap();
+        let failed = plan.write_to_async(refusing).await.unwrap_err();
+        assert!(matches!(failed, CoreError::Write { .. }), "{failed:?}");
+
+        let kept = Kept::default();
+        let plan = concat(&root).max_output_size(10).plan().unwrap();
+        let too_large = plan.write_to_async(kept.clone()).await.unwrap_err();
+        assert_eq!(too_large, CoreError::OutputTooLarge { limit: 10 });
+        assert!(kept.bytes.lock().unwrap().len() <= 10);
+    }
 }

@@ -68,16 +68,21 @@ pub enum SkipReason {
     Directory,
     /// The entry is a symbolic link that leads out of the project, and the run
     /// keeps to its project
-    /// ([`Concat::links_out_of_project`](crate::Concat::links_out_of_project)).
+    /// ([`Concat::keep_to_project`](crate::Concat::keep_to_project)).
     /// Nothing of what it leads to was read. A scan that keeps to the project does
     /// not list such a link, so it has no block in the document; the reason is for
     /// the [`Report`](crate::Report) of a run.
     LinkOutOfProject,
+    /// The entry is neither a file nor a directory (a FIFO, a socket, a device, or
+    /// a link to one), and the run keeps to its project. It was not opened. Like a
+    /// link out of the project it is not listed by such a scan and has no block in
+    /// the document; the reason is for the [`Report`](crate::Report) of a run.
+    SpecialFile,
 }
 
 impl SkipReason {
-    /// The name of the reason: `binary`, `too_large`, `unreadable`, `directory` or
-    /// `link_out_of_project`.
+    /// The name of the reason: `binary`, `too_large`, `unreadable`, `directory`,
+    /// `link_out_of_project` or `special_file`.
     /// It is what the format [`Xml`](Format::Xml) writes and what the feature
     /// `serde` writes.
     pub fn name(&self) -> &'static str {
@@ -87,6 +92,7 @@ impl SkipReason {
             SkipReason::Unreadable { .. } => "unreadable",
             SkipReason::Directory => "directory",
             SkipReason::LinkOutOfProject => "link_out_of_project",
+            SkipReason::SpecialFile => "special_file",
         }
     }
 
@@ -105,6 +111,7 @@ impl SkipReason {
             SkipReason::Directory => "[DIRECTORY - NO CONTENT]".to_string(),
             // Never shown either: such a link has no block.
             SkipReason::LinkOutOfProject => "[LINK OUT OF PROJECT - CONTENT SKIPPED]".to_string(),
+            SkipReason::SpecialFile => "[NOT A FILE - CONTENT SKIPPED]".to_string(),
         }
     }
 }

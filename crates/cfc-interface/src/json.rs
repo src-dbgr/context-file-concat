@@ -252,8 +252,8 @@ pub struct FileEntry {
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Skipped {
-    /// `binary`, `too_large`, `unreadable`, `directory`, `link_out_of_project`;
-    /// more may follow.
+    /// `binary`, `too_large`, `unreadable`, `directory`, `link_out_of_project`,
+    /// `special_file`; more may follow.
     pub reason: &'static str,
     /// The size of the file in bytes, for `too_large`.
     #[serde(skip_serializing_if = "Option::is_none")]

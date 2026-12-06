@@ -65,3 +65,7 @@ pulldown-cmark.workspace = true
 roxmltree.workspace = true
 # The report of a run as JSON, in the tests of the feature `serde`.
 serde_json.workspace = true
+
+# Makes the FIFO of the test of a run that keeps to its project.
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true

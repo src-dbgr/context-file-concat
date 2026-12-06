@@ -6,8 +6,9 @@
 //! order the desktop application uses them,
 //! and adds what a caller wants to know afterwards ([`Report`]).
 
+use crate::confinement::{Entry, Project};
 use crate::file_handler::display_path;
-use crate::scanner::{linked_directory_above, path_below, LinkBoundary};
+use crate::scanner::{linked_directory_above, path_below};
 use crate::{
     is_blank, select_files, AppendedFile, CancellationToken, ContentSearch, CoreError,
     DirectoryScanner, FileHandler, FileItem, FileNameMatcher, Format, GenerationRequest, Header,
@@ -112,7 +113,7 @@ pub struct Concat<'a> {
     root: PathBuf,
     ignore_patterns: HashSet<String>,
     ignore_files: bool,
-    links_out_of_project: bool,
+    keep_to_project: bool,
     include_patterns: HashSet<String>,
     only_files: Option<Vec<PathBuf>>,
     excluded_files: Vec<PathBuf>,
@@ -150,7 +151,7 @@ impl<'a> Concat<'a> {
             root: root.into(),
             ignore_patterns: HashSet::new(),
             ignore_files: true,
-            links_out_of_project: true,
+            keep_to_project: false,
             include_patterns: HashSet::new(),
             only_files: None,
             excluded_files: Vec::new(),
@@ -203,28 +204,40 @@ impl<'a> Concat<'a> {
         self
     }
 
-    /// Whether a file that is a symbolic link is read when the link leads out of
-    /// the project. Default: `true`, a link to a file is a file of the project
-    /// wherever it leads, and its content is embedded.
+    /// Whether the run keeps to its project. Default: `false`, a project is
+    /// whatever its directory leads to: a link to a file is a file of the project
+    /// wherever it leads, and the ignore files are those git reads.
     ///
-    /// With `false` the run keeps to the project: a link whose target, as the file
-    /// system resolves it, is not below the root (resolved the same way) is not
-    /// listed, so it is neither in the tree nor searched nor embedded, and nothing
-    /// of what it leads to is read. The [`Report`] names it, with
-    /// [`SkipReason::LinkOutOfProject`]. Naming such a link with
-    /// [`only_files`](Self::only_files) fails the run with
-    /// [`CoreError::OutsideProject`]. (Links to directories are never followed,
-    /// whatever is set here.) A link that leads to nothing is judged by where it
-    /// would lead, so the answer for a link out of the project is the same whether
-    /// its target exists or not; a broken link inside the project is an entry that
-    /// cannot be read, as before.
+    /// With `true` the run opens nothing but regular files inside the project
+    /// directory:
+    ///
+    /// - A file that is a symbolic link out of the project is not listed, so it is
+    ///   neither in the tree nor searched nor embedded, and nothing of what it leads
+    ///   to is read. The [`Report`] names it, with
+    ///   [`SkipReason::LinkOutOfProject`]; naming it with
+    ///   [`only_files`](Self::only_files) fails the run with
+    ///   [`CoreError::OutsideProject`]. Where a link leads is decided step by step
+    ///   and without looking outside of the project ([`Boundary`](crate::Boundary)),
+    ///   so the answer is the same whether there is something at its end or not. A
+    ///   link that stays inside the project is a file of it, and a broken one an
+    ///   entry that cannot be read, as before. (Links to directories are never
+    ///   followed, whatever is set here.)
+    /// - An entry that is neither a file nor a directory (a FIFO, a socket, a
+    ///   device), which can hold its reader for as long as it likes, is not opened.
+    ///   The [`Report`] names it, with [`SkipReason::SpecialFile`]; named with
+    ///   [`only_files`](Self::only_files) it fails the run with
+    ///   [`CoreError::NotAFile`].
+    /// - Of the ignore files ([`ignore_files`](Self::ignore_files)) only the
+    ///   `.gitignore` and `.ignore` files inside the project decide, and none of
+    ///   them through a link that leads out of it. The global gitignore of the user
+    ///   and `.git/info/exclude` are not read.
     ///
     /// This is for a caller that reads a project on behalf of somebody who must not
     /// read anything else, such as a server that answers the requests of a program.
-    /// It says where a link leads when the run looks at it; it is no protection
-    /// against a project that is changed while the run reads it.
-    pub fn links_out_of_project(mut self, read: bool) -> Self {
-        self.links_out_of_project = read;
+    /// It says what is so when the run looks; it is no protection against a
+    /// project that is changed while the run reads it.
+    pub fn keep_to_project(mut self, keep: bool) -> Self {
+        self.keep_to_project = keep;
         self
     }
 
@@ -269,7 +282,7 @@ impl<'a> Concat<'a> {
     /// [`CoreError::OutsideProject`], wherever the link leads. A file that is
     /// itself a link is read through the link, as the scan lists and every run
     /// embeds such a file (unless the run keeps to its project and the link leads
-    /// out of it, see [`links_out_of_project`](Self::links_out_of_project)).
+    /// out of it, see [`keep_to_project`](Self::keep_to_project)).
     pub fn only_files<P: Into<PathBuf>>(mut self, files: impl IntoIterator<Item = P>) -> Self {
         self.only_files
             .get_or_insert_with(Vec::new)
@@ -436,7 +449,7 @@ impl<'a> Concat<'a> {
             root,
             ignore_patterns,
             ignore_files,
-            links_out_of_project,
+            keep_to_project,
             include_patterns,
             only_files,
             excluded_files,
@@ -507,7 +520,7 @@ impl<'a> Concat<'a> {
         //    part of the project is not what was asked for.
         let mut listing = DirectoryScanner::new(ignore_patterns)
             .with_ignore_files(ignore_files)
-            .with_links_out_of_project(links_out_of_project)
+            .with_keep_to_project(keep_to_project)
             .with_max_file_size(max_file_size)
             .scan(
                 &ScanRequest::project(&root, None),
@@ -529,7 +542,11 @@ impl<'a> Concat<'a> {
                 }
                 !aside
             });
-            for left_out in [&mut listing.too_large, &mut listing.links_out_of_project] {
+            for left_out in [
+                &mut listing.too_large,
+                &mut listing.links_out_of_project,
+                &mut listing.special_files,
+            ] {
                 left_out.retain(|item| {
                     let aside = excluded_files.contains(&item.path);
                     if aside {
@@ -547,8 +564,8 @@ impl<'a> Concat<'a> {
         let (named_beside_the_listing, sizes_unknown) = match &only_files {
             Some(files) => {
                 // The rule of the scan, for what the scan has not listed.
-                let links_within = (!links_out_of_project).then(|| LinkBoundary::of(&root));
-                named_files_beside_the_listing(&root, files, &items, links_within.as_ref())?
+                let project = keep_to_project.then(|| Project::at(&root));
+                named_files_beside_the_listing(&root, files, &items, project.as_ref())?
             }
             None => (Vec::new(), HashSet::new()),
         };
@@ -626,16 +643,22 @@ impl<'a> Concat<'a> {
                 content_matches.is_none() && only_files.is_none() && passes_path_filters(&item.path)
             })
             .map(|item| not_in_document(item, SkipReason::TooLarge { size: item.size }));
-        // A link the scan has left aside has no content the search could have looked
-        // at either. (One that is named has failed the run above.)
-        let links_out_of_project = listing
-            .links_out_of_project
-            .iter()
-            .filter(|item| content_matches.is_none() && passes_path_filters(&item.path))
-            .map(|item| not_in_document(item, SkipReason::LinkOutOfProject));
+        // What a scan that keeps to its project has left aside has no content the
+        // search could have looked at either. (Named, it has failed the run above.)
+        let kept_out = |items: &[FileItem], reason: SkipReason| {
+            items
+                .iter()
+                .filter(|item| content_matches.is_none() && passes_path_filters(&item.path))
+                .map(|item| not_in_document(item, reason.clone()))
+                .collect::<Vec<_>>()
+        };
+        let links_out_of_project =
+            kept_out(&listing.links_out_of_project, SkipReason::LinkOutOfProject);
+        let special_files = kept_out(&listing.special_files, SkipReason::SpecialFile);
         let mut left_out = binary
             .chain(too_large)
             .chain(links_out_of_project)
+            .chain(special_files)
             .collect::<Result<Vec<_>, CoreError>>()?;
         left_out.sort_by(|a, b| a.path.cmp(&b.path));
 
@@ -748,15 +771,16 @@ const UNREADABLE_SIZE_ESTIMATE: u64 = 160;
 /// These are the files a run takes on the word of its caller instead of from the
 /// scan, so what the scan guarantees for its listing is checked for each of them
 /// here: it is not reached through a linked directory
-/// ([`CoreError::OutsideProject`]), it is no link that leads out of the project
-/// where the run keeps to it (`links_within`, the same error), and it is no
-/// directory ([`CoreError::NotAFile`], also for a named path the scan has listed as
-/// one). A file that does not exist is no error: the document says so in its place.
+/// ([`CoreError::OutsideProject`]), and it is no directory
+/// ([`CoreError::NotAFile`], also for a named path the scan has listed as one).
+/// Where the run keeps to its `project`, it is no link that leads out of it (the
+/// first error) and nothing but a file (the second). A file that does not exist is
+/// no error: the document says so in its place.
 fn named_files_beside_the_listing(
     root: &Path,
     named: &HashSet<PathBuf>,
     items: &[FileItem],
-    links_within: Option<&LinkBoundary>,
+    project: Option<&Project>,
 ) -> Result<(Vec<FileItem>, HashSet<PathBuf>), CoreError> {
     let listed: HashMap<&Path, &FileItem> = items
         .iter()
@@ -777,10 +801,12 @@ fn named_files_beside_the_listing(
             }
             continue;
         }
-        if linked_directory_above(root, path).is_some()
-            || links_within.is_some_and(|boundary| boundary.excludes_entry(path))
-        {
+        let entry = project.map_or(Entry::Ordinary, |project| project.entry(path));
+        if linked_directory_above(root, path).is_some() || entry == Entry::LinkOutOfProject {
             return Err(CoreError::OutsideProject { path: path.clone() });
+        }
+        if entry == Entry::Special {
+            return Err(not_a_file());
         }
         let size = match std::fs::metadata(path) {
             Ok(metadata) if metadata.is_dir() => return Err(not_a_file()),
@@ -916,9 +942,8 @@ impl ConcatPlan<'_> {
 
     /// The files that pass the filters and will not be in the document, with the
     /// reason: binary files (unless they get a marker,
-    /// [`Concat::binary_markers`]), files beyond the size limit, and links that
-    /// lead out of the project where the run keeps to it
-    /// ([`Concat::links_out_of_project`]).
+    /// [`Concat::binary_markers`]), files beyond the size limit, and what a run
+    /// that keeps to its project leaves aside ([`Concat::keep_to_project`]).
     pub fn left_out(&self) -> &[ReportedFile] {
         &self.left_out
     }
@@ -2624,7 +2649,7 @@ mod tests {
         assert!(followed.document.contains("not of this project"));
         assert!(embedded(&root, &followed.report).contains(&"out.txt".to_string()));
 
-        let kept = concat(&root).links_out_of_project(false).run().unwrap();
+        let kept = concat(&root).keep_to_project(true).run().unwrap();
         assert!(!kept.document.contains("not of this project"));
         for name in ["out.txt", "out.bin", "out-dir", "hop.txt", "gone.txt"] {
             assert!(!kept.document.contains(name), "{name}\n{}", kept.document);
@@ -2672,7 +2697,7 @@ mod tests {
         // A plan says the same before a file is read, and the filters apply to what
         // is left out as to everything else.
         let plan = concat(&root)
-            .links_out_of_project(false)
+            .keep_to_project(true)
             .extension("txt")
             .plan()
             .unwrap();
@@ -2701,7 +2726,7 @@ mod tests {
             names(&root, report.report.files.iter().map(|file| &file.path))
         };
         assert_eq!(found(concat(&root)), ["out.txt", "src/hop.txt"]);
-        assert!(found(concat(&root).links_out_of_project(false)).is_empty());
+        assert!(found(concat(&root).keep_to_project(true)).is_empty());
     }
 
     /// Naming a link does not make a run follow it: where the run keeps to its
@@ -2725,7 +2750,7 @@ mod tests {
             "gone.txt",
         ] {
             let error = concat(&root)
-                .links_out_of_project(false)
+                .keep_to_project(true)
                 .only_files([named])
                 .run()
                 .unwrap_err();
@@ -2739,7 +2764,7 @@ mod tests {
         }
         // Links that stay inside, and files, are taken as named.
         let kept = concat(&root)
-            .links_out_of_project(false)
+            .keep_to_project(true)
             .only_files(["inside.txt", "notes.txt", "broken.txt"])
             .run()
             .unwrap();
@@ -2759,7 +2784,7 @@ mod tests {
         let link = dir.path().join("link-to-project");
         std::os::unix::fs::symlink(&root, &link).unwrap();
 
-        let kept = concat(&link).links_out_of_project(false).run().unwrap();
+        let kept = concat(&link).keep_to_project(true).run().unwrap();
         assert!(!kept.document.contains("not of this project"));
         assert!(kept
             .document
@@ -2771,5 +2796,56 @@ mod tests {
             .filter(|file| file.skipped == Some(SkipReason::LinkOutOfProject))
             .count();
         assert_eq!(left_out, 5);
+    }
+
+    /// A FIFO would hold a run that opens it for good. A run that keeps to its
+    /// project does not open it: it reports it, and refuses it by name.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_that_keeps_to_its_project_opens_nothing_that_is_no_file() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let (_dir, root) = project();
+        let pipe = root.join("pipe.txt");
+        let name = CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` ends with a NUL byte and lives longer than the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o644) }, 0);
+        std::os::unix::fs::symlink("pipe.txt", root.join("to-pipe.txt")).unwrap();
+
+        let kept = concat(&root).keep_to_project(true).run().unwrap();
+        assert!(!kept.document.contains("pipe.txt"));
+        let special: Vec<String> = kept
+            .report
+            .files
+            .iter()
+            .filter(|file| file.skipped == Some(SkipReason::SpecialFile))
+            .map(|file| {
+                assert!(!file.in_document);
+                names(&root, [&file.path]).remove(0)
+            })
+            .collect();
+        assert_eq!(special, ["pipe.txt", "to-pipe.txt"]);
+        // A search has nothing to read there either.
+        let found = concat(&root)
+            .keep_to_project(true)
+            .content_contains("main")
+            .run()
+            .unwrap();
+        assert!(found.report.skipped().count() == 0 && found.report.embedded().count() > 0);
+
+        for named in ["pipe.txt", "to-pipe.txt"] {
+            let error = concat(&root)
+                .keep_to_project(true)
+                .only_files([named])
+                .run()
+                .unwrap_err();
+            assert_eq!(
+                error,
+                CoreError::NotAFile {
+                    path: root.join(named)
+                }
+            );
+        }
     }
 }
