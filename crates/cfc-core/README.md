@@ -99,8 +99,11 @@ The facade composes these and holds no logic of its own; they are public for wha
 | Generate       | `FileHandler::{generate, write, estimate_output_size}`, `GenerationRequest`, `Format`, `Header`, `AppendedFile`, `SkipReason`, `TreeGenerator` |
 | Count          | `token_counter::{prepare, count_tokens, TokenCountingWriter}`                              |
 | Text or binary | `file_detection::is_binary`, the one rule all of the above apply                           |
+| Paths          | `Boundary`, `Place`: whether a path lies inside a set of directories, decided step by step and without looking outside of them |
 
 Errors are `CoreError`. Its messages say what went wrong and leave to the caller what the caller knows better (what a path outside the project was meant to be, what to do about a document that is too large). The facade is strict with what it is handed: a pattern that is not a valid glob, a named file outside the project or behind a linked directory, and a directory named as a file are errors before the scan begins or a file is read. Every operation is a plain function that blocks until it is done: the crate needs no async runtime. The long ones (scan, generation, content search, token count) use threads of their own, have ended all of their work when they return, and are cancelled through a `CancellationToken` (clone it, hand one to the operation, call `cancel()` on the other).
+
+By default a project is whatever its directory leads to: a link to a file is a file of the project wherever it leads (links to directories are never followed), a FIFO is opened like a file, and the ignore files are those git reads. A caller that reads a project on behalf of somebody who must not read anything else, and must not be held up by what the project holds (a server that answers the requests of a program), asks for a run that keeps to its project: `Concat::keep_to_project(true)`. Such a run opens nothing but regular files inside the project directory. A link out of the project is not listed and nothing behind it is opened, not even to tell text from binary; the report names it (`SkipReason::LinkOutOfProject`), and naming it as a file fails the run (`CoreError::OutsideProject`). What is neither a file nor a directory is not opened either (`SkipReason::SpecialFile`). Of the ignore files only the `.gitignore` and `.ignore` files inside the project are read, none through a link out of it, and neither the global gitignore of the user nor `.git/info/exclude`. Where a link leads is decided by a `Boundary` around the project, which is public for a caller with directories of its own to keep to: a path is followed step by step, and the first step out ends it, so that nothing outside is looked at and the answer is the same whether there is something out there or not. All of it says what is so when the run looks: it is no protection against a project that is changed while it is read.
 
 The types a caller receives or matches on are `#[non_exhaustive]` and made through constructors (`GenerationRequest::new(root, files).with_tree(...)`), so that fields, variants and formats can be added.
 
@@ -110,7 +113,7 @@ None is on by default.
 
 | Feature      | What it adds                                                                                             |
 | ------------ | -------------------------------------------------------------------------------------------------------- |
-| `tokio`      | `DirectoryScanner::scan_async`, `DirectoryScanner::scan_in_batches_async`, `FileHandler::generate_async` |
+| `tokio`      | The async variants: `Concat::run_async`, `write_to_async` and `plan_async` (and `run_async`, `write_to_async` of a `ConcatPlan`), `DirectoryScanner::scan_async` and `scan_in_batches_async`, `FileHandler::generate_async`, `token_counter::count_tokens_async` |
 | `serde`      | `Serialize`/`Deserialize` for `Report`, `ReportedFile`, `SkipReason`, `Format`, `FileItem`, `ScanProgress` |
 | `local-time` | `Header::local_now()`: the header with the local time (through `chrono`)                                 |
 

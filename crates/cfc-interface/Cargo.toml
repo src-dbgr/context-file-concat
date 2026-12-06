@@ -1,0 +1,32 @@
+[package]
+name = "cfc-interface"
+description = "What the front ends of the Context File Concatenator say in the same words: the options of a run, the JSON of a result and the kinds of a failure"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[lib]
+name = "cfc_interface"
+
+# The library knows no front end: no command line, no protocol, no stream. It is
+# made of the core and of serde, and of nothing a front end brings along (clap and
+# ctrlc are the command line tool's, rmcp and Tokio the MCP server's).
+[features]
+default = []
+# `JsonSchema` for the objects of the JSON, for a front end that has to say what
+# its answers look like (the output schemas of the tools of the MCP server).
+schema = ["dep:schemars"]
+
+[dependencies]
+cfc-core.workspace = true
+serde.workspace = true
+schemars = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true

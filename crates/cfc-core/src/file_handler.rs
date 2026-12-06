@@ -66,10 +66,23 @@ pub enum SkipReason {
     /// report it; the reason is for those who account for every entry of a
     /// selection (the [`Report`](crate::Report) of a run).
     Directory,
+    /// The entry is a symbolic link that leads out of the project, and the run
+    /// keeps to its project
+    /// ([`Concat::keep_to_project`](crate::Concat::keep_to_project)).
+    /// Nothing of what it leads to was read. A scan that keeps to the project does
+    /// not list such a link, so it has no block in the document; the reason is for
+    /// the [`Report`](crate::Report) of a run.
+    LinkOutOfProject,
+    /// The entry is neither a file nor a directory (a FIFO, a socket, a device, or
+    /// a link to one), and the run keeps to its project. It was not opened. Like a
+    /// link out of the project it is not listed by such a scan and has no block in
+    /// the document; the reason is for the [`Report`](crate::Report) of a run.
+    SpecialFile,
 }
 
 impl SkipReason {
-    /// The name of the reason: `binary`, `too_large`, `unreadable` or `directory`.
+    /// The name of the reason: `binary`, `too_large`, `unreadable`, `directory`,
+    /// `link_out_of_project` or `special_file`.
     /// It is what the format [`Xml`](Format::Xml) writes and what the feature
     /// `serde` writes.
     pub fn name(&self) -> &'static str {
@@ -78,6 +91,8 @@ impl SkipReason {
             SkipReason::TooLarge { .. } => "too_large",
             SkipReason::Unreadable { .. } => "unreadable",
             SkipReason::Directory => "directory",
+            SkipReason::LinkOutOfProject => "link_out_of_project",
+            SkipReason::SpecialFile => "special_file",
         }
     }
 
@@ -94,6 +109,9 @@ impl SkipReason {
             }
             // Never shown: a directory has no block.
             SkipReason::Directory => "[DIRECTORY - NO CONTENT]".to_string(),
+            // Never shown either: such a link has no block.
+            SkipReason::LinkOutOfProject => "[LINK OUT OF PROJECT - CONTENT SKIPPED]".to_string(),
+            SkipReason::SpecialFile => "[NOT A FILE - CONTENT SKIPPED]".to_string(),
         }
     }
 }
@@ -685,20 +703,16 @@ impl FileHandler {
         cancel: &CancellationToken,
         on_file: impl FnMut(&AppendedFile<'_>),
     ) -> Result<String, CoreError> {
-        Self::generate_until(request, Cancellation::requested_by(cancel), on_file)
+        Self::generate_reading_ahead(
+            request,
+            Cancellation::requested_by(cancel),
+            on_file,
+            read_ahead_limits(),
+        )
     }
 
-    /// [`Self::generate`], ended by whatever `cancellation` stands for.
-    pub(crate) fn generate_until(
-        request: GenerationRequest,
-        cancellation: Cancellation<'_>,
-        on_file: impl FnMut(&AppendedFile<'_>),
-    ) -> Result<String, CoreError> {
-        Self::generate_reading_ahead(request, cancellation, on_file, read_ahead_limits())
-    }
-
-    /// [`Self::generate_until`], reading `limits` ahead of the document. The document
-    /// does not depend on them.
+    /// [`Self::generate`], reading `limits` ahead of the document. The document does
+    /// not depend on them.
     fn generate_reading_ahead(
         request: GenerationRequest,
         cancellation: Cancellation<'_>,

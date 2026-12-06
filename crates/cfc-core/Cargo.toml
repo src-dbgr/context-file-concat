@@ -20,8 +20,9 @@ name = "cfc_core"
 # The core blocks and needs no async runtime. What depends on one is optional:
 [features]
 default = []
-# `scan_async`, `scan_in_batches_async` and `generate_async`: the scan and the
-# generation run on Tokio's blocking pool (src/tokio_api.rs, the only file that names
+# The async variants (`Concat::run_async`, `write_to_async` and `plan_async`,
+# `scan_async`, `scan_in_batches_async`, `generate_async`, `count_tokens_async`): the
+# work runs on Tokio's blocking pool (src/tokio_api.rs, the only file that names
 # Tokio).
 tokio = ["dep:tokio"]
 # `Serialize` and `Deserialize` for the values a caller passes on: `FileItem`,
@@ -64,3 +65,7 @@ pulldown-cmark.workspace = true
 roxmltree.workspace = true
 # The report of a run as JSON, in the tests of the feature `serde`.
 serde_json.workspace = true
+
+# Makes the FIFO of the test of a run that keeps to its project.
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true

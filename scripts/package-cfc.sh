@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
-# Packs the command line tool `cfc` for a release: the binary with its README, the
-# licence and the licence of the vocabulary of the token count (which the binary
-# embeds), as cfc-<version>-<target>.tar.gz (.zip for Windows).
+# Packs the command line tool `cfc` and the MCP server `cfc-mcp` for a release: the
+# two binaries with their READMEs (README.md is that of `cfc`, README-mcp.md that
+# of `cfc-mcp`), the licence and the licence of the vocabulary of the token count
+# (which both binaries embed), as cfc-<version>-<target>.tar.gz (.zip for Windows).
 #
 #   scripts/package-cfc.sh <target> <version>
 #
-# The binary is taken from target/<target>/release (set CFC_BIN_DIR for another
-# place); build it first: cargo build --locked --release --target <target> -p cfc-cli
+# The binaries are taken from target/<target>/release (set CFC_BIN_DIR for another
+# place); build them first, each by itself, so that each has the core with the
+# features it asks for and no others:
+#   cargo build --locked --release --target <target> -p cfc-cli
+#   cargo build --locked --release --target <target> -p cfc-mcp
 #
 # Leaves the directory cfc-<version>-<target>/ beside the archive (to run what was
 # packed) and prints the name of the archive, and nothing else, to standard output.
@@ -27,19 +31,24 @@ bin_dir=${CFC_BIN_DIR:-target/$target/release}
 name="cfc-$version-$target"
 
 case "$target" in
-*windows*) binary=cfc.exe ;;
-*) binary=cfc ;;
+*windows*) binaries=(cfc.exe cfc-mcp.exe) ;;
+*) binaries=(cfc cfc-mcp) ;;
 esac
-if [ ! -f "$bin_dir/$binary" ]; then
-    echo "$bin_dir/$binary is not there: build it first" >&2
-    exit 1
-fi
+for binary in "${binaries[@]}"; do
+    if [ ! -f "$bin_dir/$binary" ]; then
+        echo "$bin_dir/$binary is not there: build it first" >&2
+        exit 1
+    fi
+done
 
 rm -rf "$name"
 mkdir "$name"
-cp "$bin_dir/$binary" "$name/"
+for binary in "${binaries[@]}"; do
+    cp "$bin_dir/$binary" "$name/"
+done
 cp crates/cfc-cli/README.md LICENSE \
     crates/cfc-core/src/token_counter/cl100k_base.vocab.LICENSE "$name/"
+cp crates/cfc-mcp/README.md "$name/README-mcp.md"
 
 case "$target" in
 *windows*)

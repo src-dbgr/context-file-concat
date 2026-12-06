@@ -11,23 +11,18 @@ homepage.workspace = true
 readme = "README.md"
 publish = false
 
-# The machine interface as a library: the types of the JSON and the mapping of the
-# core's errors to kinds and exit codes, for other front ends of the core (an MCP
-# server) to answer in the same words.
-[lib]
-name = "cfc_cli"
-path = "src/lib.rs"
-
 [[bin]]
 name = "cfc"
 path = "src/main.rs"
 
 # The tool holds no logic of the core: it reads arguments, hands them to the facade
 # of cfc-core and writes what comes back (see docs/cli.md). It needs none of the
-# features of the core: no async runtime, no local time, and its JSON is a schema of
-# its own (src/json.rs), not the serialized types of the core.
+# features of the core: no async runtime, no local time. What it says in the same
+# words as the other front ends (the options of a run, the JSON, the kinds of a
+# failure) is the library cfc-interface.
 [dependencies]
 cfc-core.workspace = true
+cfc-interface.workspace = true
 clap = { workspace = true, features = ["derive"] }
 # Ctrl-C cancels the run instead of killing the process (src/main.rs); with
 # `termination` SIGTERM and SIGHUP do the same, so that a tool that stops its child

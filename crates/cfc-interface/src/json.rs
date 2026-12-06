@@ -1,8 +1,9 @@
-//! The machine interface of `cfc`: what `--json` writes to standard output, and what
-//! `--progress` writes to standard error.
+//! The JSON the front ends answer with: one object per result (of a run, of a
+//! plan, of a token count, of a failure), and one per event of a run that is
+//! followed.
 //!
-//! One JSON object per run on standard output, on one line; one JSON object per
-//! event on standard error, each on a line of its own. The schema is described in
+//! The command line tool writes them with `--json` and `--progress`, the MCP server
+//! as the results of its tools. The schema is described in
 //! docs/cli.md and versioned by `schema_version`: fields may be added to it, and
 //! values to the enumerations (`error.kind`, `skipped.reason`, `format`, `event`);
 //! what there is keeps its name, its type and its meaning as long as the version is
@@ -13,8 +14,8 @@
 //! that read this noticing. The names of the enumerations are the ones the core
 //! gives them ([`Format::name`], [`SkipReason::name`]).
 
-use crate::error::CliError;
-use cfc_core::{Format, ReportedFile, SkipReason};
+use crate::error::Failure;
+use cfc_core::{ConcatPlan, Format, Report, ReportedFile, SkipReason};
 use serde::Serialize;
 use std::path::{Component, Path};
 
@@ -24,8 +25,9 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// The encoding of the token count.
 pub const TOKEN_ENCODING: &str = "cl100k_base";
 
-/// What `cfc concat --json` writes.
+/// The result of a run: the object with the command `concat`.
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ConcatOutput<'a> {
     /// [`SCHEMA_VERSION`].
     pub schema_version: u32,
@@ -40,7 +42,7 @@ pub struct ConcatOutput<'a> {
     pub output: Option<String>,
     /// The size of the document.
     pub bytes: u64,
-    /// `null` unless `--tokens` was given.
+    /// `null` unless the tokens were counted.
     pub tokens: Option<Tokens>,
     /// How many files are what.
     pub counts: ConcatCounts,
@@ -48,12 +50,52 @@ pub struct ConcatOutput<'a> {
     pub files: Vec<FileEntry>,
     /// What the caller may want to know and did not ask for. Empty if nothing.
     pub warnings: Vec<Warning>,
-    /// The document; `null` unless `--include-document` was given.
+    /// The document; `null` unless the object is to carry it.
     pub document: Option<&'a str>,
 }
 
+impl<'a> ConcatOutput<'a> {
+    /// What there is to say about a run that ended with `report`, and with `tokens`
+    /// if they were counted: its document went nowhere a reader of the JSON could
+    /// look, and there is nothing to warn about, unless the methods below say so.
+    pub fn new(report: &Report, tokens: Option<usize>) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            command: "concat",
+            root: shown_path(&report.root),
+            format: format_name(report.format),
+            output: None,
+            bytes: report.bytes,
+            tokens: tokens.map(Tokens::new),
+            counts: ConcatCounts::of(report),
+            files: file_entries(&report.root, &report.files),
+            warnings: Vec::new(),
+            document: None,
+        }
+    }
+
+    /// The file the document was written to, if it was written to one.
+    pub fn written_to(mut self, output: Option<&Path>) -> Self {
+        self.output = output.map(shown_path);
+        self
+    }
+
+    /// What the run did that its caller may not expect.
+    pub fn with_warnings(mut self, warnings: Vec<Warning>) -> Self {
+        self.warnings = warnings;
+        self
+    }
+
+    /// The document, if the JSON is to carry it.
+    pub fn with_document(mut self, document: Option<&'a str>) -> Self {
+        self.document = document;
+        self
+    }
+}
+
 /// How many files of a run are what.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ConcatCounts {
     /// Files whose content is in the document.
     pub embedded: usize,
@@ -61,8 +103,19 @@ pub struct ConcatCounts {
     pub skipped: usize,
 }
 
-/// What `cfc plan --json` writes.
+impl ConcatCounts {
+    /// The counts of the run that ended with `report`.
+    pub fn of(report: &Report) -> Self {
+        Self {
+            embedded: report.embedded().count(),
+            skipped: report.skipped().count(),
+        }
+    }
+}
+
+/// The result of a plan: the object with the command `plan`.
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PlanOutput {
     /// [`SCHEMA_VERSION`].
     pub schema_version: u32,
@@ -83,8 +136,27 @@ pub struct PlanOutput {
     pub files: Vec<FileEntry>,
 }
 
+impl PlanOutput {
+    /// What `plan` says about its run. `files` are the files it expects
+    /// ([`ConcatPlan::expected_files`]): asking for them can fail, and their caller
+    /// may have a use for them beside this.
+    pub fn new(plan: &ConcatPlan<'_>, files: &[ReportedFile]) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            command: "plan",
+            root: shown_path(plan.root()),
+            format: format_name(plan.request().format),
+            estimated_bytes: plan.estimated_size(),
+            total_bytes: plan.selected_bytes(),
+            counts: PlanCounts::of(plan),
+            files: file_entries(plan.root(), files),
+        }
+    }
+}
+
 /// How many files of a plan are what.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PlanCounts {
     /// Files the document would have a block for.
     pub selected: usize,
@@ -92,8 +164,19 @@ pub struct PlanCounts {
     pub left_out: usize,
 }
 
-/// What `cfc tokens --json` writes.
+impl PlanCounts {
+    /// The counts of `plan`.
+    pub fn of(plan: &ConcatPlan<'_>) -> Self {
+        Self {
+            selected: plan.files().len(),
+            left_out: plan.left_out().len(),
+        }
+    }
+}
+
+/// The result of a token count: the object with the command `tokens`.
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TokensOutput {
     /// [`SCHEMA_VERSION`].
     pub schema_version: u32,
@@ -107,49 +190,23 @@ pub struct TokensOutput {
     pub tokens: Tokens,
 }
 
-/// What `cfc version --json` writes: what this `cfc` is and can do, for a tool to
-/// ask before it relies on it.
-#[derive(Debug, Serialize)]
-pub struct VersionOutput {
-    /// [`SCHEMA_VERSION`]: the schema this `cfc` writes.
-    pub schema_version: u32,
-    /// `version`.
-    pub command: &'static str,
-    /// The version of the tool.
-    pub version: &'static str,
-    /// The commands it has.
-    pub commands: Vec<String>,
-    /// The formats of `--format`.
-    pub formats: Vec<&'static str>,
-    /// The encodings tokens are counted in.
-    pub token_encodings: Vec<&'static str>,
-    /// What it can do beyond the first version of the interface, by name
-    /// ([`FEATURES`]). A name is added with the ability and never taken away
-    /// within a schema version.
-    pub features: Vec<&'static str>,
-}
-
-/// The abilities [`VersionOutput::features`] names: `--files-from`, `--progress`,
-/// `--include-document`.
-pub const FEATURES: [&str; 3] = ["files_from", "progress", "include_document"];
-
-impl VersionOutput {
-    /// The description of this build, with the commands it is told.
-    pub fn new(version: &'static str, commands: Vec<String>) -> Self {
+impl TokensOutput {
+    /// The count of a text of `bytes` bytes that was read from `input` (`None`:
+    /// from no file).
+    pub fn new(input: Option<&Path>, bytes: u64, tokens: usize) -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
-            command: "version",
-            version,
-            commands,
-            formats: Format::ALL.iter().map(|format| format.name()).collect(),
-            token_encodings: vec![TOKEN_ENCODING],
-            features: FEATURES.to_vec(),
+            command: "tokens",
+            input: input.map(shown_path),
+            bytes,
+            tokens: Tokens::new(tokens),
         }
     }
 }
 
 /// A token count.
 #[derive(Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Tokens {
     /// [`TOKEN_ENCODING`].
     pub encoding: &'static str,
@@ -169,12 +226,13 @@ impl Tokens {
 
 /// A file of a run or of a plan.
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FileEntry {
     /// The path of the file; `null` if it is not valid Unicode and so cannot be
     /// written into JSON as it is.
     pub path: Option<String>,
     /// The path of the file from the root, with `/` between its names on every
-    /// platform: what `--file` and `--files-from` take. `null` if it is not valid
+    /// platform: what a front end takes as the name of a file. `null` if it is not valid
     /// Unicode.
     pub relative_path: Option<String>,
     /// The path the document shows for the file. Always text: what is not valid
@@ -192,8 +250,10 @@ pub struct FileEntry {
 
 /// Why the content of a file is not in the document.
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Skipped {
-    /// `binary`, `too_large`, `unreadable`; more may follow.
+    /// `binary`, `too_large`, `unreadable`, `directory`, `link_out_of_project`,
+    /// `special_file`; more may follow.
     pub reason: &'static str,
     /// The size of the file in bytes, for `too_large`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -205,6 +265,7 @@ pub struct Skipped {
 
 /// Something a run did that its caller may not expect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Warning {
     /// What it is about, for a program: `output_in_project`; more may follow.
     pub kind: &'static str,
@@ -230,7 +291,7 @@ impl Warning {
     }
 }
 
-/// What a failed command writes with `--json`.
+/// The result of whatever failed.
 #[derive(Debug, Serialize)]
 pub struct ErrorOutput<'a> {
     /// [`SCHEMA_VERSION`].
@@ -257,8 +318,8 @@ pub struct ErrorBody<'a> {
     pub limit: Option<u64>,
 }
 
-impl<'a> From<&'a CliError> for ErrorBody<'a> {
-    fn from(error: &'a CliError) -> Self {
+impl<'a> From<&'a Failure> for ErrorBody<'a> {
+    fn from(error: &'a Failure) -> Self {
         Self {
             kind: error.kind.name(),
             message: &error.message,
@@ -274,8 +335,8 @@ impl<'a> From<&'a CliError> for ErrorBody<'a> {
     }
 }
 
-impl<'a> From<&'a CliError> for ErrorOutput<'a> {
-    fn from(error: &'a CliError) -> Self {
+impl<'a> From<&'a Failure> for ErrorOutput<'a> {
+    fn from(error: &'a Failure) -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
             error: error.into(),
@@ -283,7 +344,7 @@ impl<'a> From<&'a CliError> for ErrorOutput<'a> {
     }
 }
 
-/// What `--progress` writes to standard error while a command runs: one object per
+/// What a front end that reports a run as events writes while it runs: one object per
 /// line, told apart by `event`. More events may follow; a reader passes over the
 /// ones it does not know.
 #[derive(Debug, Serialize)]
@@ -417,7 +478,7 @@ mod tests {
     #[test]
     fn an_error_names_its_kind_and_what_it_is_about() {
         let absolute = std::path::absolute("p/a.txt").unwrap();
-        let mut error = CliError::new(ErrorKind::Io, "Cannot read it");
+        let mut error = Failure::new(ErrorKind::Io, "Cannot read it");
         error.path = Some(absolute.clone());
         assert_eq!(
             to_value(ErrorOutput::from(&error)).unwrap(),
@@ -433,7 +494,7 @@ mod tests {
             json!(absolute)
         );
 
-        let mut error = CliError::new(ErrorKind::OutputTooLarge, "too large");
+        let mut error = Failure::new(ErrorKind::OutputTooLarge, "too large");
         error.limit = Some(10);
         assert_eq!(
             to_value(ErrorOutput::from(&error)).unwrap(),
@@ -487,7 +548,7 @@ mod tests {
             to_value(Event::Cancelling).unwrap(),
             json!({"event": "cancelling"})
         );
-        let error = CliError::cancelled();
+        let error = Failure::cancelled();
         assert_eq!(
             to_value(Event::Error((&error).into())).unwrap(),
             json!({"event": "error", "kind": "cancelled", "message": error.message, "path": null})
@@ -497,23 +558,6 @@ mod tests {
         assert_eq!(event["event"], "warning");
         assert_eq!(event["kind"], "output_in_project");
         assert_eq!(event["path"], "/p/out.txt");
-    }
-
-    #[test]
-    fn the_version_names_what_the_tool_can_do() {
-        let version = VersionOutput::new("1.2.3", vec!["concat".to_string()]);
-        assert_eq!(
-            to_value(version).unwrap(),
-            json!({
-                "schema_version": 1,
-                "command": "version",
-                "version": "1.2.3",
-                "commands": ["concat"],
-                "formats": ["plain", "markdown", "xml"],
-                "token_encodings": ["cl100k_base"],
-                "features": ["files_from", "progress", "include_document"],
-            })
-        );
     }
 
     /// A name that is not valid Unicode cannot be written into JSON as it is: the

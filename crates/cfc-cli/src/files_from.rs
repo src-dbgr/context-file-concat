@@ -5,27 +5,27 @@
 //! NUL byte with `--null`, for names that hold a line end. What a path means is not
 //! decided here; the facade is handed the paths as they are.
 
-use cfc_cli::error::{CliError, ErrorKind};
+use cfc_interface::error::{ErrorKind, Failure};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 /// Reads the list from `file`, or from standard input without one.
-pub fn read(file: Option<&Path>, null_separated: bool) -> Result<Vec<PathBuf>, CliError> {
+pub fn read(file: Option<&Path>, null_separated: bool) -> Result<Vec<PathBuf>, Failure> {
     let mut list = Vec::new();
     match file {
         Some(path) => File::open(path)
             .and_then(|mut file| file.read_to_end(&mut list))
-            .map_err(|error| CliError::reading(path, &error))?,
+            .map_err(|error| Failure::reading(path, &error))?,
         None => io::stdin().lock().read_to_end(&mut list).map_err(|error| {
-            CliError::new(
+            Failure::new(
                 ErrorKind::Io,
                 format!("Cannot read the list of files from standard input: {error}"),
             )
         })?,
     };
     parse(&list, null_separated).map_err(|entry| {
-        let mut error = CliError::new(
+        let mut error = Failure::new(
             ErrorKind::InvalidUtf8,
             format!(
                 "The list of files names a path that is not valid Unicode: {}",

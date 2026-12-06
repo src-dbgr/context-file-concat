@@ -1,8 +1,9 @@
-//! The scan and the generation for callers on a Tokio runtime (feature `tokio`).
+//! The scan, the generation, the facade and the token count for callers on a Tokio
+//! runtime (feature `tokio`).
 //!
-//! Nothing is scanned or generated here. Each function runs its blocking counterpart
-//! on Tokio's blocking pool ([`run_blocking`]) and adds the two things an async
-//! caller needs on top of it:
+//! Nothing is scanned, generated or counted here. Each function runs its blocking
+//! counterpart on Tokio's blocking pool ([`run_blocking`]) and adds the two things an
+//! async caller needs on top of it:
 //!
 //! - **A panic is an error.** Where the blocking function passes a panic on to its
 //!   caller, the async one ends with [`CoreError::WorkerFailed`].
@@ -16,12 +17,14 @@
 //! The futures borrow nothing (`'static`), so they can be handed to `tokio::spawn`
 //! as they are.
 
-use crate::cancellation::Cancellation;
+use crate::token_counter::count_tokens;
 use crate::{
-    AppendedFile, CancellationToken, CoreError, DirectoryScanner, FileHandler, FileItem,
-    GenerationRequest, ScanListing, ScanProgress, ScanRequest, ScanSummary,
+    AppendedFile, CancellationToken, Concat, ConcatPlan, Concatenation, CoreError,
+    DirectoryScanner, FileHandler, FileItem, GenerationRequest, Report, ScanListing, ScanProgress,
+    ScanRequest, ScanSummary,
 };
 use std::future::Future;
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::task::AbortHandle;
@@ -35,18 +38,18 @@ impl From<tokio::task::JoinError> for CoreError {
 
 /// Runs `work` on Tokio's blocking pool and returns its result.
 ///
-/// `work` is handed what it has to ask whether it is to end early: that is the case
-/// once `cancel` is cancelled, and once the future returned here is dropped.
+/// `work` is handed the token it has to ask whether it is to end early: that one is
+/// cancelled once `cancel` is, and once the future returned here is dropped
+/// ([`CancellationToken::or_abandoned`]). It is the token to hand on to the blocking
+/// operation, in the place of `cancel`.
 async fn run_blocking<T, W>(cancel: CancellationToken, work: W) -> Result<T, CoreError>
 where
     T: Send + 'static,
-    W: for<'a> FnOnce(Cancellation<'a>) -> T + Send + 'static,
+    W: FnOnce(&CancellationToken) -> T + Send + 'static,
 {
     let abandoned = Arc::new(AtomicBool::new(false));
-    let for_work = Arc::clone(&abandoned);
-    let task = tokio::task::spawn_blocking(move || {
-        work(Cancellation::requested_by(&cancel).or_abandoned(&for_work))
-    });
+    let for_work = cancel.or_abandoned(Arc::clone(&abandoned));
+    let task = tokio::task::spawn_blocking(move || work(&for_work));
     // Dropped with this future, whether that has come to its end or not. After the
     // end there is nothing left that it could cancel.
     let _abandon = AbandonOnDrop {
@@ -94,8 +97,8 @@ impl DirectoryScanner {
     {
         let (scanner, request) = (self.clone(), request.clone());
         async move {
-            run_blocking(cancel, move |cancellation| {
-                scanner.scan_until(&request, cancellation, progress_callback)
+            run_blocking(cancel, move |cancel| {
+                scanner.scan(&request, cancel, progress_callback)
             })
             .await?
         }
@@ -125,8 +128,8 @@ impl DirectoryScanner {
     {
         let (scanner, request) = (self.clone(), request.clone());
         async move {
-            run_blocking(cancel, move |cancellation| {
-                scanner.scan_in_batches_until(&request, cancellation, progress_callback, on_batch)
+            run_blocking(cancel, move |cancel| {
+                scanner.scan_in_batches(&request, cancel, progress_callback, on_batch)
             })
             .await?
         }
@@ -154,11 +157,135 @@ impl FileHandler {
     where
         F: FnMut(&AppendedFile<'_>) + Send + 'static,
     {
-        run_blocking(cancel, move |cancellation| {
-            FileHandler::generate_until(request, cancellation, on_file)
+        run_blocking(cancel, move |cancel| {
+            FileHandler::generate(request, cancel, on_file)
         })
         .await?
     }
+}
+
+/// The finishers of the facade for a Tokio runtime. A run that is to be awaited
+/// borrows nothing: its progress callback ([`Concat::on_progress`]) owns what it
+/// uses, and is called on the blocking pool.
+impl Concat<'static> {
+    /// [`Concat::plan`] for a Tokio runtime: the scan and the selection run on the
+    /// blocking pool.
+    ///
+    /// A panic of the run or of its progress callback ends it with
+    /// [`CoreError::WorkerFailed`]. A plan whose future is dropped ends like one
+    /// whose token ([`Concat::cancel_with`]) is cancelled; the token is left alone.
+    /// The plan that is returned is cancelled through that token, as the plan of the
+    /// blocking call is.
+    ///
+    /// Available with the feature `tokio`.
+    pub fn plan_async(
+        self,
+    ) -> impl Future<Output = Result<ConcatPlan<'static>, CoreError>> + Send + 'static {
+        let cancel = self.cancellation().clone();
+        async move {
+            let of_the_caller = cancel.clone();
+            run_blocking(cancel, move |cancel| {
+                // The plan outlives the work: what cancels it from now on is the
+                // token of the caller, not the one of work that has ended.
+                self.cancel_with(cancel.clone())
+                    .plan()
+                    .map(|plan| plan.cancel_with(of_the_caller))
+            })
+            .await?
+        }
+    }
+
+    /// [`Concat::run`] for a Tokio runtime: the whole run, from the scan to the
+    /// document, on the blocking pool.
+    ///
+    /// A panic of the run or of its progress callback ends it with
+    /// [`CoreError::WorkerFailed`]. A run whose future is dropped ends like one
+    /// whose token ([`Concat::cancel_with`]) is cancelled, at the next entry of the
+    /// scan, the next file of the search or between two files of the document; the
+    /// token is left alone.
+    ///
+    /// Available with the feature `tokio`.
+    pub fn run_async(
+        self,
+    ) -> impl Future<Output = Result<Concatenation, CoreError>> + Send + 'static {
+        let cancel = self.cancellation().clone();
+        async move { run_blocking(cancel, move |cancel| self.cancel_with(cancel.clone()).run()).await? }
+    }
+
+    /// [`Concat::write_to`] for a Tokio runtime: the run and the writes to `writer`
+    /// happen on the blocking pool, so `writer` may block. Everything said at
+    /// [`run_async`](Self::run_async) holds here; what `writer` holds of a run that
+    /// did not come to its end is described at [`FileHandler::write`].
+    ///
+    /// Available with the feature `tokio`.
+    pub fn write_to_async<W>(
+        self,
+        writer: W,
+    ) -> impl Future<Output = Result<Report, CoreError>> + Send + 'static
+    where
+        W: io::Write + Send + 'static,
+    {
+        let cancel = self.cancellation().clone();
+        async move {
+            run_blocking(cancel, move |cancel| {
+                self.cancel_with(cancel.clone()).write_to(writer)
+            })
+            .await?
+        }
+    }
+}
+
+/// The finishers of a plan for a Tokio runtime.
+impl ConcatPlan<'static> {
+    /// [`ConcatPlan::run`] for a Tokio runtime: the document is built on the
+    /// blocking pool. Everything said at [`Concat::run_async`] holds here.
+    ///
+    /// Available with the feature `tokio`.
+    pub fn run_async(
+        self,
+    ) -> impl Future<Output = Result<Concatenation, CoreError>> + Send + 'static {
+        let cancel = self.cancellation().clone();
+        async move { run_blocking(cancel, move |cancel| self.cancel_with(cancel.clone()).run()).await? }
+    }
+
+    /// [`ConcatPlan::write_to`] for a Tokio runtime. Everything said at
+    /// [`Concat::write_to_async`] holds here.
+    ///
+    /// Available with the feature `tokio`.
+    pub fn write_to_async<W>(
+        self,
+        writer: W,
+    ) -> impl Future<Output = Result<Report, CoreError>> + Send + 'static
+    where
+        W: io::Write + Send + 'static,
+    {
+        let cancel = self.cancellation().clone();
+        async move {
+            run_blocking(cancel, move |cancel| {
+                self.cancel_with(cancel.clone()).write_to(writer)
+            })
+            .await?
+        }
+    }
+}
+
+/// [`count_tokens`] for a Tokio runtime: the count runs on the blocking pool (and on
+/// the threads of its own that it uses for a large text).
+///
+/// The text is handed over as something that owns it (a `String`, an `Arc<str>`),
+/// because the count outlives a caller that drops the future. A count that is
+/// cancelled through `cancel` ends with [`CoreError::Cancelled`], where the
+/// blocking function returns `None`; a count whose future is dropped ends the same
+/// way, with nobody to tell. A panic of the count is [`CoreError::WorkerFailed`].
+///
+/// Available with the feature `tokio`.
+pub async fn count_tokens_async<T>(text: T, cancel: CancellationToken) -> Result<usize, CoreError>
+where
+    T: AsRef<str> + Send + 'static,
+{
+    run_blocking(cancel, move |cancel| count_tokens(text.as_ref(), cancel))
+        .await?
+        .ok_or(CoreError::Cancelled)
 }
 
 #[cfg(test)]
@@ -603,5 +730,327 @@ mod tests {
 
         assert_eq!(count.load(Ordering::SeqCst), 1, "of 200 files");
         assert!(!cancel.is_cancelled());
+    }
+
+    // --- the facade ---
+
+    /// A run of the facade over `root` whose document does not depend on the time.
+    fn concat(root: &Path) -> Concat<'static> {
+        Concat::new(root).header(crate::Header::None)
+    }
+
+    #[tokio::test]
+    async fn the_async_run_returns_the_document_and_the_report_of_the_blocking_one() {
+        let (_dir, root, _) = project(30);
+        let blocking = concat(&root).run().unwrap();
+
+        let awaited = concat(&root).run_async().await.unwrap();
+        assert_eq!(awaited.document, blocking.document);
+        assert_eq!(awaited.report, blocking.report);
+
+        // Written, it is the same bytes; the writer is one the caller keeps a hand on.
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        struct Shared(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl io::Write for Shared {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let report = concat(&root)
+            .write_to_async(Shared(Arc::clone(&written)))
+            .await
+            .unwrap();
+        assert_eq!(*written.lock().unwrap(), blocking.document.as_bytes());
+        assert_eq!(report, blocking.report);
+    }
+
+    /// The plan of the async call is the plan of the blocking one, and it is still a
+    /// plan when the work that made it has ended: it runs, blocking or awaited.
+    #[tokio::test]
+    async fn the_async_plan_is_the_blocking_one_and_can_be_run() {
+        let (_dir, root, paths) = project(20);
+        let blocking = concat(&root).plan().unwrap();
+
+        let plan = concat(&root).plan_async().await.unwrap();
+        assert_eq!(plan.files(), paths);
+        assert_eq!(plan.files(), blocking.files());
+        assert_eq!(plan.estimated_size(), blocking.estimated_size());
+        let expected = blocking.run().unwrap();
+
+        let awaited = plan.run_async().await.unwrap();
+        assert_eq!(awaited.document, expected.document);
+
+        let plan = concat(&root).plan_async().await.unwrap();
+        let written = tokio::task::spawn_blocking(move || {
+            let mut document = Vec::new();
+            plan.write_to(&mut document).map(|_| document)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(written, expected.document.as_bytes());
+
+        let plan = concat(&root).plan_async().await.unwrap();
+        let report = plan.write_to_async(io::sink()).await.unwrap();
+        assert_eq!(report, expected.report);
+    }
+
+    /// The token of the caller cancels the async run, and a plan that was awaited is
+    /// still cancelled through it.
+    #[tokio::test]
+    async fn the_token_of_the_caller_cancels_the_async_facade() {
+        let (_dir, root, _) = project(20);
+        let cancel = never();
+        cancel.cancel();
+        let run = concat(&root).cancel_with(cancel.clone()).run_async();
+        assert!(matches!(run.await, Err(CoreError::Cancelled)));
+        let plan = concat(&root).cancel_with(cancel).plan_async();
+        assert!(matches!(plan.await, Err(CoreError::Cancelled)));
+
+        let cancel = never();
+        let plan = concat(&root)
+            .cancel_with(cancel.clone())
+            .plan_async()
+            .await
+            .unwrap();
+        cancel.cancel();
+        assert!(matches!(plan.run_async().await, Err(CoreError::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn a_failure_or_a_panic_of_the_async_facade_is_an_error() {
+        let (_dir, root, _) = project(5);
+        let too_small = concat(&root).max_output_size(10).run_async().await;
+        assert!(matches!(
+            too_small,
+            Err(CoreError::OutputTooLarge { limit: 10 })
+        ));
+        let no_glob = concat(&root).ignore(["a["]).plan_async().await;
+        assert!(matches!(no_glob, Err(CoreError::InvalidPattern { .. })));
+
+        let panicking = concat(&root)
+            .on_progress(|_| panic!("deliberate panic of the progress callback"))
+            .run_async()
+            .await;
+        let error = panicking.unwrap_err();
+        assert!(
+            matches!(&error, CoreError::WorkerFailed { message: reason } if reason.contains("deliberate panic of the progress callback")),
+            "{error:?}"
+        );
+    }
+
+    /// The run stands still after its first file when the task that awaits it is
+    /// aborted. Let go, it ends before the second file; the token of the caller was
+    /// not touched.
+    #[tokio::test]
+    async fn a_run_of_the_facade_whose_future_is_dropped_ends_before_its_next_file() {
+        let (_dir, root, _) = project(200);
+        let cancel = never();
+        let count = Arc::new(AtomicUsize::new(0));
+        let (first_file, mut run_is_held) = unbounded_channel();
+        let (go_on, gate) = mpsc::channel::<()>();
+        let (ended, mut end) = unbounded_channel();
+
+        let appended = Arc::clone(&count);
+        let ended = ReportsEnd(ended);
+        let run = concat(&root)
+            .cancel_with(cancel.clone())
+            .on_progress(move |progress| {
+                let _owned_by_the_run = &ended;
+                if !matches!(progress, crate::Progress::Appended { .. }) {
+                    return;
+                }
+                if appended.fetch_add(1, Ordering::SeqCst) == 0 {
+                    first_file.send(()).unwrap();
+                    gate.recv().unwrap();
+                }
+            })
+            .run_async();
+        let task = tokio::spawn(run);
+        run_is_held.recv().await.unwrap();
+
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled(), "the future is gone");
+        go_on.send(()).unwrap();
+        // The callback is dropped when the run has returned on its thread.
+        end.recv().await.unwrap();
+
+        assert_eq!(count.load(Ordering::SeqCst), 1, "of 200 files");
+        assert!(!cancel.is_cancelled());
+    }
+
+    // --- token count ---
+
+    #[tokio::test]
+    async fn the_async_count_is_the_blocking_one() {
+        let text = "one line of text\n".repeat(1000);
+        let expected = count_tokens(&text, &never()).unwrap();
+
+        assert_eq!(
+            count_tokens_async(text.clone(), never()).await.unwrap(),
+            expected
+        );
+        // The text may be shared with the caller.
+        let shared: Arc<str> = text.into();
+        let counted = count_tokens_async(Arc::clone(&shared), never()).await;
+        assert_eq!(counted.unwrap(), expected);
+
+        let cancel = never();
+        cancel.cancel();
+        let cancelled = count_tokens_async(shared, cancel).await;
+        assert!(matches!(cancelled, Err(CoreError::Cancelled)));
+    }
+
+    // --- each of the other finishers of the facade, by itself ---
+
+    /// A writer that keeps what it is handed where the test can look at it, and
+    /// can refuse.
+    #[derive(Clone, Default)]
+    struct Kept {
+        bytes: Arc<std::sync::Mutex<Vec<u8>>>,
+        refuse: bool,
+    }
+
+    impl io::Write for Kept {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.refuse {
+                return Err(io::Error::new(io::ErrorKind::StorageFull, "no room"));
+            }
+            self.bytes.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// `Concat::write_to_async`: the bytes of the blocking call, the failure of
+    /// the writer as that of the run, and a run that ends when its future is
+    /// dropped, with what it had written by then.
+    #[tokio::test]
+    async fn the_async_write_of_the_facade_writes_what_the_blocking_one_writes() {
+        let (_dir, root, _) = project(200);
+        let expected = concat(&root).run().unwrap();
+
+        let kept = Kept::default();
+        let report = concat(&root).write_to_async(kept.clone()).await.unwrap();
+        assert_eq!(*kept.bytes.lock().unwrap(), expected.document.as_bytes());
+        assert_eq!(report, expected.report);
+
+        let refusing = Kept {
+            refuse: true,
+            ..Kept::default()
+        };
+        let failed = concat(&root).write_to_async(refusing).await.unwrap_err();
+        assert!(
+            matches!(&failed, CoreError::Write { kind, .. } if *kind == io::ErrorKind::StorageFull),
+            "{failed:?}"
+        );
+
+        // Dropped after its first file: no second one is written.
+        let kept = Kept::default();
+        let (first_file, mut run_is_held) = unbounded_channel();
+        let (go_on, gate) = mpsc::channel::<()>();
+        let (ended, mut end) = unbounded_channel();
+        let ended = ReportsEnd(ended);
+        let mut reported = false;
+        let run = concat(&root)
+            .on_progress(move |progress| {
+                let _owned_by_the_run = &ended;
+                if matches!(progress, crate::Progress::Appended { .. }) && !reported {
+                    reported = true;
+                    first_file.send(()).unwrap();
+                    gate.recv().unwrap();
+                }
+            })
+            .write_to_async(kept.clone());
+        let task = tokio::spawn(run);
+        run_is_held.recv().await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        go_on.send(()).unwrap();
+        end.recv().await.unwrap();
+        let written = String::from_utf8(kept.bytes.lock().unwrap().clone()).unwrap();
+        assert!(written.contains("content 0\n") && !written.contains("content 1\n"));
+    }
+
+    /// `ConcatPlan::run_async`: the document of the blocking call, cancelled
+    /// through the token of the run the plan is of, and ended when its future is
+    /// dropped.
+    #[tokio::test]
+    async fn the_async_run_of_a_plan_is_the_blocking_one() {
+        let (_dir, root, _) = project(200);
+        let expected = concat(&root).run().unwrap();
+
+        let plan = concat(&root).plan().unwrap();
+        let output = plan.run_async().await.unwrap();
+        assert_eq!(output.document, expected.document);
+        assert_eq!(output.report, expected.report);
+
+        let cancel = never();
+        let plan = concat(&root).cancel_with(cancel.clone()).plan().unwrap();
+        cancel.cancel();
+        assert!(matches!(plan.run_async().await, Err(CoreError::Cancelled)));
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let appended = Arc::clone(&count);
+        let (first_file, mut run_is_held) = unbounded_channel();
+        let (go_on, gate) = mpsc::channel::<()>();
+        let (ended, mut end) = unbounded_channel();
+        let ended = ReportsEnd(ended);
+        let plan = concat(&root)
+            .on_progress(move |progress| {
+                let _owned_by_the_run = &ended;
+                // The files of the document: the scan was that of the plan.
+                if !matches!(progress, crate::Progress::Appended { .. }) {
+                    return;
+                }
+                if appended.fetch_add(1, Ordering::SeqCst) == 0 {
+                    first_file.send(()).unwrap();
+                    gate.recv().unwrap();
+                }
+            })
+            .plan()
+            .unwrap();
+        let task = tokio::spawn(plan.run_async());
+        run_is_held.recv().await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        go_on.send(()).unwrap();
+        end.recv().await.unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1, "of 200 files");
+    }
+
+    /// `ConcatPlan::write_to_async`: the bytes and the report of the blocking call,
+    /// and the failures of the generation and of the writer.
+    #[tokio::test]
+    async fn the_async_write_of_a_plan_writes_what_the_blocking_one_writes() {
+        let (_dir, root, _) = project(30);
+        let expected = concat(&root).run().unwrap();
+
+        let kept = Kept::default();
+        let plan = concat(&root).plan().unwrap();
+        let report = plan.write_to_async(kept.clone()).await.unwrap();
+        assert_eq!(*kept.bytes.lock().unwrap(), expected.document.as_bytes());
+        assert_eq!(report, expected.report);
+
+        let refusing = Kept {
+            refuse: true,
+            ..Kept::default()
+        };
+        let plan = concat(&root).plan().unwrap();
+        let failed = plan.write_to_async(refusing).await.unwrap_err();
+        assert!(matches!(failed, CoreError::Write { .. }), "{failed:?}");
+
+        let kept = Kept::default();
+        let plan = concat(&root).max_output_size(10).plan().unwrap();
+        let too_large = plan.write_to_async(kept.clone()).await.unwrap_err();
+        assert_eq!(too_large, CoreError::OutputTooLarge { limit: 10 });
+        assert!(kept.bytes.lock().unwrap().len() <= 10);
     }
 }
