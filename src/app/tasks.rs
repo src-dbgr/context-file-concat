@@ -410,6 +410,21 @@ fn generation_error_message(error: &CoreError) -> String {
             "The output would be larger than {} MiB. Select fewer files.",
             limit / (1024 * 1024)
         ),
+        other => core_error_message(other),
+    }
+}
+
+/// An error of the core in the words of the application: the text the user reads.
+///
+/// The core names what went wrong in terms of its own (a path outside the project
+/// may have been meant as a directory or as a file); the application knows what it
+/// asked for. It only ever asks for directories of the project, so that is what a
+/// path outside of it is not. Every other text is the one of the core.
+fn core_error_message(error: &CoreError) -> String {
+    match error {
+        CoreError::OutsideProject { path } => {
+            format!("Not a directory of the project: {}", path.display())
+        }
         other => other.to_string(),
     }
 }
@@ -1142,7 +1157,7 @@ fn handle_scan_error<P: EventProxy>(
         return;
     }
     state_lock.status = StatusNotice::ScanFailed {
-        reason: error.to_string(),
+        reason: core_error_message(&error),
     };
     send_snapshot(proxy, &state_lock);
 }
@@ -1338,7 +1353,7 @@ fn report_failed_lazy_load<P: EventProxy>(
     proxy.send_event(UserEvent::ShowError(format!(
         "Failed to load directory {}: {}",
         loaded_dir.display(),
-        error
+        core_error_message(&error)
     )));
     false
 }
@@ -1406,7 +1421,7 @@ async fn file_preview_task<P, R>(
     let outcome = tokio::task::spawn_blocking(move || read(&read_path))
         .await
         .map_err(|e| format!("Failed to read {}: {e}", path.display()))
-        .and_then(|content| content.map_err(|e| e.to_string()));
+        .and_then(|content| content.map_err(|e| core_error_message(&e)));
 
     // Publishing under the lock keeps the answer in line with the state it belongs to.
     let mut state_guard = state.lock();
