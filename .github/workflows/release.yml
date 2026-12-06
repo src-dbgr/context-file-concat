@@ -68,39 +68,45 @@ jobs:
       - name: Build binary
         run: cargo build --locked --release --target ${{ matrix.target }}
 
-      # The command line tool, an asset of its own beside the application
-      # (scripts/package-cfc.sh says what is in it). It is built by itself, `-p
-      # cfc-cli`: built together with the application (as the step above does, cfc
-      # being a default member of the workspace) the core would carry the features
-      # the application switches on, which the tool does not use.
-      - name: Build cfc
-        run: cargo build --locked --release --target ${{ matrix.target }} -p cfc-cli
+      # The command line tool and the MCP server, one asset of their own beside the
+      # application (scripts/package-cfc.sh says what is in it). Each is built by
+      # itself, `-p cfc-cli` and `-p cfc-mcp`: built together with the application
+      # (as the step above does, both being default members of the workspace) the
+      # core would carry the features the application switches on, and built
+      # together `cfc` would carry the Tokio that only the server needs.
+      - name: Build cfc and cfc-mcp
+        run: |
+          cargo build --locked --release --target ${{ matrix.target }} -p cfc-cli
+          cargo build --locked --release --target ${{ matrix.target }} -p cfc-mcp
 
       - name: Create the cfc archive
         run: scripts/package-cfc.sh "${{ matrix.target }}" "$VERSION"
 
-      # Only where the binary runs on the machine that built it (not the Intel build
-      # on an Apple Silicon runner, unless Rosetta is there).
-      - name: Check that the packed cfc runs
+      # Only where the binaries run on the machine that built them (not the Intel
+      # build on an Apple Silicon runner, unless Rosetta is there).
+      - name: Check that the packed cfc and cfc-mcp run
         if: matrix.target != 'x86_64-apple-darwin'
         run: |
           "cfc-$VERSION-${{ matrix.target }}/cfc" version --json
           "cfc-$VERSION-${{ matrix.target }}/cfc" plan crates/cfc-cli --json
+          scripts/check-cfc-mcp.sh "$PWD/cfc-$VERSION-${{ matrix.target }}/cfc-mcp"
 
       # For Linux also linked statically against musl: one file that runs on any
       # distribution, whatever its glibc (the build above needs the glibc of the
-      # runner or a newer one). Only the tool: the application needs GTK and WebKit,
-      # which are not linked statically. Nothing but the Rust target is installed
-      # for it; no dependency of the tool compiles C. CI builds it the same way
-      # (ci.yml, "Release build"), so a release is not the first to try.
-      - name: Build and pack cfc for Linux (musl, static)
+      # runner or a newer one). Only the tool and the server: the application needs
+      # GTK and WebKit, which are not linked statically. Nothing but the Rust target
+      # is installed for it; no dependency of the two compiles C. CI builds them the
+      # same way (ci.yml, "Release build"), so a release is not the first to try.
+      - name: Build and pack cfc and cfc-mcp for Linux (musl, static)
         if: runner.os == 'Linux'
         run: |
           rustup target add x86_64-unknown-linux-musl
           cargo build --locked --release --target x86_64-unknown-linux-musl -p cfc-cli
+          cargo build --locked --release --target x86_64-unknown-linux-musl -p cfc-mcp
           scripts/package-cfc.sh x86_64-unknown-linux-musl "$VERSION"
           "cfc-$VERSION-x86_64-unknown-linux-musl/cfc" version --json
           "cfc-$VERSION-x86_64-unknown-linux-musl/cfc" plan crates/cfc-cli --json
+          scripts/check-cfc-mcp.sh "$PWD/cfc-$VERSION-x86_64-unknown-linux-musl/cfc-mcp"
 
       - name: Create macOS app bundle and DMG
         if: runner.os == 'macOS'
@@ -179,7 +185,7 @@ jobs:
             - **Windows**: Download the `.zip` file below
             - **Linux**: Download the `.tar.gz` file below
 
-            The files that start with `context-file-concat-` are the application. The files that start with `cfc-` are the command line tool for the same platforms (see [docs/cli.md](https://github.com/src-dbgr/context-file-concat/blob/main/docs/cli.md)); for Linux, `x86_64-unknown-linux-musl` is linked statically and runs on any distribution.
+            The files that start with `context-file-concat-` are the application. The files that start with `cfc-` hold the command line tool `cfc` (see [docs/cli.md](https://github.com/src-dbgr/context-file-concat/blob/main/docs/cli.md)) and the MCP server `cfc-mcp` (see [docs/mcp.md](https://github.com/src-dbgr/context-file-concat/blob/main/docs/mcp.md)) for the same platforms; for Linux, `x86_64-unknown-linux-musl` is linked statically and runs on any distribution.
 
             `SHA256SUMS` lists the SHA-256 of every file: `sha256sum -c SHA256SUMS --ignore-missing` (macOS: `shasum -a 256 -c SHA256SUMS --ignore-missing`).
 

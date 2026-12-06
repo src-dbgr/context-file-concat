@@ -100,7 +100,8 @@ keywords = ["llm", "context", "files", "concatenation", "development"]
 categories = ["development-tools", "command-line-utilities"]
 publish = false
 # `cargo run` in the root starts the application, as it did when the application was
-# the only binary of the default members (the other one is `cfc`, crates/cfc-cli).
+# the only binary of the default members (the others are `cfc`, crates/cfc-cli, and
+# `cfc-mcp`, crates/cfc-mcp).
 default-run = "context-file-concat"
 
 [dependencies]
