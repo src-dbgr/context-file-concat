@@ -1,9 +1,9 @@
 [workspace]
 # The root package is the application; the crates below are what it is built from.
-members = [".", "crates/cfc-core", "crates/cfc-test-support"]
+members = [".", "crates/cfc-core", "crates/cfc-cli", "crates/cfc-test-support"]
 # What a plain `cargo build`, `cargo test` or `cargo clippy` in the root works on: the
-# application and its core, as before the core became a crate of its own.
-default-members = [".", "crates/cfc-core"]
+# application, its core and the command line tool.
+default-members = [".", "crates/cfc-core", "crates/cfc-cli"]
 resolver = "2"
 
 # What all packages of the workspace share. The bundle metadata of the application
@@ -55,6 +55,10 @@ rust-embed = { version = "8", features = ["compression", "include-exclude"] }
 mime_guess = "2.0"
 open = "5.3"
 
+# The command line tool (crates/cfc-cli): its arguments, and Ctrl-C as a cancellation.
+clap = "4.5"
+ctrlc = "3.5"
+
 # Tests
 insta = { version = "1.43", features = ["redactions", "filters"] }
 proptest = "1.7"
@@ -81,6 +85,9 @@ homepage.workspace = true
 keywords = ["llm", "context", "files", "concatenation", "development"]
 categories = ["development-tools", "command-line-utilities"]
 publish = false
+# `cargo run` in the root starts the application, as it did when the application was
+# the only binary of the default members (the other one is `cfc`, crates/cfc-cli).
+default-run = "context-file-concat"
 
 [dependencies]
 # The core: scanning, ignore rules, search, generation, token count. It knows nothing
