@@ -189,3 +189,8 @@ jobs:
           path: src/ui/dist
       - name: Build (release)
         run: cargo build --locked --release
+      # The command line tool is built with it (a default member of the workspace).
+      - name: cfc runs
+        run: |
+          ./target/release/cfc --version
+          ./target/release/cfc plan crates/cfc-cli --json
