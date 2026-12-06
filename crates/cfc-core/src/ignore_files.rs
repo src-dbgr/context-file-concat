@@ -454,7 +454,7 @@ mod tests {
     /// ```
     fn repository() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
-        let outer = dir.path().canonicalize().unwrap().join("outer");
+        let outer = dir.path().join("outer");
         let repo = outer.join("repo");
         let backend = repo.join("services/backend");
         for file in [
