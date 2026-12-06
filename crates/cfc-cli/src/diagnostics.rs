@@ -91,6 +91,22 @@ impl Diagnostics {
                 bytes: file.bytes_written,
                 skipped: file.skipped.map(|reason| reason.name()),
             }),
+            // An entry without a block is an entry of the run all the same: the
+            // count gets to its end.
+            Progress::PassedOver {
+                display_path,
+                reason,
+                bytes_written,
+                appended,
+                selected,
+                ..
+            } => write_event(&Event::File {
+                index: appended,
+                total: selected,
+                display_path,
+                bytes: bytes_written,
+                skipped: Some(reason.name()),
+            }),
             // Progress of a kind this tool does not know yet.
             _ => {}
         }

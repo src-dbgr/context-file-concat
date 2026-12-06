@@ -81,8 +81,33 @@ impl OutputFile {
 
     /// The temporary file the bytes go to until then, beside the target; `None` if
     /// the target is written directly.
+    #[cfg(test)]
     pub fn temporary(&self) -> Option<&Path> {
         self.temporary.as_deref()
+    }
+
+    /// The temporary files of this target that lie beside it: the one of this run,
+    /// and those of other runs, which are writing right now or were killed before
+    /// they could remove theirs. None of them is a document.
+    pub fn temporaries_beside(&self) -> Vec<PathBuf> {
+        let Some(directory) = self.target.parent() else {
+            return Vec::new();
+        };
+        let Ok(entries) = fs::read_dir(directory) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| self.is_temporary(path))
+            .collect()
+    }
+
+    /// `true` if `path` has the name of a temporary file of this target (of any
+    /// run): the names [`temporary_name`] makes, and no others.
+    pub fn is_temporary(&self, path: &Path) -> bool {
+        path.file_name()
+            .is_some_and(|name| is_temporary_name(&self.target, name))
     }
 
     /// The file is complete: makes it the target. Everything written has to have
@@ -217,12 +242,25 @@ fn create_beside(target: &Path, existing: Option<&fs::Metadata>) -> io::Result<(
 
 /// The name of the temporary file of `target`: hidden, with the name of the target
 /// in it (as much of it as leaves the name short enough for a file name), the id of
-/// this process and `attempt`.
+/// this process and `attempt`: `.<name>.<pid>.<attempt>.tmp`.
 fn temporary_name(target: &Path, attempt: u32) -> OsString {
+    let mut temporary = temporary_prefix(target);
+    temporary.push(format!(
+        "{}.{attempt}{TEMPORARY_SUFFIX}",
+        std::process::id()
+    ));
+    temporary
+}
+
+/// What the name of a temporary file ends with.
+const TEMPORARY_SUFFIX: &str = ".tmp";
+
+/// What the name of every temporary file of `target` begins with: `.<name>.`
+fn temporary_prefix(target: &Path) -> OsString {
     let name = target.file_name().unwrap_or_default();
-    let mut temporary = OsString::from(".");
+    let mut prefix = OsString::from(".");
     if name.len() <= MAX_NAME_IN_TEMPORARY {
-        temporary.push(name);
+        prefix.push(name);
     } else {
         // Only a name: what is not Unicode in it may be replaced.
         let name = name.to_string_lossy();
@@ -230,10 +268,33 @@ fn temporary_name(target: &Path, attempt: u32) -> OsString {
         while !name.is_char_boundary(end) {
             end -= 1;
         }
-        temporary.push(&name[..end]);
+        prefix.push(&name[..end]);
     }
-    temporary.push(format!(".{}.{attempt}.tmp", std::process::id()));
-    temporary
+    prefix.push(".");
+    prefix
+}
+
+/// `true` if `name` is a name [`temporary_name`] makes for `target`, for any process
+/// and any attempt: the prefix of the target, two numbers with a dot between them,
+/// the suffix. This is the definition of the name read the other way, not a guess
+/// at what a temporary file might be called.
+fn is_temporary_name(target: &Path, name: &std::ffi::OsStr) -> bool {
+    let prefix = temporary_prefix(target);
+    let Some(rest) = name
+        .as_encoded_bytes()
+        .strip_prefix(prefix.as_encoded_bytes())
+    else {
+        return false;
+    };
+    let Some(numbers) = rest.strip_suffix(TEMPORARY_SUFFIX.as_bytes()) else {
+        return false;
+    };
+    let is_number = |digits: &[u8]| !digits.is_empty() && digits.iter().all(u8::is_ascii_digit);
+    let mut parts = numbers.split(|byte| *byte == b'.');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(process), Some(attempt), None) if is_number(process) && is_number(attempt)
+    )
 }
 
 #[cfg(test)]
@@ -449,5 +510,78 @@ mod tests {
         assert_eq!(mode(output.temporary().unwrap()), mode(&reference));
         output.commit().unwrap();
         assert_eq!(mode(&fresh), mode(&reference));
+    }
+
+    /// A temporary file is known by its name: the one this module gives it, for any
+    /// process, and nothing that only looks similar.
+    #[test]
+    fn a_temporary_file_is_recognized_by_the_name_it_was_given() {
+        let target = Path::new("dir").join("out.txt");
+        for attempt in [0, 7, 15] {
+            let name = temporary_name(&target, attempt);
+            assert!(is_temporary_name(&target, &name), "{name:?}");
+        }
+        let is = |name: &str| is_temporary_name(&target, std::ffi::OsStr::new(name));
+        assert!(is(".out.txt.1.0.tmp"));
+        assert!(is(".out.txt.4294967295.15.tmp"));
+        // The document, its neighbours, and the temporary files of other targets.
+        for other in [
+            "out.txt",
+            ".out.txt",
+            ".out.txt.tmp",
+            ".out.txt.12.tmp",
+            ".out.txt.12.0.1.tmp",
+            ".out.txt.12.x.tmp",
+            ".out.txt..0.tmp",
+            ".out.txt.12.0.tmp.bak",
+            ".out.md.12.0.tmp",
+            "out.txt.12.0.tmp",
+            ".out.txt.5.12.0.tmp",
+        ] {
+            assert!(!is(other), "{other}");
+        }
+        // The last one is the temporary file of `out.txt.5`.
+        assert!(is_temporary_name(
+            Path::new("out.txt.5"),
+            std::ffi::OsStr::new(".out.txt.5.12.0.tmp")
+        ));
+    }
+
+    #[test]
+    fn the_temporary_files_beside_a_target_are_those_of_every_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("out.txt");
+        // Left behind by a run that was killed, and files that are something else.
+        for name in [
+            ".out.txt.4711.0.tmp",
+            ".out.txt.4711.3.tmp",
+            ".other.txt.4711.0.tmp",
+            "notes.tmp",
+        ] {
+            fs::write(dir.path().join(name), "").unwrap();
+        }
+        let output = OutputFile::create(&target).unwrap();
+        let mut beside: Vec<String> = output
+            .temporaries_beside()
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        beside.sort();
+        let own = output
+            .temporary()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mut expected = vec![
+            ".out.txt.4711.0.tmp".to_string(),
+            ".out.txt.4711.3.tmp".to_string(),
+            own,
+        ];
+        expected.sort();
+        assert_eq!(beside, expected);
+        assert!(output.is_temporary(output.temporary().unwrap()));
+        assert!(!output.is_temporary(output.target()));
     }
 }

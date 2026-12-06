@@ -951,6 +951,129 @@ fn an_output_file_in_the_project_is_left_out_of_the_document() {
     assert_eq!(result["warnings"], json!([]));
 }
 
+/// The same where the output file is named by a link in the project: neither the
+/// link nor the file behind it is embedded, so the document stays what it is from
+/// run to run.
+#[cfg(unix)]
+#[test]
+fn an_output_file_behind_a_link_in_the_project_is_left_out_as_well() {
+    let (_dir, root) = project();
+    let expected = facade(&root).run().unwrap().document;
+    let link = root.join("latest.txt");
+    std::os::unix::fs::symlink("out.txt", &link).unwrap();
+
+    let arguments = at(&root, &["-o", link.to_str().unwrap(), "--json"]);
+    let mut sizes = Vec::new();
+    for run_number in 0..4 {
+        let run = cfc(&arguments);
+        run.succeeded();
+        let result = run.json();
+        sizes.push(result["bytes"].as_u64().unwrap());
+        assert_eq!(embedded(&root, &result).len(), 5, "run {run_number}");
+        // Said once per run, whatever was left out for it: the link (an entry of
+        // the project from the start), or the link and the document behind it.
+        let warnings = result["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "run {run_number}");
+        assert_eq!(Path::new(warnings[0]["path"].as_str().unwrap()), link);
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+    // The first run finds the link leading nowhere, the later ones find it leading
+    // to the document: it is left out either way, with what it leads to, so every
+    // run writes the document of the project without them.
+    assert_eq!(sizes, [expected.len() as u64; 4]);
+    assert_eq!(fs::read_to_string(root.join("out.txt")).unwrap(), expected);
+}
+
+/// What a run that was killed left beside the output file is no document either: a
+/// temporary file is known by its name and left out, whichever run it was of.
+#[test]
+fn temporary_files_of_other_runs_are_not_embedded() {
+    let (_dir, root) = project();
+    let expected = facade(&root).run().unwrap().document;
+    fs::write(
+        root.join(".out.txt.4711.0.tmp"),
+        "half a document of a run that was killed\n",
+    )
+    .unwrap();
+    let output = root.join("out.txt");
+
+    let run = cfc(at(&root, &["-o", output.to_str().unwrap(), "--json"]));
+    run.succeeded();
+    let result = run.json();
+    assert_eq!(fs::read_to_string(&output).unwrap(), expected);
+    assert_eq!(embedded(&root, &result).len(), 5);
+    // Nothing a caller would have expected in the document: no warning.
+    assert_eq!(result["warnings"], json!([]));
+    // It is left where it is: it may be the file of a run that is still writing.
+    assert!(root.join(".out.txt.4711.0.tmp").exists());
+
+    // Without the output file beside it, it is a file of the project like any other.
+    let result = cfc(at(&root, &["--json"])).json();
+    assert!(embedded(&root, &result).contains(&".out.txt.4711.0.tmp".to_string()));
+}
+
+/// A link to a directory is an entry of the project without content. The plan, the
+/// result and the progress of a run speak of the same entries: the link is counted
+/// by each of them, and the count of the progress gets to its end.
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_directory_is_counted_alike_by_plan_result_and_progress() {
+    let (dir, root) = project();
+    let elsewhere = dir.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::write(elsewhere.join("inside.txt"), "not of the project\n").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, root.join("linked")).unwrap();
+
+    let mut arguments = vec!["plan".into()];
+    arguments.extend(at(&root, &["--json"]));
+    let planned = cfc(arguments).json();
+    let run = cfc(at(&root, &["--json", "--progress", "--include-document"]));
+    run.succeeded();
+    let result = run.json();
+
+    let paths = |value: &Value| -> Vec<String> {
+        let files = value["files"].as_array().unwrap();
+        files
+            .iter()
+            .map(|file| file["relative_path"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(paths(&planned), paths(&result));
+    assert_eq!(planned["counts"]["selected"], 6);
+    assert_eq!(result["counts"], json!({"embedded": 5, "skipped": 2}));
+    let link = result["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["relative_path"] == "linked");
+    let link = link.unwrap();
+    assert_eq!(link["skipped"], json!({"reason": "directory"}));
+    assert_eq!(link["in_document"], false);
+
+    let events = events_of(&run.stderr);
+    let files: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["event"] == "file")
+        .collect();
+    assert_eq!(files.len(), 6);
+    assert_eq!(files.last().unwrap()["index"], 6);
+    assert!(files.iter().all(|file| file["total"] == 6));
+    let passed_over: Vec<&&Value> = files
+        .iter()
+        .filter(|file| file["skipped"] == "directory")
+        .collect();
+    assert_eq!(passed_over.len(), 1);
+    assert_eq!(passed_over[0]["display_path"], "project/linked");
+
+    // The document has no block for it and nothing of what lies behind it.
+    let document = result["document"].as_str().unwrap();
+    assert!(!document.contains("not of the project"));
+    assert!(!document.contains("project/linked\n==="));
+}
+
 /// A link to a file that does not exist yet leads to that file: the file is
 /// written, the link stays a link.
 #[cfg(unix)]
