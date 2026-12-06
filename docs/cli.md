@@ -4,7 +4,7 @@
 
 - **people** at a shell: the document on standard output or in a file, a summary on standard error;
 - **scripts and CI**: exit codes that tell the failures apart, output that pipes;
-- **tools** that run it as a process (an editor plugin, an MCP server): `--json` puts everything a caller wants to know into one JSON object with a versioned schema.
+- **tools** that run it as a process (an editor plugin, a script of an agent): `--json` puts everything a caller wants to know into one JSON object with a versioned schema. (For an AI agent that speaks the Model Context Protocol there is a server of its own, [`cfc-mcp`](./mcp.md), with the same JSON.)
 
 The tool holds no logic of its own. It reads its arguments, hands them to the facade of the core (`cfc_core::Concat`, see [`crates/cfc-core`](../crates/cfc-core/README.md)) and writes what comes back; which files are taken, how they are decoded and what a document looks like is decided by the core, for the tool exactly as for the desktop application.
 
@@ -220,6 +220,7 @@ A file:
 | `too_large`  | `size`: the size of the file in bytes  | larger than `--max-file-size`; left out, or a marker if it was named with `--file`       |
 | `unreadable` | `message`: what the system said        | it could not be read (deleted since the scan, access denied, a `--file` that is not there) |
 | `directory`  | -                                      | the entry is a symbolic link to a directory: a scan lists such a link and does not follow it, so it has no content. No block and no marker in the document (`in_document`: `false`) |
+| `link_out_of_project` | -                             | the entry is a symbolic link that leads out of the project, and the run keeps to its project. `cfc` does not report it: it reads a link to a file wherever it leads. The MCP server does (see [docs/mcp.md](./mcp.md#what-the-server-reads-the-security-model)). Nothing behind the link was read; no block and no marker (`in_document`: `false`) |
 
 A warning is `{ "kind": ..., "message": ..., "path": ... }`: `kind` for a program, `message` for a person, `path` the file it is about or `null`. The one kind so far:
 
@@ -299,6 +300,8 @@ cfc version --json
 
 ### Errors
 
+A failure is one object, whatever failed. (The MCP server answers a tool call that fails with the same object and the same kinds: [docs/mcp.md](./mcp.md#results-and-failures).)
+
 ```sh
 cfc path/to/project --json --file ../elsewhere.txt     # exit code 2
 ```
@@ -347,9 +350,9 @@ cfc path/to/project --json --file ../elsewhere.txt     # exit code 2
 
 A change that breaks one of these raises `schema_version`. Not covered: the texts for people (`error.message`, everything on standard error, the listing of `plan` without `--json`) and the layout of the document itself, which is the core's (`plain` is the layout of the desktop application; the formats are specified in the documentation of `cfc_core::Format`).
 
-Added since the first version of the schema, all of it within version 1: `relative_path` and `size` of a file, `warnings`, `total_bytes` of a plan, the command `version`, `--files-from`, `--progress`, the exit code 141, the `skipped.reason` `directory`.
+Added since the first version of the schema, all of it within version 1: `relative_path` and `size` of a file, `warnings`, `total_bytes` of a plan, the command `version`, `--files-from`, `--progress`, the exit code 141, the `skipped.reason` `directory`, the `skipped.reason` `link_out_of_project` (which the MCP server reports, not `cfc`).
 
-The schema is the tool's own (`crates/cfc-cli/src/json.rs`), not the serialized form of the core's types, so the core can change without the readers of this JSON noticing. The types of the schema and the mapping of failures to kinds and exit codes are a library (`cfc_cli::json`, `cfc_cli::error`), so that another front end of the core, such as an MCP server, answers in the same words. The tests parse the output of the binary and compare one object per command with a committed snapshot (`crates/cfc-cli/tests/`).
+The schema is the tool's own (`crates/cfc-cli/src/json.rs`), not the serialized form of the core's types, so the core can change without the readers of this JSON noticing. The types of the schema, how a report or a plan of the core becomes one of them, and the mapping of failures to kinds and exit codes are a library (`cfc_cli::json`, `cfc_cli::error`), so that another front end of the core answers in the same words. The MCP server `cfc-mcp` is that front end: the results of its tools are the objects described here (see [docs/mcp.md](./mcp.md)). The tests parse the output of the binary and compare one object per command with a committed snapshot (`crates/cfc-cli/tests/`).
 
 ## Progress
 

@@ -7,5 +7,6 @@ Welcome! This folder is the entry point for anyone touching the codebase. Start 
 - **[Virtualization Patterns](./virtualization.md)** — the list of rows and its window on the host, rendering and viewport reporting in the UI, measurements, performance knobs.
 
 - **[Command line](./cli.md)** — the tool `cfc`: commands and options, streams, exit codes, the JSON output with its schema and what is promised to stay stable.
+- **[MCP server](./mcp.md)** — `cfc-mcp`, the same for an AI agent: the tools, how to set it up in a client, what it reads and what it does not (the security model), limits, cancellation.
 
 For CI budgets see **[ci-budgets.md](./ci-budgets.md)**.

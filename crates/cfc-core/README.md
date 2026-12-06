@@ -102,6 +102,8 @@ The facade composes these and holds no logic of its own; they are public for wha
 
 Errors are `CoreError`. Its messages say what went wrong and leave to the caller what the caller knows better (what a path outside the project was meant to be, what to do about a document that is too large). The facade is strict with what it is handed: a pattern that is not a valid glob, a named file outside the project or behind a linked directory, and a directory named as a file are errors before the scan begins or a file is read. Every operation is a plain function that blocks until it is done: the crate needs no async runtime. The long ones (scan, generation, content search, token count) use threads of their own, have ended all of their work when they return, and are cancelled through a `CancellationToken` (clone it, hand one to the operation, call `cancel()` on the other).
 
+A link to a file is a file of the project: its content is that of the file it leads to, wherever that is (links to directories are never followed). A caller that reads a project on behalf of somebody who must not read anything else (a server that answers the requests of a program) switches that off: with `Concat::links_out_of_project(false)` a link whose target, as the file system resolves it, is not below the project root is not listed and nothing behind it is opened, not even to tell text from binary; the report names it (`SkipReason::LinkOutOfProject`), and naming it as a file fails the run (`CoreError::OutsideProject`). The rule says where a link leads when the run looks at it: it is no protection against a project that is changed while it is read.
+
 The types a caller receives or matches on are `#[non_exhaustive]` and made through constructors (`GenerationRequest::new(root, files).with_tree(...)`), so that fields, variants and formats can be added.
 
 ## Features
@@ -110,7 +112,7 @@ None is on by default.
 
 | Feature      | What it adds                                                                                             |
 | ------------ | -------------------------------------------------------------------------------------------------------- |
-| `tokio`      | `DirectoryScanner::scan_async`, `DirectoryScanner::scan_in_batches_async`, `FileHandler::generate_async` |
+| `tokio`      | The async variants: `Concat::run_async`, `write_to_async` and `plan_async` (and `run_async`, `write_to_async` of a `ConcatPlan`), `DirectoryScanner::scan_async` and `scan_in_batches_async`, `FileHandler::generate_async`, `token_counter::count_tokens_async` |
 | `serde`      | `Serialize`/`Deserialize` for `Report`, `ReportedFile`, `SkipReason`, `Format`, `FileItem`, `ScanProgress` |
 | `local-time` | `Header::local_now()`: the header with the local time (through `chrono`)                                 |
 

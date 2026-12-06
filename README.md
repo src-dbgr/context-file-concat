@@ -47,7 +47,7 @@ Download the latest version for your platform from the [**GitHub Releases page**
 
 > **Note**: Not sure which Mac version you have? Open Terminal and run `uname -m`. If it shows `arm64`, use the `aarch64` version. If it shows `x86_64`, use the `x86_64` version.
 
-The command line tool is a download of its own on the same page, see [Command line](#command-line).
+The command line tool and the MCP server are a download of their own on the same page, see [Command line](#command-line) and [MCP server](#mcp-server-for-ai-agents).
 
 ### macOS Installation
 
@@ -118,7 +118,7 @@ sudo pacman -S webkit2gtk-4.1 gtk3
 
 ## Command line
 
-`cfc` is the same core without the window: for a shell, for scripts and CI, and for tools that run it as a process and read JSON (an editor plugin, an MCP server). A document of `cfc` is the document of the application for the same selection.
+`cfc` is the same core without the window: for a shell, for scripts and CI, and for tools that run it as a process and read JSON (an editor plugin, a script). For AI agents there is an [MCP server](#mcp-server-for-ai-agents) beside it. A document of `cfc` is the document of the application for the same selection.
 
 ```sh
 cfc path/to/project > project.txt                    # the document on standard output
@@ -164,7 +164,36 @@ cfc . --json --tokens -o ~/context.txt
 
 `files` lists every file that passed the filters, with its size and with the reason if its content is not in the document (`binary`, `too_large`, `unreadable`). `cfc plan --json` reports the same list with `estimated_bytes` and `total_bytes` before anything is generated, `cfc tokens --json` a count, `cfc version --json` what this `cfc` can do. `--progress` follows a run on standard error, one JSON object per line. A failure is `{"schema_version":1,"error":{"kind":"...","message":"...","path":...}}` with a non-zero exit code; `kind` is what a program acts on (`usage`, `invalid_pattern`, `outside_project`, `not_a_file`, `output_too_large`, `cancelled`, `io`, `write`, `invalid_utf8`, `internal`). Within `schema_version` 1 fields and values are only ever added. The whole interface, with every field and the stability promise: **[docs/cli.md](./docs/cli.md)**.
 
-**Install**: download `cfc-x.x.x-<target>.tar.gz` (`.zip` for Windows) for your platform from the [releases page](https://github.com/src-dbgr/context-file-concat/releases/latest) (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-musl` (static, runs on any distribution), `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`), unpack it and put `cfc` on your `PATH`. `SHA256SUMS` holds the checksums of all downloads (`sha256sum -c SHA256SUMS --ignore-missing`). On macOS remove the quarantine of the download first: `xattr -d com.apple.quarantine cfc`. Or build it, which needs the Rust toolchain only: `cargo build --release --locked -p cfc-cli` (the binary is `target/release/cfc`).
+**Install**: download `cfc-x.x.x-<target>.tar.gz` (`.zip` for Windows) for your platform from the [releases page](https://github.com/src-dbgr/context-file-concat/releases/latest) (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-musl` (static, runs on any distribution), `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`), unpack it and put `cfc` (and `cfc-mcp`, the [MCP server](#mcp-server-for-ai-agents) in the same archive) on your `PATH`. `SHA256SUMS` holds the checksums of all downloads (`sha256sum -c SHA256SUMS --ignore-missing`). On macOS remove the quarantine of the download first: `xattr -d com.apple.quarantine cfc`. Or build it, which needs the Rust toolchain only: `cargo build --release --locked -p cfc-cli` (the binary is `target/release/cfc`).
+
+## MCP server (for AI agents)
+
+`cfc-mcp` is `cfc` as a server of the [Model Context Protocol](https://modelcontextprotocol.io): an AI agent (Claude Code, Claude Desktop, the AI Assistant of the JetBrains IDEs, Cursor, ...) calls it as a set of tools to put the files of a project into its context.
+
+| Tool           | What it does                                                                                                          |
+| -------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `plan`         | Which files a document would hold, which it would leave out and why, and how large it would be. Nothing is generated. |
+| `concat`       | The document (plain, Markdown or XML), with a summary of the run and, on request, its token count.                    |
+| `count_tokens` | The tokens (`cl100k_base`) of a text.                                                                                  |
+
+```sh
+claude mcp add cfc -- cfc-mcp                         # Claude Code, for the project it is started in
+claude mcp add cfc -- cfc-mcp --root ~/src/app        # ... or for a directory that is named
+```
+
+```json
+{ "mcpServers": { "cfc": { "command": "/usr/local/bin/cfc-mcp", "args": ["--root", "/Users/me/src"] } } }
+```
+
+(The second form is what Claude Desktop, Cursor and other clients take as their configuration.)
+
+- **Read-only**: no tool writes, changes or deletes anything; the document is returned, not written to a file.
+- **Scoped**: the tools read only below the directories given with `--root` (default: the working directory). Paths are resolved by the file system before they are checked, a path outside gets the same answer whether it exists or not, and no symbolic link is followed out of a project.
+- **Bounded**: a document larger than `--max-output` (default `4M`) is refused with a hint to narrow the selection, instead of flooding the context of the agent.
+- **Cancellable**: a request the client cancels, and a client that goes away, end the run they started. A client that asks for it is sent the progress of a run.
+- **The same answers as `cfc`**: the results of the tools are the JSON objects of `cfc --json`, a failure is the same error object (`error.kind`).
+
+`cfc-mcp` comes in the same download as `cfc` (above); from source it is `cargo build --release --locked -p cfc-mcp`. The tools and their arguments, the configuration of the clients and the security model: **[docs/mcp.md](./docs/mcp.md)**.
 
 ---
 
@@ -228,6 +257,6 @@ To build and run the application locally, you need [Node.js/npm](https://nodejs.
     cargo test
     ```
 
-The command line tool needs none of the frontend steps: `cargo build --release -p cfc-cli` builds `target/release/cfc`, `cargo run -p cfc-cli -- --help` runs it. (`cargo run` without `-p` starts the application.)
+The command line tool and the MCP server need none of the frontend steps: `cargo build --release -p cfc-cli` builds `target/release/cfc`, `cargo run -p cfc-cli -- --help` runs it; `cargo build --release -p cfc-mcp` builds `target/release/cfc-mcp`. (`cargo run` without `-p` starts the application.)
 
     The UI tests live in `src/ui` (`npm test`, `npm run test:contracts`, `npm run test:e2e`). The end-to-end tests run in Chromium and WebKit; install both once with `npx playwright install chromium webkit`, or run a single engine with `npm run test:e2e -- --project=chromium`. The suite starts its own preview server on port 4173; set `E2E_PORT` to use another port, e.g. when two checkouts run the suite at the same time.
