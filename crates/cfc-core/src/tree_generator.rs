@@ -130,7 +130,7 @@ pub(crate) fn items_of_selection(root: &Path, selected: &[PathBuf]) -> Vec<FileI
 /// is shown.
 pub(crate) fn shown_name(name: &OsStr) -> Cow<'_, str> {
     let name = name.to_string_lossy();
-    if !name.chars().any(breaks_a_line) {
+    if is_plain(name.as_bytes()) || !name.chars().any(breaks_a_line) {
         return name;
     }
     let mut shown = String::with_capacity(name.len() + 8);
@@ -141,6 +141,22 @@ pub(crate) fn shown_name(name: &OsStr) -> Cow<'_, str> {
         }
     }
     Cow::Owned(shown)
+}
+
+/// How many bytes [`shown_name`] makes of `name`, for whoever wants to know how
+/// large a tree will be and not the tree.
+pub(crate) fn shown_name_len(name: &OsStr) -> usize {
+    match is_plain(name.as_encoded_bytes()) {
+        true => name.len(),
+        false => shown_name(name).len(),
+    }
+}
+
+/// `true` if `name` is made of printable ASCII characters and nothing else, as
+/// nearly every name is: it is shown as it is, and there is nothing to decode to
+/// know that. (The trees of large projects have a hundred thousand names.)
+fn is_plain(name: &[u8]) -> bool {
+    name.iter().all(|byte| (0x20..0x7f).contains(byte))
 }
 
 /// `true` for a character that must not be written into a line of a tree as it is:
@@ -287,6 +303,7 @@ mod tests {
             ("", ""),
         ] {
             assert_eq!(shown_name(OsStr::new(name)), shown, "{name:?}");
+            assert_eq!(shown_name_len(OsStr::new(name)), shown.len(), "{name:?}");
             assert!(shown_name(OsStr::new(name)).lines().count() <= 1);
         }
 
