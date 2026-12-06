@@ -44,9 +44,12 @@ pub enum CoreError {
         message: String,
     },
 
-    /// A path that was to be a directory of the project does not name one: it
-    /// leaves the project on its way (`..`), or is anything but names below the root.
-    #[error("Not a directory of the project: {}", .path.display())]
+    /// A path that was to be one of the project (a directory to scan, a file to
+    /// embed) is not: it does not begin with the root, leaves the project on its way
+    /// (`..`), lies behind a linked directory, or is anything but names below the
+    /// root. The message says no more than that; what the path was meant to be is
+    /// for the caller to say.
+    #[error("Outside the project: {}", .path.display())]
     OutsideProject {
         /// The path that was refused.
         path: PathBuf,
@@ -135,7 +138,8 @@ impl From<StripPrefixError> for CoreError {
 mod tests {
     use super::*;
 
-    /// The application shows these texts to the user as they are.
+    /// The application shows these texts to the user as they are; the ones it words
+    /// itself (`OutsideProject`, `OutputTooLarge`) are neutral here.
     #[test]
     fn the_messages_are_those_the_application_shows() {
         let io = CoreError::io("/p/a.txt", &std::io::Error::other("denied"));
@@ -149,7 +153,7 @@ mod tests {
                 path: "/p/../etc".into()
             }
             .to_string(),
-            "Not a directory of the project: /p/../etc"
+            "Outside the project: /p/../etc"
         );
         assert_eq!(
             CoreError::Cancelled.to_string(),
