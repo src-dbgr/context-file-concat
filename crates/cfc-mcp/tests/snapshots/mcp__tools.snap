@@ -18,30 +18,26 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
       "properties": {
         "absolute_paths": {
           "default": false,
-          "description": "Whether the files are headed by their full paths instead of paths\nthat begin with the name of the project directory.",
+          "description": "Whether the files are headed by their full paths instead of paths that begin with the name of the project directory.",
           "type": "boolean"
         },
         "binary_markers": {
           "default": false,
-          "description": "Whether a binary file gets a block with a marker in the document\ninstead of being left out of it.",
+          "description": "Whether a binary file gets a block with a marker in the document instead of being left out of it.",
           "type": "boolean"
         },
         "case_sensitive": {
           "default": false,
-          "description": "Whether `name_contains` and `content_contains` tell upper case from\nlower case.",
+          "description": "Whether `name_contains` and `content_contains` tell upper case from lower case.",
           "type": "boolean"
         },
         "content_contains": {
-          "default": null,
-          "description": "Take only files whose content contains this text (plain text, not a\nregular expression). This reads the files.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "description": "Take only files whose content contains this text (plain text, not a regular expression). This reads the files.",
+          "type": "string"
         },
         "count_tokens": {
           "default": false,
-          "description": "Whether the tokens of the document are counted (cl100k_base) and\nreported in the summary of the run.",
+          "description": "Whether the tokens of the document are counted (cl100k_base) and reported in the summary of the run.",
           "type": "boolean"
         },
         "extensions": {
@@ -53,19 +49,15 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
           "type": "array"
         },
         "files": {
-          "default": null,
-          "description": "Take only these files: paths relative to `root` with `/` between the\nnames (the `relative_path` of a plan), or absolute paths below\n`root`. A file named here is taken even if an ignore rule hides it;\nthe other filters still apply. Default: every file is a candidate.",
+          "description": "Take only these files: paths relative to `root` with `/` between the names (the `relative_path` of a plan), or absolute paths below `root`. A file named here is taken even if an ignore rule hides it; the other filters still apply. Default: every file is a candidate.",
           "items": {
             "type": "string"
           },
-          "type": [
-            "array",
-            "null"
-          ]
+          "type": "array"
         },
         "format": {
           "default": "plain",
-          "description": "The layout of the document: `plain` (the default: each file under a\nline with its path), `markdown` (a heading and a fenced code block\nper file) or `xml` (a `<file path=\"...\">` element per file).",
+          "description": "The layout of the document: `plain` (the default: each file under a line with its path), `markdown` (a heading and a fenced code block per file) or `xml` (a `<file path=\"...\">` element per file).",
           "enum": [
             "plain",
             "markdown",
@@ -75,12 +67,12 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
         },
         "header": {
           "default": false,
-          "description": "Whether the document begins with a line that names the time it was\ngenerated at. Off by default, so that the same project gives the same\ndocument.",
+          "description": "Whether the document begins with a line that names the time it was generated at. Off by default, so that the same project gives the same document.",
           "type": "boolean"
         },
         "ignore": {
           "default": [],
-          "description": "Leave out what these patterns match (gitignore syntax), on top of the\nproject's .gitignore files: such entries are neither embedded nor\nshown in the directory tree. Example: `[\"target/\", \"*.lock\"]`.",
+          "description": "Leave out what these patterns match (gitignore syntax), on top of the project's .gitignore files: such entries are neither embedded nor shown in the directory tree. Example: `[\"target/\", \"*.lock\"]`.",
           "items": {
             "type": "string"
           },
@@ -88,39 +80,27 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
         },
         "include": {
           "default": [],
-          "description": "Take only files these patterns match. gitignore syntax, anchored at\nthe root: `src/` (everything below src), `*.rs`, `/docs/*.md`,\n`!*_test.rs` (takes back what another pattern took). Default: every\nfile is a candidate.",
+          "description": "Take only files these patterns match. gitignore syntax, anchored at the root: `src/` (everything below src), `*.rs`, `/docs/*.md`, `!*_test.rs` (takes back what another pattern took). Default: every file is a candidate.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "max_file_size": {
-          "default": null,
           "description": "Leave out files larger than this many bytes. Default: 20 MiB.",
           "format": "uint64",
           "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
+          "type": "integer"
         },
         "max_output_bytes": {
-          "default": null,
-          "description": "Refuse to generate a document larger than this many bytes (error kind\n`output_too_large`). The limit of the server, which the server\ninstructions name, is the default and the most that can be asked for.",
+          "description": "Refuse to generate a document larger than this many bytes (error kind `output_too_large`). The limit of the server, which the server instructions name, is the default and the most that can be asked for.",
           "format": "uint64",
           "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
+          "type": "integer"
         },
         "name_contains": {
-          "default": null,
           "description": "Take only files whose name contains this text.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "prune_empty_dirs": {
           "default": false,
@@ -128,21 +108,17 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
           "type": "boolean"
         },
         "root": {
-          "default": null,
-          "description": "The project directory: an absolute path, or one relative to the\nfirst directory the server serves. It has to lie inside one of the\ndirectories the server serves (the server instructions name them).\nDefault: the first of them.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "description": "The project directory: an absolute path, or one relative to the first directory the server serves. It has to lie inside one of the directories the server serves (the server instructions name them). Default: the first of them.",
+          "type": "string"
         },
         "tree": {
           "default": true,
-          "description": "Whether the document begins with the directory tree of the project\n(of all of it, not only of the selected files).",
+          "description": "Whether the document begins with the directory tree of the project (of all of it, not only of the selected files).",
           "type": "boolean"
         },
         "tree_ignore": {
           "default": [],
-          "description": "Hide what these patterns match (gitignore syntax) from the directory\ntree, and from the tree only: a file they match is still embedded.",
+          "description": "Hide what these patterns match (gitignore syntax) from the directory tree, and from the tree only: a file they match is still embedded.",
           "items": {
             "type": "string"
           },
@@ -150,7 +126,7 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
         },
         "use_ignore_files": {
           "default": true,
-          "description": "Whether .gitignore and .ignore files decide what is listed. With\n`false` everything on disk is, build directories and the content of\n`.git` included.",
+          "description": "Whether .gitignore and .ignore files decide what is listed. With `false` everything on disk is, build directories and the content of `.git` included.",
           "type": "boolean"
         }
       },
@@ -198,26 +174,22 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
       "properties": {
         "absolute_paths": {
           "default": false,
-          "description": "Whether the files are headed by their full paths instead of paths\nthat begin with the name of the project directory.",
+          "description": "Whether the files are headed by their full paths instead of paths that begin with the name of the project directory.",
           "type": "boolean"
         },
         "binary_markers": {
           "default": false,
-          "description": "Whether a binary file gets a block with a marker in the document\ninstead of being left out of it.",
+          "description": "Whether a binary file gets a block with a marker in the document instead of being left out of it.",
           "type": "boolean"
         },
         "case_sensitive": {
           "default": false,
-          "description": "Whether `name_contains` and `content_contains` tell upper case from\nlower case.",
+          "description": "Whether `name_contains` and `content_contains` tell upper case from lower case.",
           "type": "boolean"
         },
         "content_contains": {
-          "default": null,
-          "description": "Take only files whose content contains this text (plain text, not a\nregular expression). This reads the files.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "description": "Take only files whose content contains this text (plain text, not a regular expression). This reads the files.",
+          "type": "string"
         },
         "extensions": {
           "default": [],
@@ -228,19 +200,15 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
           "type": "array"
         },
         "files": {
-          "default": null,
-          "description": "Take only these files: paths relative to `root` with `/` between the\nnames (the `relative_path` of a plan), or absolute paths below\n`root`. A file named here is taken even if an ignore rule hides it;\nthe other filters still apply. Default: every file is a candidate.",
+          "description": "Take only these files: paths relative to `root` with `/` between the names (the `relative_path` of a plan), or absolute paths below `root`. A file named here is taken even if an ignore rule hides it; the other filters still apply. Default: every file is a candidate.",
           "items": {
             "type": "string"
           },
-          "type": [
-            "array",
-            "null"
-          ]
+          "type": "array"
         },
         "format": {
           "default": "plain",
-          "description": "The layout of the document: `plain` (the default: each file under a\nline with its path), `markdown` (a heading and a fenced code block\nper file) or `xml` (a `<file path=\"...\">` element per file).",
+          "description": "The layout of the document: `plain` (the default: each file under a line with its path), `markdown` (a heading and a fenced code block per file) or `xml` (a `<file path=\"...\">` element per file).",
           "enum": [
             "plain",
             "markdown",
@@ -250,12 +218,12 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
         },
         "header": {
           "default": false,
-          "description": "Whether the document begins with a line that names the time it was\ngenerated at. Off by default, so that the same project gives the same\ndocument.",
+          "description": "Whether the document begins with a line that names the time it was generated at. Off by default, so that the same project gives the same document.",
           "type": "boolean"
         },
         "ignore": {
           "default": [],
-          "description": "Leave out what these patterns match (gitignore syntax), on top of the\nproject's .gitignore files: such entries are neither embedded nor\nshown in the directory tree. Example: `[\"target/\", \"*.lock\"]`.",
+          "description": "Leave out what these patterns match (gitignore syntax), on top of the project's .gitignore files: such entries are neither embedded nor shown in the directory tree. Example: `[\"target/\", \"*.lock\"]`.",
           "items": {
             "type": "string"
           },
@@ -263,29 +231,21 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
         },
         "include": {
           "default": [],
-          "description": "Take only files these patterns match. gitignore syntax, anchored at\nthe root: `src/` (everything below src), `*.rs`, `/docs/*.md`,\n`!*_test.rs` (takes back what another pattern took). Default: every\nfile is a candidate.",
+          "description": "Take only files these patterns match. gitignore syntax, anchored at the root: `src/` (everything below src), `*.rs`, `/docs/*.md`, `!*_test.rs` (takes back what another pattern took). Default: every file is a candidate.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "max_file_size": {
-          "default": null,
           "description": "Leave out files larger than this many bytes. Default: 20 MiB.",
           "format": "uint64",
           "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
+          "type": "integer"
         },
         "name_contains": {
-          "default": null,
           "description": "Take only files whose name contains this text.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "prune_empty_dirs": {
           "default": false,
@@ -293,21 +253,17 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
           "type": "boolean"
         },
         "root": {
-          "default": null,
-          "description": "The project directory: an absolute path, or one relative to the\nfirst directory the server serves. It has to lie inside one of the\ndirectories the server serves (the server instructions name them).\nDefault: the first of them.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "description": "The project directory: an absolute path, or one relative to the first directory the server serves. It has to lie inside one of the directories the server serves (the server instructions name them). Default: the first of them.",
+          "type": "string"
         },
         "tree": {
           "default": true,
-          "description": "Whether the document begins with the directory tree of the project\n(of all of it, not only of the selected files).",
+          "description": "Whether the document begins with the directory tree of the project (of all of it, not only of the selected files).",
           "type": "boolean"
         },
         "tree_ignore": {
           "default": [],
-          "description": "Hide what these patterns match (gitignore syntax) from the directory\ntree, and from the tree only: a file they match is still embedded.",
+          "description": "Hide what these patterns match (gitignore syntax) from the directory tree, and from the tree only: a file they match is still embedded.",
           "items": {
             "type": "string"
           },
@@ -315,7 +271,7 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
         },
         "use_ignore_files": {
           "default": true,
-          "description": "Whether .gitignore and .ignore files decide what is listed. With\n`false` everything on disk is, build directories and the content of\n`.git` included.",
+          "description": "Whether .gitignore and .ignore files decide what is listed. With `false` everything on disk is, build directories and the content of `.git` included.",
           "type": "boolean"
         }
       },
