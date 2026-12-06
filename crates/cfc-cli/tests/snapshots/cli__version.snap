@@ -15,7 +15,8 @@ expression: "serde_json::to_string_pretty(&result).unwrap()"
     "progress",
     "include_document",
     "directories_in_files",
-    "tree_selection"
+    "tree_selection",
+    "ignore_files_above"
   ],
   "formats": [
     "plain",
