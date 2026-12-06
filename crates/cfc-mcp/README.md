@@ -15,8 +15,8 @@ cfc-mcp --root /path/to/projects     # started by an MCP client, not by hand: it
 ```
 
 - **Read-only.** No tool writes, changes or deletes anything.
-- **Scoped.** The tools read only below the directories given with `--root` (repeatable; default: the working directory). Paths are resolved by the file system before they are checked, and no link is followed out of a project.
-- **Bounded.** A document larger than `--max-output` (default `4M`) is not returned: the call fails with the kind `output_too_large` and says how to narrow the selection.
+- **Scoped.** The tools read only inside the directories given with `--root` (repeatable; default: the working directory). A path is followed step by step and refused at the first step out of them; no link is followed out of a project, nothing but regular files is opened, and no ignore rules are read from outside.
+- **Bounded.** An answer larger than `--max-output` (default `4M`; the document and the list of its files count) is not returned: the call fails with the kind `output_too_large` and says how to narrow the selection.
 - **Cancellable.** A request that the client cancels, and a client that goes away, end the run they started.
 
 Set up in Claude Code:
@@ -39,6 +39,6 @@ cargo build --release --locked -p cfc-mcp      # target/release/cfc-mcp
 
 ## How it is built
 
-`cfc-mcp` holds no logic of its own. A tool reads its arguments (`src/params.rs`), lets the paths among them pass the directories the server serves (`src/roots.rs`), awaits the run of the facade of the core (`cfc_core::Concat`, its async finishers) until it is done or the client does not want it any more (`src/run.rs`), and answers with what `cfc --json` writes for the same run (`src/reply.rs`; the types are those of the library `cfc_cli`). The protocol is the official Rust SDK, [`rmcp`](https://crates.io/crates/rmcp).
+`cfc-mcp` holds no logic of its own. A tool reads its arguments (`src/params.rs`), lets the paths among them pass the directories the server serves (`src/roots.rs`, the boundary of the core), awaits the run of the facade of the core (`cfc_core::Concat`, its async finishers, keeping to its project) until it is done or the client does not want it any more (`src/run.rs`), and answers with the object `cfc --json` writes for the same run (`src/reply.rs`; the types are those of the library `cfc_interface`, which `cfc` answers with as well). The protocol is the official Rust SDK, [`rmcp`](https://crates.io/crates/rmcp).
 
 MIT licensed.

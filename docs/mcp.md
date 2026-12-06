@@ -23,7 +23,7 @@ cfc-mcp [--root <DIR>]... [--max-output <SIZE>]
 | Option                | Meaning                                                                                                                                                                                                              |
 | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--root <DIR>`        | A directory the tools may read. May be given several times. A relative path in a tool call is relative to the first one. Default: the working directory the server is started in.                                      |
-| `--max-output <SIZE>` | The most a tool returns as a document, and as the list of a plan: bytes, or with `K`, `M`, `G` (powers of 1024). Default: `4M`. See [Limits](#limits).                                                                |
+| `--max-output <SIZE>` | The most `plan` and `concat` answer with, all of the answer counted: bytes, or with `K`, `M`, `G` (powers of 1024). Default: `4M`. See [Limits](#limits).                                                              |
 | `--version`, `--help` | Answered on standard output, without serving.                                                                                                                                                                        |
 
 A root that is not a directory, and a command line that is none, end the server at once with a message on standard error (exit code 1 and 2).
@@ -94,11 +94,11 @@ To try the server by hand, [the MCP Inspector](https://github.com/modelcontextpr
 
 ## The tools
 
-All three tools only read (`readOnlyHint`), can be repeated with the same result (`idempotentHint`), and reach nothing beyond the file system below the roots (`openWorldHint`: false). The descriptions and the schemas a client lists are in `crates/cfc-mcp/tests/snapshots/mcp__tools.snap`, which a test compares with what the server answers.
+All three tools only read (`readOnlyHint`), can be repeated with the same result (`idempotentHint`), and reach nothing beyond the file system inside the roots (`openWorldHint`: false). Each has a `title`, a schema of its arguments and a schema of its result. The descriptions and the schemas a client lists are in `crates/cfc-mcp/tests/snapshots/mcp__tools.snap`, which a test compares with what the server answers.
 
 ### `plan`
 
-Tells which files a `concat` call with the same arguments would embed, which it would leave out and why, and how large the document would be, without generating it. No file content is read (unless `content_contains` is set, which searches the files). **This is what an agent calls first**: to see what is there, to check the size against what it can take, and to narrow the selection.
+Tells which files a `concat` call with the same arguments would embed, which it would leave out and why, and how large the document would be, without generating it. The scan looks at the beginning of each file, to tell text from binary; no file is read in full (unless `content_contains` is set, which searches the files). **This is what an agent calls first**: to see what is there, to check the size against what it can take, and to narrow the selection.
 
 ### `concat`
 
@@ -117,7 +117,7 @@ Every argument is optional. An argument a tool does not know is refused (a missp
 | `name_contains`    | string          | -            | Take only files whose name contains the text.                                                                                                                                       |
 | `content_contains` | string          | -            | Take only files whose content contains the text (plain text; reads the files).                                                                                                     |
 | `case_sensitive`   | boolean         | `false`      | `name_contains` and `content_contains` tell upper case from lower case.                                                                                                             |
-| `use_ignore_files` | boolean         | `true`       | Respect `.gitignore` and `.ignore` files. With `false` everything on disk is listed, build directories and `.git` included.                                                         |
+| `use_ignore_files` | boolean         | `true`       | Respect the `.gitignore` and `.ignore` files of the project. With `false` everything on disk is listed, build directories and `.git` included.                                      |
 | `files`            | array of string | all          | Take only these files: paths relative to `root` with `/` (the `relative_path` of a plan), or absolute paths below `root`. A named file is taken even if an ignore rule hides it.   |
 | `max_file_size`    | integer (bytes) | 20 MiB       | Leave out files larger than this.                                                                                                                                                   |
 | `format`           | string          | `plain`      | The layout of the document: `plain`, `markdown` or `xml` (see [docs/cli.md](./cli.md#cfc-concat)).                                                                                  |
@@ -133,7 +133,7 @@ Only `concat`:
 | Argument           | Type            | Default          | Meaning                                                                                                             |
 | ------------------ | --------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------- |
 | `count_tokens`     | boolean         | `false`          | Count the tokens of the document (`cl100k_base`) and report them in the summary.                                    |
-| `max_output_bytes` | integer (bytes) | the server's limit | Refuse a document larger than this. A call can ask for less than the server allows, not for more.                   |
+| `max_output_bytes` | integer (bytes) | the server's limit | Refuse an answer larger than this (see [Limits](#limits)). A call can ask for less than the server allows, not for more. |
 
 The arguments are the options of `cfc` under the names a JSON object gives them; what each of them means in detail is described in [docs/cli.md](./cli.md#cfc-concat).
 
@@ -149,7 +149,7 @@ To count the tokens of a document, set `count_tokens` in the `concat` call: the 
 
 ## Results and failures
 
-A result of a tool is text for the model, and the JSON of the machine interface of `cfc` (the schema with its `schema_version`, described in [docs/cli.md](./cli.md#the-json-output)) twice: as the last text block, in one line as `cfc --json` writes it, and as the `structuredContent` of the result, for clients that read that.
+A result of a tool is text for the model, and an object of the JSON the front ends share (the schema with its `schema_version`, described in [docs/cli.md](./cli.md#the-json-output)) twice: as the last text block, in one line, and as the `structuredContent` of the result, for clients that read that. Each tool declares the schema of that object (`outputSchema`), which is generated from the types the object is written from. (The fields are those `cfc --json` writes; their order in the line is not.)
 
 | Tool           | `content[0]` (text)                                                        | `content[1]` (text) and `structuredContent`                                                                    |
 | -------------- | -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
@@ -157,23 +157,23 @@ A result of a tool is text for the model, and the JSON of the machine interface 
 | `concat`       | The document.                                                              | The object of [`cfc concat --json`](./cli.md#concat) without the document: `files`, `counts`, `bytes`, `tokens`. `document` and `output` are `null`: the document is the text before it, and nothing is written to a file. |
 | `count_tokens` | `212 tokens (cl100k_base), 950 bytes`                                      | The object of [`cfc tokens --json`](./cli.md#tokens); `input` is `null`.                                        |
 
-A file a run did not embed is in `files` with the reason (`skipped.reason`: `binary`, `too_large`, `unreadable`, `directory`, and `link_out_of_project`, see [below](#what-the-server-reads-the-security-model)).
+A file a run did not embed is in `files` with the reason (`skipped.reason`: `binary`, `too_large`, `unreadable`, `directory`, and the two only this server reports, `link_out_of_project` and `special_file`, see [below](#what-the-server-reads-the-security-model)).
 
-**A tool that fails** answers with `isError: true` and the JSON `cfc --json` writes for a failure, again as text and as `structuredContent`:
+**A tool that fails** answers with `isError: true` and the object of a failure, as `cfc --json` writes it, as text:
 
 ```json
 { "schema_version": 1, "error": { "kind": "output_too_large", "message": "The output would be larger than the limit of 4 MiB", "path": null, "limit": 4194304 } }
 ```
 
-Where there is something the caller can do, a second text block says what (for `output_too_large`: narrow the selection, ask `plan` for the size; for `outside_project`: where the server reads). The kinds are those of `cfc` ([docs/cli.md](./cli.md#errors)):
+A failure has no `structuredContent`: that is what the output schema of the tool describes, the object of a success, and a client that checks one against the other would refuse a failure for not being one. Where there is something the caller can do, a second text block says what (for `output_too_large`: narrow the selection, ask `plan` for the size; for `outside_project`: where the server reads). The kinds are those of `cfc` ([docs/cli.md](./cli.md#errors)):
 
 | `error.kind`       | When                                                                                                                                                  |
 | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `usage`            | The arguments of the call cannot be read as arguments of the tool: an unknown argument, a value of the wrong type, a format nobody knows.              |
-| `outside_project`  | The `root` does not lie inside a root of the server, or a path of `files` is not a file of the project (also: it is a link that leads out of it). `error.path` is the path as it was named. |
-| `not_a_file`       | A path of `files` is a directory.                                                                                                                     |
+| `outside_project`  | The `root` does not lie inside a root of the server (or leaves the roots on its way), or a path of `files` is not a file of the project (also: it is a link that leads out of it). `error.path` is the path as it was named. |
+| `not_a_file`       | A path of `files` is a directory, or something that is no file (a FIFO, a device).                                                                    |
 | `invalid_pattern`  | A pattern is not a valid glob. `error.pattern` names it.                                                                                               |
-| `output_too_large` | The document, or the list of a plan, would be larger than the limit. `error.limit` is the limit in bytes.                                              |
+| `output_too_large` | The answer would be larger than the limit (see [Limits](#limits)). `error.limit` is the limit in bytes.                                                |
 | `io`               | The project directory cannot be read: it is not there, or it is no directory.                                                                          |
 | `cancelled`        | The run was cancelled. (A client that cancels a request gets no answer to it; this is what a run reports whose client went away.)                      |
 | `internal`         | A failure inside the server.                                                                                                                           |
@@ -182,35 +182,44 @@ Where there is something the caller can do, a second text block says what (for `
 
 ## What the server reads: the security model
 
-The paths of a tool call are written by a language model, which may have been told anything by what it has read (a file of the project, a web page, the output of another tool). The server is built so that whatever it is asked, it reads nothing but files of the directories it was started with, and changes nothing at all.
+The paths of a tool call are written by a language model, which may have been told anything by what it has read (a file of the project, a web page, the output of another tool). The server is built so that whatever it is asked, it reads nothing but regular files inside the directories it was started with, tells nothing about what lies outside of them, and changes nothing at all.
 
 **It only reads.** No tool writes, creates, renames or deletes anything, and none starts a process or opens a connection. There is no output file: `concat` returns the document. (The core the tools are made of reads the file system and never writes to it, by construction: see [Architecture](./architecture.md).)
 
-**It reads only below its roots.** The roots are the directories given with `--root` (or the working directory), resolved by the file system when the server starts. For every call:
+**It reads only inside its roots.** The roots are the directories given with `--root` (or the working directory), resolved by the file system when the server starts. For every call, the `root` (relative: to the first root) and every path of `files` are judged by one rule, a boundary around the roots (`cfc_core::Boundary`):
 
-1. The `root` of the call (relative: to the first root) is **resolved by the file system**, links and `..` and all, and has to lie below one of the roots as the file system resolves those. If it does not, the call fails with `outside_project`. What the run works on afterwards is the resolved path, not the one that was named.
-2. Every path of `files` is resolved the same way and has to lie below a root as well; the core then checks that it is a path of the project (`root` followed by names: no `..`, nothing behind a linked directory).
-3. **A path outside the roots gets one answer, whether it exists or not.** A path that cannot be resolved is judged by where it would lead: the part of it that is there is resolved, a link on the way that leads to nothing is followed by what it says, and the names that are missing are added. The server cannot be used to find out what is on the disk beside its roots.
+1. **A path is followed step by step**, name by name, links included, and **the first step out of the roots refuses it** (`outside_project`). Nothing beyond that step is looked at. A path that leaves the roots is refused even if it would come back: `../elsewhere/../project` is not a spelling of `project`. (If it were, the answer would tell whether `elsewhere` exists, for any path of the disk.)
+2. **A path outside the roots gets one answer, whether it exists or not.** That follows from the first point: what lies outside is not asked. The one thing looked at beside the way from the top of the file system down to a root is whether a name is a link, because the usual spelling of a directory may lead through one (`/tmp` on macOS, a home directory on another volume); such a link is followed under the same rule.
+3. **A path on a file system nobody serves is refused as it is written.** On Windows a path names its drive or its share: one that names a share of another machine (`\\host\share\...`), a device, or a drive no root is on, is outside before anything is done with it. The server connects to nothing a call names.
+4. What the run works on afterwards is the path as it was resolved on the way, not the one that was named. For `files` the core then checks that each is a path of the project (`root` followed by names, nothing behind a linked directory).
 
-**No link leads out of a project.** A scan never follows a link to a directory, so nothing behind one is listed. A link to a *file* is different: its content is that of the file it leads to, and `cfc` and the application embed it, wherever it is. The server does not. A link whose target, as the file system resolves it, is not below the project directory (resolved the same way) is **not read at all**: not to tell text from binary, not by `content_contains` (a search would otherwise be a way to read it bit by bit), not for the document. It is listed in `files` with `in_document: false` and `skipped.reason: "link_out_of_project"`, so that the model sees that something was left aside, and naming it in `files` fails the call with `outside_project`. That is the answer whether the target exists or not (a link that leads to nothing is judged by where it would lead): a link in a project is no way to ask what is on the disk beside it. Links that stay inside the project are files of the project as before. This is a rule of the core (`Concat::links_out_of_project`), which the server switches on; it is tested there and through the server (`crates/cfc-mcp/tests/mcp.rs`: `..`, absolute paths, a root that is a link, a linked directory, a linked file, named and not named, searched).
+**A run keeps to its project.** That is a rule of the core (`Concat::keep_to_project`), which the server switches on for every call. A run that keeps to its project opens nothing but regular files inside the project directory:
 
-The boundary for a link is the *project* of the call, not the roots: a link from one served project into another is left aside as well. What the server reads for a call is what lies in that project.
+- **No link out of the project.** A scan never follows a link to a directory. A link to a *file* is different: its content is that of the file it leads to, and `cfc` and the application embed it, wherever it is. The server does not. A link that leads out of the project directory (judged by the same boundary, around the project) is **not read at all**: not to tell text from binary, not by `content_contains` (a search would otherwise be a way to read it bit by bit), not for the document. It is listed in `files` with `in_document: false` and `skipped.reason: "link_out_of_project"`, so that the model sees that something was left aside, and naming it in `files` fails the call with `outside_project`. That is the answer whether the target exists or not. Links that stay inside the project are files of the project as before.
+- **Nothing that is no file.** A FIFO, a socket or a device (or a link to one) can hold whoever opens it for as long as it likes, a FIFO nobody writes to forever. The server opens none: such an entry is listed with `skipped.reason: "special_file"`, and naming it in `files` fails the call with `not_a_file`.
+- **No rules from outside the project.** With `use_ignore_files` the `.gitignore` and `.ignore` files *inside the project* decide what is listed, each of them only if it is a regular file of the project (or a link to one): an ignore file that is a link out of the project is not read, so its lines hide nothing and tell nothing. The rules git keeps elsewhere are not read at all: not the global gitignore of the user who runs the server (`core.excludesFile`), and not `.git/info/exclude` (which a worktree keeps in another directory). A file those would have hidden is listed; hide it with `ignore`.
+
+The boundary for a run is the *project* of the call, not the roots: a link from one served project into another is left aside as well. What the server reads for a call is what lies in that project.
+
+All of this is tested in the core and through the server (`crates/cfc-core/src/boundary.rs`, `confinement.rs`; `crates/cfc-mcp/tests/mcp.rs`): `..`, absolute paths, out and back in by way of something that exists and something that does not, a root that is a link, a linked directory, a linked file (named and not named, searched, to nothing), a linked ignore file, a FIFO.
 
 **What this does not cover.**
 
 - **A project that is changed while it is read.** The checks say where a path leads when the server looks at it. Somebody who can write to a served directory can replace a file by a link between the scan and the read. Whoever can do that can usually read the target without the server; where that is not so (an agent that may write into a directory but must not read beside it), do not rely on the server alone.
 - **Hard links.** A hard link to a file outside the roots is a file inside them, to the server as to every other program.
-- **The ignore files.** With `use_ignore_files` the rules of the project's `.gitignore` and `.ignore` files, of `.git/info/exclude` and of the global gitignore of the user who runs the server decide what is listed. The global file lies outside the roots; it is read as rules and never shown. (Ignore files above the project directory are not read.)
-- **What a root holds.** Everything below a root can be read by a tool call: `.env` files, keys, the content of `.git` (with `use_ignore_files: false`). Serve directories whose content may reach the model, not a home directory.
+- **What a root holds.** Everything inside a root can be read by a tool call: `.env` files, keys, the content of `.git` (with `use_ignore_files: false`). Serve directories whose content may reach the model, not a home directory.
 - **The paths themselves.** The answers of the server name absolute paths (`root`, `files[].path`), and its instructions name the roots, so the model learns where a project lies on the disk.
+- **How a root is spelled.** A path has to be spelled the way the file system resolves the roots, or through links that lead there. On a file system that does not tell upper case from lower case, a path that differs from a root in case alone is refused (on Windows it is not: the names above a root are compared without regard to case there).
 
-**What it costs.** A call scans a directory and reads files; it can take long on a large tree, and it is the client that decides how often it is made. A call can be cancelled (below), a document is bounded (below), and a request line is bounded by the protocol layer (16 MiB).
+**What it costs.** A call scans a directory and reads files; it can take long on a large tree, and it is the client that decides how often it is made. A call can be cancelled (below), an answer is bounded (below), and a request line is bounded by the protocol layer (16 MiB).
 
 ## Limits
 
-A document that is too large is of no use to an agent: it does not fit into its context, or it is cut somewhere by the client. So the server returns no document larger than `--max-output` (default `4M`), and a call can ask for less (`max_output_bytes`). A `concat` that would exceed the limit **fails** with `output_too_large` instead of returning a part; the hint that follows says to narrow the selection and to ask `plan` for the size.
+An answer that is too large is of no use to an agent: it does not fit into its context, or it is cut somewhere by the client. So the server returns no answer of `plan` or `concat` larger than `--max-output` (default `4M`), and a `concat` call can ask for less (`max_output_bytes`).
 
-`plan` is how an agent stays below the limit: `estimated_bytes` is what the document would weigh (slightly on the high side), and the summary says so when that is more than the server returns. The list of a plan is bounded by the same limit (a project of a hundred thousand files has a list of many megabytes): beyond it, `plan` fails with `output_too_large` as well, and the selection has to be narrowed (`include`, `extensions`, `ignore`) to be listed.
+**What the limit covers** is everything such a result holds, in bytes: the first text (the document, or the summary of a plan), the object of the JSON as the second text, and the same object again as `structuredContent`. So a document counts once and the list of its files twice. (Not counted: what the protocol puts around them, such as the escaping of a text inside a JSON string.) An answer beyond the limit **fails** with `output_too_large` instead of being cut; the hint that follows says to narrow the selection and to ask `plan` for the size. That holds for a document that is too large, and equally for a project of very many files whose list is: a `concat` of thousands of files that are not embedded has an empty document and a long answer. Failures, and the answer of `count_tokens` (a few numbers), are not subject to the limit.
+
+`plan` is how an agent stays below the limit: `estimated_bytes` is what the document would weigh (slightly on the high side), and the summary says so when that alone is more than the server returns. The list of a large project has to be narrowed (`include`, `extensions`, `ignore`) to be returned at all.
 
 The default is generous: 4 MiB of text are about a million tokens. Clients have limits of their own, usually far lower, and cut or refuse what exceeds them (Claude Code: `MAX_MCP_OUTPUT_TOKENS`, 25,000 tokens unless it is set). Set `--max-output` to what the client and the model take, so that the server refuses with a hint where the client would cut without one.
 
@@ -218,7 +227,7 @@ The default is generous: 4 MiB of text are about a million tokens. Clients have 
 
 **A request that the client cancels** (`notifications/cancelled`) ends the run it started: the scan at its next entry, a content search at its next file, the generation between two files, a token count within milliseconds. As the protocol asks, the request gets no answer then. The server notes the cancellation on standard error (`cfc-mcp: concat (request 7) was cancelled`).
 
-**A client that goes away** takes its runs with it. The end of the server's input is the end of its client: every run that is still going is cancelled at once, and the server exits when they have ended (it waits a few seconds at most for work that does not notice, such as a read from a network drive that hangs). To try the server by hand with a pipe, keep its input open until the answers have arrived.
+**A client that goes away** takes its runs with it. The end of the server's input is the end of its client: every run that is still going is cancelled at once, and the server exits when they have ended (it waits a few seconds at most for work that does not notice, such as a read from a network drive that hangs). To try the server by hand with a pipe, keep its input open until the answers have arrived (`scripts/check-cfc-mcp.sh` does).
 
 Both are the cancellation of the core (`CancellationToken`), reached through its async facade: a call awaits `Concat::run_async` or `plan_async`, and a call whose future is dropped cancels its blocking work as well.
 
@@ -229,10 +238,12 @@ Both are the cancellation of the core (`CancellationToken`), reached through its
 | `cfc`                                                                 | `cfc-mcp`                                                                                             |
 | --------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
 | Writes the document to standard output or to a file (`-o`).           | Returns the document. Writes nothing.                                                                  |
-| Reads any directory it is given.                                      | Reads below its roots only.                                                                            |
+| Reads any directory it is given.                                      | Reads inside its roots only.                                                                           |
 | A link to a file is read wherever it leads.                           | A link that leads out of the project is not read (`link_out_of_project`).                              |
+| A FIFO or a device in the project is opened like a file.              | What is no file is not opened (`special_file`).                                                        |
+| The ignore files are those git reads, the user's global ones included. | Only the `.gitignore` and `.ignore` files inside the project, and none through a link out of it.       |
 | The document begins with a header that names the time (`--no-header`). | No header unless `header` is set: the same call gives the same document.                               |
-| No limit on the document unless `--max-output` is given.              | Always a limit (`--max-output` of the server, default `4M`).                                           |
+| No limit on the document unless `--max-output` is given.              | Always a limit, on the whole answer (`--max-output` of the server, default `4M`).                      |
 | `--files-from`, `--timestamp`, `--include-document`, `--progress`.     | `files` takes the list; the document is always returned; progress is that of the protocol.             |
 | A failure is an exit code and, with `--json`, an error object.        | A failure is a result with `isError` and the same error object.                                        |
 
@@ -247,14 +258,14 @@ Everything else is the same, because it is the same code: the scan, the selectio
 | `main.rs`       | The command line, the runtime, the start of the server.                                                                                                                                                      |
 | `connection.rs` | Standard input and output as the transport, and the moment the client closes its end.                                                                                                                        |
 | `server.rs`     | The tools: arguments in, the facade in the middle, a result out.                                                                                                                                             |
-| `params.rs`     | The arguments of the tools with their descriptions (the schema a client lists is derived from them), and how they become the options of a run (`cfc_cli::options::RunOptions`).                               |
-| `roots.rs`      | Which paths a call may name.                                                                                                                                                                                 |
-| `run.rs`        | Awaits the work of the core until it is done or the client does not want it any more, and passes on its progress.                                                                                            |
+| `params.rs`     | The arguments of the tools with their descriptions (the schema a client lists is derived from them), and how they become the options of a run (`cfc_interface::options::RunOptions`).                         |
+| `roots.rs`      | Which paths a call may name: the boundary of the core around the directories the server serves.                                                                                                              |
+| `run.rs`        | Awaits the work of the core until it is done or the client does not want it any more, passes on its progress, and does what takes time without awaiting anything off the runtime.                            |
 | `progress.rs`   | The reports of the core as the updates a client is sent, throttled.                                                                                                                                          |
-| `reply.rs`      | Results and failures as results of a tool call.                                                                                                                                                              |
+| `reply.rs`      | Results and failures as results of a tool call, and the one rule for the limit.                                                                                                                              |
 
-What it shares with `cfc` is the library `cfc_cli`: the options of a run and how they become a run of the facade (`options`), the types of the JSON and how a report or a plan becomes one of them (`json`), the kinds of failure (`error`), the sentence that sums up a result (`summary`). What it needs of the core beyond what `cfc` uses is in the core: the async finishers of the facade (the feature `tokio`), and the rule for links that lead out of a project.
+What it shares with `cfc` is the library `cfc_interface` (`crates/cfc-interface`), which knows no front end: the options of a run and how they become a run of the facade (`options`), the objects of the JSON, their schemas, and how a report or a plan becomes one of them (`json`), the kinds of failure (`error`), the sentence that sums up a result (`summary`). What it needs of the core beyond what `cfc` uses is in the core: the async finishers of the facade (the feature `tokio`), the boundary (`Boundary`), and the run that keeps to its project.
 
 The protocol is the official Rust SDK, [`rmcp`](https://crates.io/crates/rmcp), with the features the server names and none of its defaults. The server answers the protocol versions the SDK knows; the tests speak `2025-06-18`.
 
-The tests (`crates/cfc-mcp/tests/mcp.rs`) start the binary and talk to it as a client does: the handshake, the list of the tools (compared with a committed snapshot), every tool against the facade of the core for the same options, every way out of the roots, the limit, arguments that cannot be read, progress, a cancellation before and in the middle of a run, a client that goes away. `scripts/check-cfc-mcp.sh` is the smoke test CI runs against the packed release binaries.
+The tests (`crates/cfc-mcp/tests/mcp.rs`) start the binary and talk to it as a client does: the handshake, the list of the tools (compared with a committed snapshot), every tool against the facade of the core for the same options, every way out of the roots, the limit, arguments that cannot be read, progress, a cancellation, a client that goes away, a FIFO. That a run which is cancelled in the middle reads no further is tested where it can be held in the middle (`src/run.rs`). `scripts/check-cfc-mcp.sh` is the smoke test CI runs against the packed release binaries.
