@@ -61,13 +61,20 @@ impl Project {
         Self { boundary }
     }
 
-    /// What the entry at `path` is: an entry of the project, as a scan lists it or
-    /// as a caller names it.
-    pub(crate) fn entry(&self, path: &Path) -> Entry {
-        let Ok(metadata) = path.symlink_metadata() else {
-            return Entry::Ordinary;
-        };
-        let file_type = metadata.file_type();
+    /// What the entry at `path` is that a caller names: a path of the project the
+    /// scan has not listed.
+    pub(crate) fn named_entry(&self, path: &Path) -> Entry {
+        match path.symlink_metadata() {
+            Ok(metadata) => self.entry(path, metadata.file_type()),
+            // Not there: nothing to open.
+            Err(_) => Entry::Ordinary,
+        }
+    }
+
+    /// What the entry at `path` is, an entry of the project that is of the type
+    /// `file_type` (its own, not that of what a link leads to: what a walk that
+    /// follows no links knows of its entries).
+    pub(crate) fn entry(&self, path: &Path, file_type: std::fs::FileType) -> Entry {
         if file_type.is_file() || file_type.is_dir() {
             return Entry::Ordinary;
         }
@@ -504,9 +511,12 @@ mod tests {
         assert!(kept.links_out_of_project.is_empty());
 
         let project = Project::at(&root);
-        assert_eq!(project.entry(&root.join("pipe.txt")), Entry::Special);
-        assert_eq!(project.entry(&root.join("to-pipe.txt")), Entry::Special);
-        assert_eq!(project.entry(&root.join("a.txt")), Entry::Ordinary);
-        assert_eq!(project.entry(&root.join("sub")), Entry::Ordinary);
+        assert_eq!(project.named_entry(&root.join("pipe.txt")), Entry::Special);
+        assert_eq!(
+            project.named_entry(&root.join("to-pipe.txt")),
+            Entry::Special
+        );
+        assert_eq!(project.named_entry(&root.join("a.txt")), Entry::Ordinary);
+        assert_eq!(project.named_entry(&root.join("sub")), Entry::Ordinary);
     }
 }
