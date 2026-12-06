@@ -188,8 +188,8 @@ claude mcp add cfc -- cfc-mcp --root ~/src/app        # ... or for a directory t
 (The second form is what Claude Desktop, Cursor and other clients take as their configuration.)
 
 - **Read-only**: no tool writes, changes or deletes anything; the document is returned, not written to a file.
-- **Scoped**: the tools read only below the directories given with `--root` (default: the working directory). Paths are resolved by the file system before they are checked, a path outside gets the same answer whether it exists or not, and no symbolic link is followed out of a project.
-- **Bounded**: a document larger than `--max-output` (default `4M`) is refused with a hint to narrow the selection, instead of flooding the context of the agent.
+- **Scoped**: the tools read only inside the directories given with `--root` (default: the working directory). A path is followed step by step and refused at the first step out of them, so a path outside gets the same answer whether it exists or not. Inside a project no symbolic link is followed out of it, nothing but regular files is opened, and no ignore rules are read from outside.
+- **Bounded**: an answer larger than `--max-output` (default `4M`; the document and the list of its files count) is refused with a hint to narrow the selection, instead of flooding the context of the agent.
 - **Cancellable**: a request the client cancels, and a client that goes away, end the run they started. A client that asks for it is sent the progress of a run.
 - **The same answers as `cfc`**: the results of the tools are the JSON objects of `cfc --json`, a failure is the same error object (`error.kind`).
 

@@ -221,6 +221,7 @@ A file:
 | `unreadable` | `message`: what the system said        | it could not be read (deleted since the scan, access denied, a `--file` that is not there) |
 | `directory`  | -                                      | the entry is a symbolic link to a directory: a scan lists such a link and does not follow it, so it has no content. No block and no marker in the document (`in_document`: `false`) |
 | `link_out_of_project` | -                             | the entry is a symbolic link that leads out of the project, and the run keeps to its project. `cfc` does not report it: it reads a link to a file wherever it leads. The MCP server does (see [docs/mcp.md](./mcp.md#what-the-server-reads-the-security-model)). Nothing behind the link was read; no block and no marker (`in_document`: `false`) |
+| `special_file` | -                                    | the entry is neither a file nor a directory (a FIFO, a socket, a device, or a link to one), and the run keeps to its project. Reported by the MCP server, not by `cfc`. It was not opened; no block and no marker (`in_document`: `false`) |
 
 A warning is `{ "kind": ..., "message": ..., "path": ... }`: `kind` for a program, `message` for a person, `path` the file it is about or `null`. The one kind so far:
 
@@ -350,9 +351,9 @@ cfc path/to/project --json --file ../elsewhere.txt     # exit code 2
 
 A change that breaks one of these raises `schema_version`. Not covered: the texts for people (`error.message`, everything on standard error, the listing of `plan` without `--json`) and the layout of the document itself, which is the core's (`plain` is the layout of the desktop application; the formats are specified in the documentation of `cfc_core::Format`).
 
-Added since the first version of the schema, all of it within version 1: `relative_path` and `size` of a file, `warnings`, `total_bytes` of a plan, the command `version`, `--files-from`, `--progress`, the exit code 141, the `skipped.reason` `directory`, the `skipped.reason` `link_out_of_project` (which the MCP server reports, not `cfc`).
+Added since the first version of the schema, all of it within version 1: `relative_path` and `size` of a file, `warnings`, `total_bytes` of a plan, the command `version`, `--files-from`, `--progress`, the exit code 141, the `skipped.reason` `directory`, the `skipped.reason`s `link_out_of_project` and `special_file` (which the MCP server reports, not `cfc`).
 
-The schema is the tool's own (`crates/cfc-cli/src/json.rs`), not the serialized form of the core's types, so the core can change without the readers of this JSON noticing. The types of the schema, how a report or a plan of the core becomes one of them, and the mapping of failures to kinds and exit codes are a library (`cfc_cli::json`, `cfc_cli::error`), so that another front end of the core answers in the same words. The MCP server `cfc-mcp` is that front end: the results of its tools are the objects described here (see [docs/mcp.md](./mcp.md)). The tests parse the output of the binary and compare one object per command with a committed snapshot (`crates/cfc-cli/tests/`).
+The schema is one of its own (`crates/cfc-interface/src/json.rs`), not the serialized form of the core's types, so the core can change without the readers of this JSON noticing. The types of the schema, how a report or a plan of the core becomes one of them, and the kinds of a failure are a library that knows no front end (`cfc_interface`), so that every front end of the core answers in the same words: `cfc` writes the objects with `--json`, the MCP server `cfc-mcp` returns them as the results of its tools (see [docs/mcp.md](./mcp.md)). The exit codes and the object of `cfc version` are `cfc`'s own (`crates/cfc-cli/src/exit.rs`, `version.rs`). The tests parse the output of the binary and compare one object per command with a committed snapshot (`crates/cfc-cli/tests/`).
 
 ## Progress
 
