@@ -19,6 +19,9 @@ pub enum ErrorKind {
     OutsideProject,
     /// A path that was named as a file is a directory, or no file at all.
     NotAFile,
+    /// The directory that was named as a project lies in what a version control
+    /// system keeps for itself (`.git`), for a front end that does not read that.
+    VcsMetadata,
     /// The document, or the answer as a whole, would exceed the limit it was given.
     OutputTooLarge,
     /// The run was interrupted.
@@ -38,11 +41,12 @@ pub enum ErrorKind {
 
 impl ErrorKind {
     /// Every kind.
-    pub const ALL: [ErrorKind; 11] = [
+    pub const ALL: [ErrorKind; 12] = [
         ErrorKind::Usage,
         ErrorKind::InvalidPattern,
         ErrorKind::OutsideProject,
         ErrorKind::NotAFile,
+        ErrorKind::VcsMetadata,
         ErrorKind::OutputTooLarge,
         ErrorKind::Cancelled,
         ErrorKind::Io,
@@ -59,6 +63,7 @@ impl ErrorKind {
             ErrorKind::InvalidPattern => "invalid_pattern",
             ErrorKind::OutsideProject => "outside_project",
             ErrorKind::NotAFile => "not_a_file",
+            ErrorKind::VcsMetadata => "vcs_metadata",
             ErrorKind::OutputTooLarge => "output_too_large",
             ErrorKind::Cancelled => "cancelled",
             ErrorKind::Io => "io",
@@ -160,6 +165,7 @@ impl From<CoreError> for Failure {
                 (ErrorKind::OutsideProject, Some(path), None, None)
             }
             CoreError::NotAFile { path } => (ErrorKind::NotAFile, Some(path), None, None),
+            CoreError::VcsMetadata { path } => (ErrorKind::VcsMetadata, Some(path), None, None),
             CoreError::InvalidPattern { pattern, .. } => {
                 (ErrorKind::InvalidPattern, None, Some(pattern), None)
             }
@@ -201,6 +207,15 @@ mod tests {
         assert_eq!(outside.kind, ErrorKind::OutsideProject);
         assert_eq!(outside.message, "Outside the project: /p/../etc");
         assert_eq!(outside.path, Some(PathBuf::from("/p/../etc")));
+
+        let metadata: Failure = CoreError::VcsMetadata {
+            path: "/p/.git".into(),
+        }
+        .into();
+        assert_eq!(metadata.kind, ErrorKind::VcsMetadata);
+        assert_eq!(metadata.kind.name(), "vcs_metadata");
+        assert_eq!(metadata.message, "Inside version control metadata: /p/.git");
+        assert_eq!(metadata.path, Some(PathBuf::from("/p/.git")));
 
         let too_large: Failure = CoreError::OutputTooLarge { limit: 1536 }.into();
         assert_eq!(too_large.kind, ErrorKind::OutputTooLarge);
