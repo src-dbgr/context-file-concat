@@ -87,12 +87,13 @@ pub enum SkipReason {
     /// and has no block in the document; the reason is for the
     /// [`Report`](crate::Report) of a run.
     Ignored,
-    /// The entry lies in what a version control system keeps for itself (`.git`,
-    /// `.hg`, `.svn`, `.jj`), or is a link that leads there, and the run keeps to
-    /// its project ([`Concat::keep_to_project`](crate::Concat::keep_to_project)).
-    /// No scan lists such an entry; this one was named, or is the link. It was
-    /// not opened and has no block in the document; the reason is for the
-    /// [`Report`](crate::Report) of a run.
+    /// The entry is a link that leads into what a version control system keeps
+    /// for itself (`.git`, `.hg`, `.svn`, `.jj`), which no scan lists, under its
+    /// own name or under another. Or, for a run that keeps to its project
+    /// ([`Concat::keep_to_project`](crate::Concat::keep_to_project)): it was
+    /// named and lies in there, or is such a link. It was not opened and has no
+    /// block in the document; the reason is for the [`Report`](crate::Report) of
+    /// a run.
     VcsMetadata,
 }
 

@@ -421,6 +421,32 @@ fn a_named_file_of_the_git_directory_is_embedded() {
     // Not named, it is no part of the project.
     let result = cfc(at(&root, &["--json"])).succeeded().json();
     assert!(!embedded(&root, &result).contains(&".git/config".to_string()));
+
+    // Nor under another name: a link to it that the scan finds is left out, and
+    // the result says so. Named, the link is read like the file.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(".git/config", root.join("alias.txt")).unwrap();
+        let result = cfc(at(&root, &["--json", "--include-document"]))
+            .succeeded()
+            .json();
+        let document = result["document"].as_str().unwrap();
+        assert!(!document.contains("bare = false") && !document.contains("alias.txt"));
+        assert_eq!(
+            files_where(&root, &result, |file| {
+                file["skipped"]["reason"] == "vcs_metadata" && file["in_document"] == false
+            }),
+            ["alias.txt"]
+        );
+        let named = cfc(at(
+            &root,
+            &["--json", "--include-document", "--file", "alias.txt"],
+        ))
+        .succeeded()
+        .json();
+        assert_eq!(embedded(&root, &named), ["alias.txt"]);
+        assert!(named["document"].as_str().unwrap().contains("bare = false"));
+    }
 }
 
 /// `--tree selection` is the tree of the facade for the selection: the files of

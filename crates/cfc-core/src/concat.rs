@@ -856,8 +856,20 @@ impl<'a> Concat<'a> {
         let links_out_of_project =
             kept_out(&listing.links_out_of_project, SkipReason::LinkOutOfProject);
         let special_files = kept_out(&listing.special_files, SkipReason::SpecialFile);
-        let links_into_vcs_metadata =
-            kept_out(&listing.links_into_vcs_metadata, SkipReason::VcsMetadata);
+        // A link into the metadata of a version control system that was named
+        // itself is no entry the scan has left out: it is what its run makes of a
+        // name (embedded, or set aside with the others that were named).
+        let unnamed_links: Vec<FileItem> = listing
+            .links_into_vcs_metadata
+            .iter()
+            .filter(|item| {
+                named
+                    .as_ref()
+                    .is_none_or(|named| !named.files.contains(&item.path))
+            })
+            .cloned()
+            .collect();
+        let links_into_vcs_metadata = kept_out(&unnamed_links, SkipReason::VcsMetadata);
         // A directory that was named and that the scan does not list stands for no
         // file. It is reported whatever the filters say: they are about files.
         // So does what was named in the metadata of a version control system,
@@ -2921,59 +2933,114 @@ mod tests {
             .is_ok());
     }
 
-    /// A link is another name for what it leads to. A run that keeps to its
-    /// project does not read `.git/config` under another name either, named or
-    /// found by the scan; a link to any other file of the project is a file.
+    /// A link is another name for what it leads to. No scan lists a link into what
+    /// a version control system keeps for itself, as none lists what it leads to:
+    /// not the tree, not the search, not the document, keeping to the project or
+    /// not. Named, it is what a named file in there is: read by a run that takes
+    /// the word of its caller, reported by one that keeps to its project. A link
+    /// to any other file of the project is a file.
     #[cfg(unix)]
     #[test]
-    fn a_link_into_vcs_metadata_is_not_followed_by_a_run_that_keeps_to_its_project() {
+    fn a_link_into_vcs_metadata_is_not_listed_and_read_only_on_the_word_of_a_person() {
         use std::os::unix::fs::symlink;
 
-        let (_dir, root) = repository_with_secrets();
+        let (dir, root) = repository_with_secrets();
         symlink(".git/config", root.join("notes.txt")).unwrap();
         symlink("../.git/hooks/pre-push", root.join("src/hook.sh")).unwrap();
         symlink("main.rs", root.join("src/again.rs")).unwrap();
+        symlink(".git", root.join("gdir")).unwrap();
+        // Into the metadata of another repository, and to nowhere.
+        fs::create_dir_all(dir.path().join("other/.git")).unwrap();
+        fs::write(dir.path().join("other/.git/config"), "hunter2\n").unwrap();
+        symlink("../other/.git/config", root.join("theirs.txt")).unwrap();
+        symlink(".git/missing", root.join("broken.txt")).unwrap();
 
-        let free = concat(&root).run().unwrap();
-        assert!(free.document.contains("hunter2"));
-
-        let kept = concat(&root).keep_to_project(true).run().unwrap();
-        assert!(!kept.document.contains("hunter2"));
-        assert_eq!(
-            told(&root, &kept.report),
-            [
+        for keep in [false, true] {
+            let found = concat(&root).keep_to_project(keep).run().unwrap();
+            assert!(!found.document.contains("hunter2"), "keeping: {keep}");
+            for link in ["notes.txt", "hook.sh", "gdir"] {
+                assert!(!found.document.contains(&format!("📄 {link}\n")));
+            }
+            let mut expected = vec![
                 ".gitignore",
+                "broken.txt (unreadable)",
+                "gdir (vcs_metadata)",
                 "notes.txt (vcs_metadata)",
                 "src/again.rs",
                 "src/hook.sh (vcs_metadata)",
                 "src/main.rs",
-            ]
-        );
-        // Named, found below a named directory, and searched.
-        for named in [&["notes.txt"][..], &["notes.txt", "src"]] {
-            let kept = concat(&root)
-                .keep_to_project(true)
-                .only_files(named.iter().copied())
+                match keep {
+                    true => "theirs.txt (link_out_of_project)",
+                    false => "theirs.txt (vcs_metadata)",
+                },
+            ];
+            expected.sort();
+            assert_eq!(told(&root, &found.report), expected, "keeping: {keep}");
+            // Found below a named directory, and searched.
+            let below = concat(&root)
+                .keep_to_project(keep)
+                .only_files(["src"])
                 .tree(false)
                 .run()
                 .unwrap();
-            assert!(!kept.document.contains("hunter2"));
-            let told = told(&root, &kept.report);
-            assert!(
-                told.contains(&"notes.txt (vcs_metadata)".to_string()),
-                "{told:?}"
-            );
             assert_eq!(
-                told.contains(&"src/hook.sh (vcs_metadata)".to_string()),
-                named.len() == 2
+                told(&root, &below.report),
+                ["src/again.rs", "src/hook.sh (vcs_metadata)", "src/main.rs"]
+            );
+            let searched = concat(&root)
+                .keep_to_project(keep)
+                .content_contains("hunter2")
+                .run()
+                .unwrap();
+            assert_eq!(told(&root, &searched.report), [] as [&str; 0]);
+            let plan = concat(&root).keep_to_project(keep).plan().unwrap();
+            let expected = plan.expected_files().unwrap();
+            assert_eq!(
+                expected
+                    .iter()
+                    .filter(|file| file.skipped == Some(SkipReason::VcsMetadata))
+                    .count(),
+                if keep { 3 } else { 4 }
             );
         }
-        let searched = concat(&root)
-            .keep_to_project(true)
-            .content_contains("hunter2")
-            .run()
-            .unwrap();
-        assert!(searched.report.embedded().next().is_none());
+
+        // Named: once in the report, either way.
+        for named in [&["notes.txt"][..], &["notes.txt", "src"]] {
+            let run = |keep: bool| {
+                concat(&root)
+                    .keep_to_project(keep)
+                    .only_files(named.iter().copied())
+                    .tree(false)
+                    .run()
+                    .unwrap()
+            };
+            let free = run(false);
+            assert!(free.document.contains("hunter2"));
+            let free = told(&root, &free.report);
+            assert_eq!(
+                free.iter().filter(|file| file.starts_with("notes")).count(),
+                1
+            );
+            assert!(free.contains(&"notes.txt".to_string()), "{free:?}");
+
+            let kept = run(true);
+            assert!(!kept.document.contains("hunter2"));
+            let kept = told(&root, &kept.report);
+            assert_eq!(
+                kept.iter().filter(|file| file.starts_with("notes")).count(),
+                1
+            );
+            assert!(
+                kept.contains(&"notes.txt (vcs_metadata)".to_string()),
+                "{kept:?}"
+            );
+            for told in [&free, &kept] {
+                assert_eq!(
+                    told.contains(&"src/hook.sh (vcs_metadata)".to_string()),
+                    named.len() == 2
+                );
+            }
+        }
     }
 
     /// A project with directories inside one another, and in them what a scan

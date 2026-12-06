@@ -158,7 +158,7 @@ A result of a tool is text for the model, and an object of the JSON the front en
 | `concat`       | The document.                                                              | The object of [`cfc concat --json`](./cli.md#concat) without the document: `files`, `counts`, `bytes`, `tokens`. `document` and `output` are `null`: the document is the text before it, and nothing is written to a file. |
 | `count_tokens` | `212 tokens (cl100k_base), 950 bytes`                                      | The object of [`cfc tokens --json`](./cli.md#tokens); `input` is `null`.                                        |
 
-A file a run did not embed is in `files` with the reason (`skipped.reason`: `binary`, `too_large`, `unreadable`, `directory`, `ignored` for a named directory the scan does not list, and the three only this server reports, `link_out_of_project`, `special_file` and `vcs_metadata`, see [below](#what-the-server-reads-the-security-model)).
+A file a run did not embed is in `files` with the reason (`skipped.reason`: `binary`, `too_large`, `unreadable`, `directory`, `ignored` for a named directory the scan does not list, `vcs_metadata` for a link into `.git` and for what a call names in there, and the two only this server reports, `link_out_of_project` and `special_file`, see [below](#what-the-server-reads-the-security-model)).
 
 **A tool that fails** answers with `isError: true` and the object of a failure, as `cfc --json` writes it, as text:
 
