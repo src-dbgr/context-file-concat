@@ -145,12 +145,24 @@ jobs:
         env:
           INSTA_UPDATE: "no"
         run: cargo test -p cfc-core --all-features --locked
-      # The documentation of the core is its API description: no broken or private links.
-      - name: Documentation of cfc-core (warnings are errors)
+      # The command line tool blocks, like the core it is made of: it needs no async
+      # runtime, and the MCP server, which shares its library, does not bring it one.
+      - name: cfc names no Tokio
+        if: runner.os == 'Linux'
+        run: |
+          if cargo tree -p cfc-cli -e normal --locked | grep -w tokio; then
+            echo "::error::cfc-cli depends on tokio"
+            exit 1
+          fi
+      # The documentation of the core is its API description, that of the library of
+      # the command line tool the description of what the front ends share, and that
+      # of the MCP server (a binary: its private items are documented) the map of its
+      # modules: no broken or private links in any of them.
+      - name: Documentation of cfc-core, cfc-cli and cfc-mcp (warnings are errors)
         if: runner.os == 'Linux'
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc -p cfc-core --no-deps --locked --all-features
+        run: cargo doc -p cfc-core -p cfc-cli -p cfc-mcp --no-deps --locked --all-features
 
   # Keeps `rust-version` in Cargo.toml honest: the locked dependency tree must build
   # with exactly that toolchain.
@@ -189,22 +201,29 @@ jobs:
           path: src/ui/dist
       - name: Build (release)
         run: cargo build --locked --release
-      # The command line tool as a release packs it: built by itself (`-p cfc-cli`),
-      # so that the core has the features the tool asks for and no others (built with
-      # the application, above, it has the application's), and packed by the script
-      # of the release.
-      - name: cfc as it is released
+      # The command line tool and the MCP server as a release packs them: each built
+      # by itself (`-p cfc-cli`, then `-p cfc-mcp`), so that the core has the features
+      # that binary asks for and no others (built with the application, above, it has
+      # the application's; built together, `cfc` would get the Tokio the server
+      # needs), and packed by the script of the release. Both are run: `cfc` on a
+      # crate of this repository, `cfc-mcp` by a client that shakes hands, lists the
+      # tools and asks for a plan (scripts/check-cfc-mcp.sh).
+      - name: cfc and cfc-mcp as they are released
         run: |
           cargo build --locked --release -p cfc-cli
+          cargo build --locked --release -p cfc-mcp
           CFC_BIN_DIR=target/release scripts/package-cfc.sh x86_64-unknown-linux-gnu ci
           cfc-ci-x86_64-unknown-linux-gnu/cfc version --json
           cfc-ci-x86_64-unknown-linux-gnu/cfc plan crates/cfc-cli --json
-      # And linked statically against musl, as the release builds it for Linux
-      # beside the glibc one: nothing but the Rust target is needed for it.
-      - name: cfc for musl (static)
+          scripts/check-cfc-mcp.sh "$PWD/cfc-ci-x86_64-unknown-linux-gnu/cfc-mcp"
+      # And linked statically against musl, as the release builds them for Linux
+      # beside the glibc ones: nothing but the Rust target is needed for it.
+      - name: cfc and cfc-mcp for musl (static)
         run: |
           rustup target add x86_64-unknown-linux-musl
           cargo build --locked --release --target x86_64-unknown-linux-musl -p cfc-cli
+          cargo build --locked --release --target x86_64-unknown-linux-musl -p cfc-mcp
           scripts/package-cfc.sh x86_64-unknown-linux-musl ci
           cfc-ci-x86_64-unknown-linux-musl/cfc version --json
           cfc-ci-x86_64-unknown-linux-musl/cfc plan crates/cfc-cli --json
+          scripts/check-cfc-mcp.sh "$PWD/cfc-ci-x86_64-unknown-linux-musl/cfc-mcp"
