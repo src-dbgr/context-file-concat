@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-06
+
+### Highlights
+
+- **`cfc`, the core on the command line**: concatenate, plan and count tokens from the shell, from scripts and CI, with a JSON interface for tools (`--json`, `schema_version` 1) and documented exit codes. Streamed: the Linux kernel with token count in 3.5 s and 0.3 GiB. See [docs/cli.md](./docs/cli.md).
+- **`cfc-mcp`, an MCP server**: the tools `plan`, `concat` and `count_tokens` for AI agents (Claude Code, Claude Desktop, JetBrains AI Assistant, Cursor, any MCP client), read-only and confined to the directories it is started with. See [docs/mcp.md](./docs/mcp.md).
+- **`cfc-core` as a library**: a facade (`Concat`) from a directory to the document, formats Plain, Markdown and XML, streaming, cancellation, optional `serde`, `local-time` and `tokio` features with an awaitable facade.
+- Both tools ship as archives per platform (`cfc-0.6.0-<target>`, with `cfc` and `cfc-mcp`; Linux also statically linked) with a `SHA256SUMS` file. The application and its output are unchanged.
+
 ### Added
 
 - **`cfc-mcp`, an MCP server** (`crates/cfc-mcp`): `cfc` for AI agents, as tools of the Model Context Protocol over standard input and output (Claude Code, Claude Desktop, the AI Assistant of the JetBrains IDEs, Cursor, any MCP client). It holds no logic of the core and answers in the JSON of `cfc`. See [docs/mcp.md](./docs/mcp.md).
@@ -54,7 +63,6 @@
 - The example `concat` of `cfc-core` is a short example of the facade (plan, stream, count). What it had of a command line tool is `cfc` now.
 - The message of `CoreError::OutsideProject` is neutral ("Outside the project: <path>"; it used to say "Not a directory of the project" also for a file). The application words its own text, as it does for a document that is too large, and what its user reads is unchanged.
 - `cargo build` and `cargo test` in the root include the command line tool (a default member of the workspace); `cargo run` still starts the application (`default-run`).
-
 - `cfc-core` no longer needs an async runtime: scan and generation are blocking functions (`DirectoryScanner::scan`, `scan_in_batches`, `FileHandler::generate`) that read ahead on threads of their own and have ended all of their work when they return. The async variants (`scan_async`, `scan_in_batches_async`, `generate_async`) are a thin layer behind the new feature `tokio`, which is off by default and which the application switches on. Output, token count and speed are unchanged.
 - `FileHandler::generate_concatenated_content_simple` is now `FileHandler::generate`; `GenerationRequest` owns its paths; a scan returns a `ScanListing` (`items`, `active_ignore_patterns`) instead of a tuple; `CoreError::Join` is now `CoreError::WorkerFailed` and no longer tied to Tokio.
 - A scan whose task is aborted now stops its walk as well: dropping the future of an async scan or generation cancels the blocking work behind it, also without the cancellation flag.
@@ -258,7 +266,8 @@
 - Professional release pipeline with automated builds
 - Platform-specific icons (ICO, ICNS, PNG)
 
-[Unreleased]: https://github.com/src-dbgr/context-file-concat/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/src-dbgr/context-file-concat/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/src-dbgr/context-file-concat/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/src-dbgr/context-file-concat/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/src-dbgr/context-file-concat/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/src-dbgr/context-file-concat/compare/v0.3.0...v0.3.1
