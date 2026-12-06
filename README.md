@@ -128,13 +128,14 @@ cfc . --grep TODO --no-tree --no-header              # only files that contain "
 cfc plan . --ext rs                                  # a dry run: which files, how large
 cfc tokens context.txt                               # the tokens (cl100k_base) of a file
 git diff | cfc tokens                                # ... or of standard input
+git diff --name-only main | cfc . --files-from -     # the files a list names
 ```
 
-- **Selection**: `.gitignore` is respected (`--no-ignore-files` to see everything); `--ignore`, `--include`, `--file`, `--ext`, `--name`, `--grep`, `--case-sensitive`, `--max-file-size`.
+- **Selection**: `.gitignore` is respected (`--no-ignore-files` to see everything); `--ignore`, `--include`, `--file`, `--files-from`, `--ext`, `--name`, `--grep`, `--case-sensitive`, `--max-file-size`.
 - **Document**: `--format`, `--no-tree`, `--absolute`, `--no-header` or `--timestamp` (for a document that is the same on every run), `--max-output`.
 - **Streams**: the document goes to standard output or to `-o FILE`, a one-line summary to standard error (`-q` leaves it out). The document is streamed, also with `--tokens`: memory stays small however large it is (Linux kernel, 1.7 GB with token count: 0.3 GiB).
-- **`-o FILE` is atomic**: the file is replaced only by a complete document. After a failure or Ctrl-C there is no partial file.
-- **Exit codes**: `0` success, `1` failure at run time, `2` invalid arguments, `3` the document would exceed `--max-output`, `130` interrupted.
+- **`-o FILE` is atomic**: the file is replaced only by a complete document. After a failure, Ctrl-C or SIGTERM there is no partial file. A `FILE` inside the project is left out of the document, so `cfc . -o context.txt` can be run again and again.
+- **Exit codes**: `0` success, `1` failure at run time, `2` invalid arguments, `3` the document would exceed `--max-output`, `130` interrupted or told to end, `141` the reader of standard output went away (`cfc . | head`, no message).
 
 For tools, `--json` writes exactly one JSON object to standard output, for every command:
 
@@ -153,16 +154,17 @@ cfc . --json --tokens -o ~/context.txt
   "tokens": { "encoding": "cl100k_base", "count": 204 },
   "counts": { "embedded": 5, "skipped": 1 },
   "files": [
-    { "path": "/home/me/project/src/main.rs", "display_path": "project/src/main.rs", "in_document": true, "skipped": null },
-    { "path": "/home/me/project/logo.png", "display_path": "project/logo.png", "in_document": false, "skipped": { "reason": "binary" } }
+    { "path": "/home/me/project/src/main.rs", "relative_path": "src/main.rs", "display_path": "project/src/main.rs", "size": 21, "in_document": true, "skipped": null },
+    { "path": "/home/me/project/logo.png", "relative_path": "logo.png", "display_path": "project/logo.png", "size": 7, "in_document": false, "skipped": { "reason": "binary" } }
   ],
+  "warnings": [],
   "document": null
 }
 ```
 
-`files` lists every file that passed the filters, with the reason if its content is not in the document (`binary`, `too_large`, `unreadable`). `cfc plan --json` reports the same list with `estimated_bytes` before anything is generated, `cfc tokens --json` a count. A failure is `{"schema_version":1,"error":{"kind":"...","message":"...","path":...}}` with a non-zero exit code; `kind` is what a program acts on (`usage`, `invalid_pattern`, `outside_project`, `not_a_file`, `output_too_large`, `cancelled`, `io`, `write`, `invalid_utf8`, `internal`). Within `schema_version` 1 fields and values are only ever added. The whole interface, with every field and the stability promise: **[docs/cli.md](./docs/cli.md)**.
+`files` lists every file that passed the filters, with its size and with the reason if its content is not in the document (`binary`, `too_large`, `unreadable`). `cfc plan --json` reports the same list with `estimated_bytes` and `total_bytes` before anything is generated, `cfc tokens --json` a count, `cfc version --json` what this `cfc` can do. `--progress` follows a run on standard error, one JSON object per line. A failure is `{"schema_version":1,"error":{"kind":"...","message":"...","path":...}}` with a non-zero exit code; `kind` is what a program acts on (`usage`, `invalid_pattern`, `outside_project`, `not_a_file`, `output_too_large`, `cancelled`, `io`, `write`, `invalid_utf8`, `internal`). Within `schema_version` 1 fields and values are only ever added. The whole interface, with every field and the stability promise: **[docs/cli.md](./docs/cli.md)**.
 
-**Install**: download `cfc-x.x.x-<target>.tar.gz` (`.zip` for Windows) for your platform from the [releases page](https://github.com/src-dbgr/context-file-concat/releases/latest) (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`), unpack it and put `cfc` on your `PATH`. On macOS remove the quarantine of the download first: `xattr -d com.apple.quarantine cfc`. Or build it, which needs the Rust toolchain only: `cargo build --release --locked -p cfc-cli` (the binary is `target/release/cfc`).
+**Install**: download `cfc-x.x.x-<target>.tar.gz` (`.zip` for Windows) for your platform from the [releases page](https://github.com/src-dbgr/context-file-concat/releases/latest) (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-musl` (static, runs on any distribution), `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`), unpack it and put `cfc` on your `PATH`. `SHA256SUMS` holds the checksums of all downloads (`sha256sum -c SHA256SUMS --ignore-missing`). On macOS remove the quarantine of the download first: `xattr -d com.apple.quarantine cfc`. Or build it, which needs the Rust toolchain only: `cargo build --release --locked -p cfc-cli` (the binary is `target/release/cfc`).
 
 ---
 
