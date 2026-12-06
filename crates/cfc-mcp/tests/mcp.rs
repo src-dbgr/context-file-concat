@@ -701,6 +701,8 @@ fn no_link_leads_out_of_the_served_directories() {
     symlink("../../../outside/secret.txt", root.join("src/relative.txt")).unwrap();
     symlink(root.join("pointer.txt"), root.join("hop.txt")).unwrap();
     symlink("notes.txt", root.join("inside.txt")).unwrap();
+    // To nothing, outside: no different from a link to something there.
+    symlink(outside.join("missing.txt"), root.join("gone.txt")).unwrap();
     let mut client = fixture.client();
     let leaks = |result: &ToolResult| result.0.to_string().contains("not for the agent");
 
@@ -719,9 +721,21 @@ fn no_link_leads_out_of_the_served_directories() {
         files_where(summary, |file| {
             file["skipped"]["reason"] == "link_out_of_project"
         }),
-        ["hop.txt", "linked-dir", "pointer.txt", "src/relative.txt"]
+        [
+            "gone.txt",
+            "hop.txt",
+            "linked-dir",
+            "pointer.txt",
+            "src/relative.txt"
+        ]
     );
-    for name in ["pointer.txt", "relative.txt", "hop.txt", "linked-dir"] {
+    for name in [
+        "pointer.txt",
+        "relative.txt",
+        "hop.txt",
+        "linked-dir",
+        "gone.txt",
+    ] {
         assert!(!texts[0].contains(name), "{name}");
     }
     // A link that stays inside is a file of the project.
@@ -750,6 +764,7 @@ fn no_link_leads_out_of_the_served_directories() {
         "linked-dir/secret.txt",
         "linked-dir/missing.txt",
         "linked-dir",
+        "gone.txt",
     ] {
         for tool in ["plan", "concat"] {
             let result = client.call(tool, json!({"root": "project", "files": [file]}));
