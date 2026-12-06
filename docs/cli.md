@@ -335,11 +335,11 @@ cfc version --json
   "commands": ["concat", "plan", "tokens", "version"],
   "formats": ["plain", "markdown", "xml"],
   "token_encodings": ["cl100k_base"],
-  "features": ["files_from", "progress", "include_document", "directories_in_files", "tree_selection"]
+  "features": ["files_from", "progress", "include_document", "directories_in_files", "tree_selection", "ignore_files_above"]
 }
 ```
 
-`schema_version` is the schema this `cfc` writes. `features` names what it can do beyond the first version of this interface: `files_from` (`--files-from`, `relative_path`, `size`, `total_bytes`), `progress` (`--progress`), `include_document` (`--include-document`), `directories_in_files` (`--file` and `--files-from` take directories; `skipped.reason` `ignored`), `tree_selection` (`--tree selection`). A name is added with the ability and stays. A `cfc` from before the command existed takes `version` for a project and fails: it has none of them.
+`schema_version` is the schema this `cfc` writes. `features` names what it can do beyond the first version of this interface: `files_from` (`--files-from`, `relative_path`, `size`, `total_bytes`), `progress` (`--progress`), `include_document` (`--include-document`), `directories_in_files` (`--file` and `--files-from` take directories; `skipped.reason` `ignored`), `tree_selection` (`--tree selection`), `ignore_files_above` (the scan applies the ignore files of the directories above `ROOT`, up to the root of its repository, and never lists what a version control system keeps for itself: a run on a directory of a repository hides what a run on the repository hides there, so a tool may give `cfc` the directory it means as `ROOT`. A `cfc` without the name reads only the ignore files inside `ROOT`, and lists `.git`). A name is added with the ability and stays. A `cfc` from before the command existed takes `version` for a project and fails: it has none of them.
 
 ### Errors
 
