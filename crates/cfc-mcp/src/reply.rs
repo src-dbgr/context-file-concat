@@ -1,81 +1,93 @@
-//! What a tool answers with: the results and the failures of `cfc`, as results of
-//! a tool call.
+//! What a tool answers with: the results and the failures of the front ends, as
+//! results of a tool call.
 //!
-//! A result is text for the model, followed by the JSON of the machine interface of
-//! `cfc` (`cfc_interface::json`, described in docs/cli.md), which is the structured
-//! content of the result as well. A failure is the JSON of an error with `isError`
-//! set, followed by a hint where there is something the caller can do about it.
-//! Nothing is worded or shaped here that `cfc` words or shapes.
+//! A result is text for the model, followed by an object of the JSON
+//! (`cfc_interface::json`, described in docs/cli.md) as a second text, and the same
+//! object as the structured content of the result. A failure is the object of a
+//! failure as text, with `isError` set, followed by a hint where there is something
+//! the caller can do about it. Nothing is worded or shaped here that the interface
+//! words or shapes.
+//!
+//! **The limit.** A server is told the most it may answer with (`--max-output`),
+//! and that is the most of *everything* a result of `plan` or `concat` holds: the
+//! text, the object as text, and the object as structured content. An answer
+//! beyond it is no answer ([`Answer::within`]): a model has no use for a part of
+//! it, and no room for all of it.
 
+use cfc_core::CoreError;
 use cfc_interface::error::{ErrorKind, Failure};
 use cfc_interface::json::ErrorOutput;
 use rmcp::model::{CallToolResult, ContentBlock};
-use rmcp::ErrorData;
 use serde::Serialize;
 use serde_json::Value;
 
-/// An object of the machine interface as the line of JSON `cfc` would write for it.
-pub struct Structured<'a, T> {
-    output: &'a T,
+/// What a tool that succeeded answers with. Making it is work (an object of many
+/// files is written out): it is made off the runtime ([`crate::run::blocking`]).
+#[derive(Debug)]
+pub struct Answer {
+    /// For the model: a summary, or the document.
     text: String,
+    /// The object, as it is sent as structured content ...
+    object: Value,
+    /// ... and as one line of text.
+    line: String,
 }
 
-/// What the interface writes can be written; if it ever cannot, that is a failure
-/// of the server, not of the call.
-fn unwritable(error: serde_json::Error) -> ErrorData {
-    ErrorData::internal_error(format!("the result could not be written: {error}"), None)
-}
-
-impl<'a, T: Serialize> Structured<'a, T> {
-    /// `output` as JSON.
-    pub fn of(output: &'a T) -> Result<Self, ErrorData> {
-        let text = serde_json::to_string(output).map_err(unwritable)?;
-        Ok(Self { output, text })
+impl Answer {
+    /// `text`, followed by `output`, an object of the JSON. The object is written
+    /// out once.
+    pub fn new(text: String, output: &impl Serialize) -> Result<Self, Failure> {
+        // What the interface writes can be written; if it ever cannot, that is a
+        // failure of the server, not of the call.
+        let object = serde_json::to_value(output).map_err(|error| {
+            Failure::new(
+                ErrorKind::Internal,
+                format!("The result could not be written: {error}"),
+            )
+        })?;
+        let line = object.to_string();
+        Ok(Self { text, object, line })
     }
 
-    /// The size of the JSON as text, in bytes.
-    pub fn len(&self) -> u64 {
-        self.text.len() as u64
+    /// How much a client is sent of this answer, in bytes: the text, and the
+    /// object twice, as text and as structured content. (What the protocol puts
+    /// around them is not counted.)
+    pub fn size(&self) -> u64 {
+        (self.text.len() + 2 * self.line.len()) as u64
     }
 
-    /// The content of a result that ends with this object, and the object as the
-    /// structured content of the result.
-    fn into_result(
-        self,
-        before: Option<String>,
-        after: Option<String>,
-    ) -> Result<(Vec<ContentBlock>, Value), ErrorData> {
-        let value = serde_json::to_value(self.output).map_err(unwritable)?;
-        let content = before
-            .into_iter()
-            .chain([self.text])
-            .chain(after)
-            .map(ContentBlock::text)
-            .collect();
-        Ok((content, value))
+    /// This answer if it is no larger than `limit` bytes; the failure of an output
+    /// that is too large otherwise, in the words of the core.
+    pub fn within(self, limit: u64) -> Result<Self, Failure> {
+        match self.size() <= limit {
+            true => Ok(self),
+            false => Err(CoreError::OutputTooLarge { limit }.into()),
+        }
+    }
+
+    /// The result of the tool call.
+    pub fn into_result(self) -> CallToolResult {
+        let mut result = CallToolResult::success(vec![
+            ContentBlock::text(self.text),
+            ContentBlock::text(self.line),
+        ]);
+        result.structured_content = Some(self.object);
+        result
     }
 }
 
-/// The result of a tool that succeeded: `text` for the model (a summary, or the
-/// document), then the JSON.
-pub fn success<T: Serialize>(
-    text: String,
-    structured: Structured<'_, T>,
-) -> Result<CallToolResult, ErrorData> {
-    let (content, value) = structured.into_result(Some(text), None)?;
-    let mut result = CallToolResult::success(content);
-    result.structured_content = Some(value);
-    Ok(result)
-}
-
-/// The result of a tool that failed with `error`: the JSON `cfc --json` writes for
-/// it, and what the caller can do about it, if anything.
-pub fn failure(error: &Failure, hint: Option<String>) -> Result<CallToolResult, ErrorData> {
-    let output = ErrorOutput::from(error);
-    let (content, value) = Structured::of(&output)?.into_result(None, hint)?;
-    let mut result = CallToolResult::error(content);
-    result.structured_content = Some(value);
-    Ok(result)
+/// The result of a tool that failed with `error`: the object of a failure as text,
+/// and what the caller can do about it, if anything.
+///
+/// It has no structured content: the tools say what the structured content of
+/// their results looks like (their output schemas), and that is the object of a
+/// success. A client that checks would refuse a failure for not being one.
+pub fn failure(error: &Failure, hint: Option<String>) -> CallToolResult {
+    let line = serde_json::to_string(&ErrorOutput::from(error))
+        // (An object of strings and numbers: it can be written.)
+        .unwrap_or_else(|_| error.message.clone());
+    let content = [Some(line), hint].into_iter().flatten();
+    CallToolResult::error(content.map(ContentBlock::text).collect())
 }
 
 /// What a caller can do about a failure of `kind`. `roots` are the directories the
@@ -84,13 +96,15 @@ pub fn hint(kind: ErrorKind, roots: &str) -> Option<String> {
     match kind {
         ErrorKind::OutputTooLarge => Some(
             "Narrow the selection (include, extensions, files, ignore, content_contains) and \
-             ask the tool `plan` for the size first: its `estimated_bytes` has to stay below \
-             the limit."
+             ask the tool `plan` for the size first: its `estimated_bytes` has to stay well \
+             below the limit. The limit covers everything a tool returns: the document, and \
+             the list of its files, which is sent as text and as structured content."
                 .to_string(),
         ),
         ErrorKind::OutsideProject => Some(format!(
             "This server reads only what lies inside {roots}, and follows no link that leads \
-             out of a project."
+             out of a project. A path that leaves these directories is refused even if it \
+             would lead back into them."
         )),
         _ => None,
     }
@@ -99,7 +113,6 @@ pub fn hint(kind: ErrorKind, roots: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cfc_core::CoreError;
     use cfc_interface::json::TokensOutput;
     use serde_json::json;
 
@@ -117,11 +130,11 @@ mod tests {
     }
 
     #[test]
-    fn a_result_is_text_followed_by_the_json_of_cfc() {
+    fn a_result_is_text_followed_by_the_object_of_the_json() {
         let output = TokensOutput::new(None, 11, 2);
-        let structured = Structured::of(&output).unwrap();
-        assert_eq!(structured.len(), structured.text.len() as u64);
-        let result = success("2 tokens".to_string(), structured).unwrap();
+        let result = Answer::new("2 tokens".to_string(), &output)
+            .unwrap()
+            .into_result();
 
         let expected = json!({
             "schema_version": 1,
@@ -133,16 +146,41 @@ mod tests {
         assert_eq!(result.is_error, Some(false));
         assert_eq!(result.structured_content, Some(expected.clone()));
         let texts = texts(&result);
+        assert_eq!(texts.len(), 2);
         assert_eq!(texts[0], "2 tokens");
+        assert!(!texts[1].contains('\n'));
         assert_eq!(serde_json::from_str::<Value>(&texts[1]).unwrap(), expected);
-        assert_eq!(texts[1], serde_json::to_string(&output).unwrap());
+    }
+
+    /// The limit is one of everything that is sent: the text, and the object twice.
+    #[test]
+    fn an_answer_beyond_the_limit_is_a_failure() {
+        let output = TokensOutput::new(None, 11, 2);
+        let answer = || Answer::new("2 tokens".to_string(), &output).unwrap();
+        let line = serde_json::to_value(&output).unwrap().to_string();
+        let size = ("2 tokens".len() + 2 * line.len()) as u64;
+        assert_eq!(answer().size(), size);
+
+        assert!(answer().within(size).is_ok());
+        assert!(answer().within(u64::MAX).is_ok());
+        let too_large = answer().within(size - 1).unwrap_err();
+        assert_eq!(too_large.kind, ErrorKind::OutputTooLarge);
+        assert_eq!(too_large.limit, Some(size - 1));
+        // The text alone would have fitted, and so would the object.
+        assert!(size - 1 > "2 tokens".len() as u64 + line.len() as u64);
+        assert_eq!(
+            answer().within(0).unwrap_err().kind,
+            ErrorKind::OutputTooLarge
+        );
     }
 
     #[test]
-    fn a_failure_is_the_error_of_cfc_and_what_to_do_about_it() {
+    fn a_failure_is_the_object_of_a_failure_and_what_to_do_about_it() {
         let error: Failure = CoreError::OutputTooLarge { limit: 2048 }.into();
-        let result = failure(&error, hint(error.kind, "/work")).unwrap();
+        let result = failure(&error, hint(error.kind, "/work"));
         assert_eq!(result.is_error, Some(true));
+        // No structured content: that is the object of a success, by its schema.
+        assert_eq!(result.structured_content, None);
         let expected = json!({
             "schema_version": 1,
             "error": {
@@ -152,7 +190,6 @@ mod tests {
                 "limit": 2048,
             },
         });
-        assert_eq!(result.structured_content, Some(expected.clone()));
         let blocks = texts(&result);
         assert_eq!(blocks.len(), 2);
         assert_eq!(serde_json::from_str::<Value>(&blocks[0]).unwrap(), expected);
@@ -166,11 +203,10 @@ mod tests {
 
         // Nothing to add to a failure that says it all.
         let cancelled = Failure::cancelled();
-        let result = failure(&cancelled, hint(cancelled.kind, "/work")).unwrap();
-        assert_eq!(texts(&result).len(), 1);
-        assert_eq!(
-            result.structured_content.unwrap()["error"]["kind"],
-            "cancelled"
-        );
+        let result = failure(&cancelled, hint(cancelled.kind, "/work"));
+        let blocks = texts(&result);
+        assert_eq!(blocks.len(), 1);
+        let object: Value = serde_json::from_str(&blocks[0]).unwrap();
+        assert_eq!(object["error"]["kind"], "cancelled");
     }
 }

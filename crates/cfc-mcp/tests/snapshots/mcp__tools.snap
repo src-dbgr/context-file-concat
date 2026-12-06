@@ -11,7 +11,7 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
       "readOnlyHint": true,
       "title": "Concatenate files into a document"
     },
-    "description": "Concatenates the text files of a project directory into one document for a language model and returns it: the directory tree of the project, then every selected file under its path. The second text block of the result is a JSON summary of the run: the files in the document, the files left out and why, its size, and its token count if `count_tokens` is set. Respects .gitignore, leaves out binary files. Fails with the error kind `output_too_large` if the document would be larger than the output limit of the server (or `max_output_bytes`): call `plan` with the same arguments first to see the size and to narrow the selection. Read-only: the document is returned, nothing is written to disk.",
+    "description": "Concatenates the text files of a project directory into one document for a language model and returns it: the directory tree of the project, then every selected file under its path. The second text block of the result is a JSON summary of the run: the files in the document, the files left out and why, its size, and its token count if `count_tokens` is set. Respects .gitignore, leaves out binary files. Fails with the error kind `output_too_large` if the answer (the document and the summary with its list of files) would be larger than the output limit of the server (or `max_output_bytes`): call `plan` with the same arguments first to see the size and to narrow the selection. Read-only: the document is returned, nothing is written to disk.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -132,7 +132,249 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
       },
       "type": "object"
     },
-    "name": "concat"
+    "name": "concat",
+    "outputSchema": {
+      "$defs": {
+        "ConcatCounts": {
+          "description": "How many files of a run are what.",
+          "properties": {
+            "embedded": {
+              "description": "Files whose content is in the document.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "skipped": {
+              "description": "Files whose content is not: left out, or in the document with a marker.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "embedded",
+            "skipped"
+          ],
+          "type": "object"
+        },
+        "FileEntry": {
+          "description": "A file of a run or of a plan.",
+          "properties": {
+            "display_path": {
+              "description": "The path the document shows for the file. Always text: what is not valid\nUnicode is replaced in it (U+FFFD).",
+              "type": "string"
+            },
+            "in_document": {
+              "description": "`true` if the document has a block for the file (with its content, or with a\nmarker if `skipped` is not `null`).",
+              "type": "boolean"
+            },
+            "path": {
+              "description": "The path of the file; `null` if it is not valid Unicode and so cannot be\nwritten into JSON as it is.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "relative_path": {
+              "description": "The path of the file from the root, with `/` between its names on every\nplatform: what a front end takes as the name of a file. `null` if it is not valid\nUnicode.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "size": {
+              "description": "The size of the file on disk in bytes, as the scan found it; `null` if it is\nnot known (a file that was named and is not there).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "skipped": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Skipped"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Why the content of the file is not in the document; `null` if it is."
+            }
+          },
+          "required": [
+            "path",
+            "relative_path",
+            "display_path",
+            "size",
+            "in_document",
+            "skipped"
+          ],
+          "type": "object"
+        },
+        "Skipped": {
+          "description": "Why the content of a file is not in the document.",
+          "properties": {
+            "message": {
+              "description": "What the operating system said, for `unreadable`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reason": {
+              "description": "`binary`, `too_large`, `unreadable`, `directory`, `link_out_of_project`,\n`special_file`; more may follow.",
+              "type": "string"
+            },
+            "size": {
+              "description": "The size of the file in bytes, for `too_large`.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "reason"
+          ],
+          "type": "object"
+        },
+        "Tokens": {
+          "description": "A token count.",
+          "properties": {
+            "count": {
+              "description": "The number of tokens.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "encoding": {
+              "description": "[`TOKEN_ENCODING`].",
+              "type": "string"
+            }
+          },
+          "required": [
+            "encoding",
+            "count"
+          ],
+          "type": "object"
+        },
+        "Warning": {
+          "description": "Something a run did that its caller may not expect.",
+          "properties": {
+            "kind": {
+              "description": "What it is about, for a program: `output_in_project`; more may follow.",
+              "type": "string"
+            },
+            "message": {
+              "description": "The same for a person.",
+              "type": "string"
+            },
+            "path": {
+              "description": "The path it is about; `null` if it is about none or the path is not valid\nUnicode.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "message",
+            "path"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "bytes": {
+          "description": "The size of the document.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "command": {
+          "description": "`concat`.",
+          "type": "string"
+        },
+        "counts": {
+          "$ref": "#/$defs/ConcatCounts",
+          "description": "How many files are what."
+        },
+        "document": {
+          "description": "The document; `null` unless the object is to carry it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "files": {
+          "description": "Every file that passed the filters, sorted by path.",
+          "items": {
+            "$ref": "#/$defs/FileEntry"
+          },
+          "type": "array"
+        },
+        "format": {
+          "description": "The layout of the document.",
+          "type": "string"
+        },
+        "output": {
+          "description": "The file the document was written to; `null` if it went nowhere or into\n`document`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "root": {
+          "description": "The project root, absolute.",
+          "type": "string"
+        },
+        "schema_version": {
+          "description": "[`SCHEMA_VERSION`].",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tokens": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Tokens"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`null` unless the tokens were counted."
+        },
+        "warnings": {
+          "description": "What the caller may want to know and did not ask for. Empty if nothing.",
+          "items": {
+            "$ref": "#/$defs/Warning"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "root",
+        "format",
+        "output",
+        "bytes",
+        "tokens",
+        "counts",
+        "files",
+        "warnings",
+        "document"
+      ],
+      "type": "object"
+    },
+    "title": "Concatenate files into a document"
   },
   {
     "annotations": {
@@ -157,7 +399,70 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
       ],
       "type": "object"
     },
-    "name": "count_tokens"
+    "name": "count_tokens",
+    "outputSchema": {
+      "$defs": {
+        "Tokens": {
+          "description": "A token count.",
+          "properties": {
+            "count": {
+              "description": "The number of tokens.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "encoding": {
+              "description": "[`TOKEN_ENCODING`].",
+              "type": "string"
+            }
+          },
+          "required": [
+            "encoding",
+            "count"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "bytes": {
+          "description": "The size of the text.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "command": {
+          "description": "`tokens`.",
+          "type": "string"
+        },
+        "input": {
+          "description": "The file that was counted; `null` for standard input.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "schema_version": {
+          "description": "[`SCHEMA_VERSION`].",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tokens": {
+          "$ref": "#/$defs/Tokens",
+          "description": "The count."
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "input",
+        "bytes",
+        "tokens"
+      ],
+      "type": "object"
+    },
+    "title": "Count tokens"
   },
   {
     "annotations": {
@@ -167,7 +472,7 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
       "readOnlyHint": true,
       "title": "Plan a document"
     },
-    "description": "Lists what a `concat` call with the same arguments would do, without generating the document: every file of the project directory that passes the filters (path, size, whether it would be in the document, and if not why: binary, too_large, link_out_of_project), and the size the document would have (`estimated_bytes`). Respects .gitignore. Reads no file content unless `content_contains` is set. Call this first: check `estimated_bytes` against the output limit of the server, and narrow the selection (include, extensions, ignore, files) until the document is as small as you need it. Read-only.",
+    "description": "Lists what a `concat` call with the same arguments would do, without generating the document: every file of the project directory that passes the filters (path, size, whether it would be in the document, and if not why: binary, too_large, link_out_of_project, special_file), and the size the document would have (`estimated_bytes`). Respects .gitignore. The scan looks at the beginning of each file to tell text from binary; files are read in full only if `content_contains` is set. Call this first: check `estimated_bytes` against the output limit of the server, and narrow the selection (include, extensions, ignore, files) until the document is as small as you need it. The list itself counts against the limit too: a project of very many files has to be narrowed down to be listed. Read-only.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -277,6 +582,173 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
       },
       "type": "object"
     },
-    "name": "plan"
+    "name": "plan",
+    "outputSchema": {
+      "$defs": {
+        "FileEntry": {
+          "description": "A file of a run or of a plan.",
+          "properties": {
+            "display_path": {
+              "description": "The path the document shows for the file. Always text: what is not valid\nUnicode is replaced in it (U+FFFD).",
+              "type": "string"
+            },
+            "in_document": {
+              "description": "`true` if the document has a block for the file (with its content, or with a\nmarker if `skipped` is not `null`).",
+              "type": "boolean"
+            },
+            "path": {
+              "description": "The path of the file; `null` if it is not valid Unicode and so cannot be\nwritten into JSON as it is.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "relative_path": {
+              "description": "The path of the file from the root, with `/` between its names on every\nplatform: what a front end takes as the name of a file. `null` if it is not valid\nUnicode.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "size": {
+              "description": "The size of the file on disk in bytes, as the scan found it; `null` if it is\nnot known (a file that was named and is not there).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "skipped": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Skipped"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Why the content of the file is not in the document; `null` if it is."
+            }
+          },
+          "required": [
+            "path",
+            "relative_path",
+            "display_path",
+            "size",
+            "in_document",
+            "skipped"
+          ],
+          "type": "object"
+        },
+        "PlanCounts": {
+          "description": "How many files of a plan are what.",
+          "properties": {
+            "left_out": {
+              "description": "Files that pass the filters and would be left out.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "selected": {
+              "description": "Files the document would have a block for.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "selected",
+            "left_out"
+          ],
+          "type": "object"
+        },
+        "Skipped": {
+          "description": "Why the content of a file is not in the document.",
+          "properties": {
+            "message": {
+              "description": "What the operating system said, for `unreadable`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reason": {
+              "description": "`binary`, `too_large`, `unreadable`, `directory`, `link_out_of_project`,\n`special_file`; more may follow.",
+              "type": "string"
+            },
+            "size": {
+              "description": "The size of the file in bytes, for `too_large`.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "reason"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "command": {
+          "description": "`plan`.",
+          "type": "string"
+        },
+        "counts": {
+          "$ref": "#/$defs/PlanCounts",
+          "description": "How many files are what."
+        },
+        "estimated_bytes": {
+          "description": "What the document would weigh: an estimate, slightly on the high side.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "files": {
+          "description": "Every file that passes the filters, sorted by path.",
+          "items": {
+            "$ref": "#/$defs/FileEntry"
+          },
+          "type": "array"
+        },
+        "format": {
+          "description": "The layout the document would have.",
+          "type": "string"
+        },
+        "root": {
+          "description": "The project root, absolute.",
+          "type": "string"
+        },
+        "schema_version": {
+          "description": "[`SCHEMA_VERSION`].",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_bytes": {
+          "description": "The sum of the sizes of the selected files: what the selection weighs\nbefore it is laid out.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "root",
+        "format",
+        "estimated_bytes",
+        "total_bytes",
+        "counts",
+        "files"
+      ],
+      "type": "object"
+    },
+    "title": "Plan a document"
   }
 ]

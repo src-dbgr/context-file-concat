@@ -8,6 +8,7 @@
 
 use crate::progress::{Update, Updates};
 use cfc_core::{CancellationToken, CoreError};
+use cfc_interface::error::{ErrorKind, Failure};
 use std::future::Future;
 
 /// Awaits `work`, a future of the core that is cancelled through `cancel`.
@@ -58,6 +59,25 @@ where
             outcome = &mut work => return outcome,
         }
     }
+}
+
+/// Does `work` off the runtime and returns what it made: for what takes time and
+/// awaits nothing (writing out an object of many files). It is not cancelled: it
+/// reads no file, and it is done in the time it would take to give it up.
+pub async fn blocking<T>(
+    work: impl FnOnce() -> Result<T, Failure> + Send + 'static,
+) -> Result<T, Failure>
+where
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|error| {
+            Err(Failure::new(
+                ErrorKind::Internal,
+                format!("A background thread failed: {error}"),
+            ))
+        })
 }
 
 /// The next update; none, ever, if there are no updates or the work has reported

@@ -221,23 +221,30 @@ impl ToolResult {
     /// The error of a tool that failed with `kind`, and the hint that follows it,
     /// if one does.
     #[track_caller]
-    fn failed(&self, kind: &str) -> (&Value, Option<&str>) {
+    fn failed(&self, kind: &str) -> (Value, Option<&str>) {
         assert_eq!(self.0["isError"], true, "{}", self.0);
-        let structured = &self.0["structuredContent"];
-        assert_eq!(structured["schema_version"], 1, "{}", self.0);
-        let error = &structured["error"];
+        // The structured content of a result is the object of a success (the
+        // output schema of the tool says so): a failure has none.
+        assert!(self.0.get("structuredContent").is_none(), "{}", self.0);
+        let texts = self.texts();
+        assert!((1..=2).contains(&texts.len()), "{texts:?}");
+        let failure: Value = serde_json::from_str(texts[0]).unwrap();
+        assert_eq!(failure["schema_version"], 1, "{}", self.0);
+        let error = failure["error"].clone();
         assert_eq!(error["kind"], kind, "{}", self.0);
         assert!(error["message"]
             .as_str()
             .is_some_and(|text| !text.is_empty()));
         assert!(error.get("path").is_some(), "{error}");
-        let texts = self.texts();
-        assert_eq!(
-            &serde_json::from_str::<Value>(texts[0]).unwrap(),
-            structured
-        );
-        assert!(texts.len() <= 2, "{texts:?}");
         (error, texts.get(1).copied())
+    }
+
+    /// How much of the result counts against the limit of the server: its texts,
+    /// and its structured content.
+    fn size(&self) -> u64 {
+        let texts: usize = self.texts().iter().map(|text| text.len()).sum();
+        let structured = self.0["structuredContent"].to_string().len();
+        (texts + structured) as u64
     }
 }
 
@@ -305,9 +312,7 @@ impl Fixture {
 /// The run of the facade a tool call without arguments is compared with: what the
 /// server makes of the defaults.
 fn facade(root: &Path) -> Concat<'static> {
-    Concat::new(root)
-        .header(Header::None)
-        .links_out_of_project(false)
+    Concat::new(root).header(Header::None).keep_to_project(true)
 }
 
 /// A value as JSON that is the same on every machine: the temporary directory is
@@ -422,6 +427,12 @@ fn the_tools_are_listed_with_their_schemas() {
         );
         assert_eq!(tool["inputSchema"]["type"], "object");
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        // What a result holds as structured content: an object of the JSON.
+        assert_eq!(tool["title"], tool["annotations"]["title"]);
+        let output = &tool["outputSchema"];
+        assert_eq!(output["type"], "object", "{}", tool["name"]);
+        assert!(output["properties"]["schema_version"].is_object());
+        assert!(output["properties"]["command"].is_object());
     }
     insta::assert_snapshot!("tools", portable(&listed["tools"], &fixture.base));
 }
@@ -605,6 +616,7 @@ fn a_root_outside_the_served_directories_is_refused() {
     let mut client = fixture.client();
     let outside = fixture.outside();
     let served = fixture.served();
+    fs::create_dir(outside.join("sub")).unwrap();
 
     let roots = [
         json!(outside),
@@ -627,6 +639,43 @@ fn a_root_outside_the_served_directories_is_refused() {
             assert!(hint.contains(served.to_str().unwrap()), "{hint}");
         }
     }
+    // Out of the served directories and back in is out: what the path names on
+    // its way is not looked at, so the answer cannot tell whether it exists. By way
+    // of a directory that is there, one that is not, and a file; relative and
+    // absolute; from the top of the file system.
+    let top = fixture.base.ancestors().last().unwrap();
+    let down = fixture.base.strip_prefix(top).unwrap();
+    for through in ["sub", "missing", "secret.txt"] {
+        let roots = [
+            json!(format!("../outside/{through}/../../served/project")),
+            json!(outside.join(through).join("../../served/project")),
+            json!(top
+                .join(format!("no-such-directory-{through}/.."))
+                .join(down)
+                .join("served")),
+        ];
+        for root in roots {
+            let result = client.call("plan", json!({"root": root, "tree": false}));
+            result.failed("outside_project");
+        }
+        let files = [
+            json!(format!(
+                "../../outside/{through}/../../served/project/src/main.rs"
+            )),
+            json!(outside
+                .join(through)
+                .join("../../served/project/src/main.rs")),
+        ];
+        for file in files {
+            let result = client.call("concat", json!({"root": "project", "files": [file]}));
+            result.failed("outside_project");
+        }
+    }
+    // Up to what lies above the served directory and straight back down is a way
+    // inside it.
+    let result = client.call("plan", json!({"root": "../served/project"}));
+    assert_eq!(result.succeeded().1["counts"]["selected"], 5);
+
     // A directory below a served one that is not there is said to be not there.
     let result = client.call("plan", json!({"root": "project/missing"}));
     let (error, hint) = result.failed("io");
@@ -755,6 +804,28 @@ fn no_link_leads_out_of_the_served_directories() {
         assert!(!leaks(&result));
     }
 
+    // An ignore file that is a link out of the project is no ignore file: its
+    // lines are not read, so they hide nothing, whatever they say.
+    fs::write(outside.join("rules.txt"), "notes.txt\n").unwrap();
+    symlink(outside.join("rules.txt"), root.join("docs/.gitignore")).unwrap();
+    symlink("../../../outside/rules.txt", root.join("src/.ignore")).unwrap();
+    fs::write(root.join("docs/notes.txt"), "kept\n").unwrap();
+    fs::write(root.join("src/notes.txt"), "kept as well\n").unwrap();
+    let result = client.call("plan", json!({"root": "project"}));
+    let (_, plan) = result.succeeded();
+    let listed = embedded(plan);
+    assert!(
+        listed.contains(&"docs/notes.txt") && listed.contains(&"src/notes.txt"),
+        "{listed:?}"
+    );
+    let left_aside = files_where(plan, |file| {
+        file["skipped"]["reason"] == "link_out_of_project"
+    });
+    assert!(
+        left_aside.contains(&"docs/.gitignore") && left_aside.contains(&"src/.ignore"),
+        "{left_aside:?}"
+    );
+
     // Named, such a link fails the call, and so does a file behind a linked
     // directory, whether it is there or not.
     for file in [
@@ -781,15 +852,24 @@ fn no_link_leads_out_of_the_served_directories() {
 
 // --- limits ----------------------------------------------------------------------
 
-/// A document beyond the limit of the server is not returned, in part or whole:
-/// the call fails, and says what to do.
+/// The size of the answer of `concat` or `plan` for the run `concat` over the
+/// project of the fixture: the text, and the object of the JSON twice.
+fn answer_size(text: &str, object: &impl serde::Serialize) -> u64 {
+    let object = serde_json::to_value(object).unwrap().to_string();
+    (text.len() + 2 * object.len()) as u64
+}
+
+/// An answer beyond the limit of the server is not returned, in part or whole: the
+/// call fails, and says what to do. The limit is one of everything that is sent:
+/// the document, and the list of its files, as text and as structured content.
 #[test]
-fn a_document_beyond_the_limit_is_refused() {
+fn an_answer_beyond_the_limit_is_refused() {
     let fixture = Fixture::new();
     let root = fixture.project();
     // A file that makes the document larger than the list of its files.
     fs::write(root.join("long.txt"), "a line of many\n".repeat(1000)).unwrap();
-    let size = facade(&root).run().unwrap().document.len() as u64;
+    let run = facade(&root).run().unwrap();
+    let size = answer_size(&run.document, &ConcatOutput::new(&run.report, None));
 
     let limit = (size - 1).to_string();
     let (mut client, initialized) =
@@ -811,27 +891,31 @@ fn a_document_beyond_the_limit_is_refused() {
     );
     assert!(!result.0.to_string().contains("main points"));
 
-    // The plan fits, and warns.
+    // The plan fits.
     let result = client.call("plan", json!({"root": "project"}));
-    let (texts, plan) = result.succeeded();
-    assert!(plan["estimated_bytes"].as_u64().unwrap() >= size);
-    assert!(
-        texts[0].contains("6 files selected") && texts[0].contains("narrow the selection"),
-        "{}",
-        texts[0]
-    );
+    let (texts, _) = result.succeeded();
+    assert!(texts[0].contains("6 files selected"), "{}", texts[0]);
+    assert!(result.size() < size);
     // A selection that fits is returned.
     let result = client.call("concat", json!({"root": "project", "extensions": ["rs"]}));
     assert_eq!(
         embedded(result.succeeded().1),
         ["src/lib.rs", "src/main.rs"]
     );
+    let fitting = result.size();
 
     // A caller may ask for less than the server allows, not for more.
-    let result = client.call(
-        "concat",
-        json!({"root": "project", "extensions": ["rs"], "max_output_bytes": 10}),
-    );
+    let narrowed = json!({"root": "project", "extensions": ["rs"]});
+    let with_limit = |limit: u64| {
+        let mut arguments = narrowed.clone();
+        arguments["max_output_bytes"] = json!(limit);
+        arguments
+    };
+    let result = client.call("concat", with_limit(fitting));
+    assert_eq!(result.succeeded().1["counts"]["embedded"], 2);
+    let result = client.call("concat", with_limit(fitting - 1));
+    assert_eq!(result.failed("output_too_large").0["limit"], fitting - 1);
+    let result = client.call("concat", with_limit(10));
     assert_eq!(result.failed("output_too_large").0["limit"], 10);
     let result = client.call(
         "concat",
@@ -840,20 +924,73 @@ fn a_document_beyond_the_limit_is_refused() {
     assert_eq!(result.failed("output_too_large").0["limit"], size - 1);
     client.close();
 
-    // With room for exactly the document, it is returned.
+    // With room for exactly the answer, it is returned, and it is as large as
+    // the server said.
     let limit = size.to_string();
     let (mut client, _) = Client::start_with(&[&fixture.served()], &["--max-output", &limit]);
     let result = client.call("concat", json!({"root": "project"}));
-    assert_eq!(result.succeeded().1["bytes"], size);
+    assert_eq!(result.succeeded().1["bytes"], run.document.len());
+    assert_eq!(result.size(), size);
+    // A plan that would not fit into a document says so.
+    let result = client.call("plan", json!({"root": "project"}));
+    let (texts, plan) = result.succeeded();
+    if plan["estimated_bytes"].as_u64().unwrap() > size {
+        assert!(texts[0].contains("narrow the selection"), "{}", texts[0]);
+    }
     client.close();
 
-    // The list of a plan is as much to read as a document: beyond the limit it is
-    // refused the same way.
-    let (mut client, _) = Client::start_with(&[&fixture.served()], &["--max-output", "200"]);
+    // The same for a plan: its answer is as large as the server counts it, and a
+    // server with less room than that refuses it.
+    let plan = facade(&root).plan().unwrap();
+    let files = plan.expected_files().unwrap();
+    let (mut client, _) = Client::start_with(&[&fixture.served()], &["--max-output", "1M"]);
     let result = client.call("plan", json!({"root": "project"}));
-    assert_eq!(result.failed("output_too_large").0["limit"], 200);
-    let result = client.call("plan", json!({"root": "project", "files": ["notes.txt"]}));
-    result.failed("output_too_large");
+    let (texts, _) = result.succeeded();
+    let size = answer_size(texts[0], &PlanOutput::new(&plan, &files));
+    assert_eq!(result.size(), size);
+    client.close();
+    for limit in [size - 1, 200] {
+        let limit_as_text = limit.to_string();
+        let (mut client, _) =
+            Client::start_with(&[&fixture.served()], &["--max-output", &limit_as_text]);
+        let result = client.call("plan", json!({"root": "project"}));
+        assert_eq!(result.failed("output_too_large").0["limit"], limit);
+        client.close();
+    }
+}
+
+/// What makes an answer large need not be the document: a project of many files
+/// that are not embedded has an empty document and a long list. The limit bounds
+/// the list as well.
+#[test]
+fn the_limit_bounds_the_list_of_the_files_as_well() {
+    let fixture = Fixture::new();
+    let root = fixture.served().join("images");
+    fs::create_dir(&root).unwrap();
+    for number in 0..300 {
+        fs::write(root.join(format!("image{number:03}.png")), [0u8, 1, 2]).unwrap();
+    }
+    let (mut client, _) = Client::start_with(&[&fixture.served()], &["--max-output", "1K"]);
+
+    for tool in ["concat", "plan"] {
+        let result = client.call(tool, json!({"root": "images", "tree": false}));
+        let (error, hint) = result.failed("output_too_large");
+        assert_eq!(error["limit"], 1024, "{tool}");
+        assert!(hint.is_some());
+        // The failure itself is small.
+        assert!(result.0.to_string().len() < 1024, "{}", result.0);
+    }
+    // Narrowed down, it is answered.
+    let result = client.call(
+        "concat",
+        json!({"root": "images", "tree": false, "include": ["image000.png"]}),
+    );
+    let (_, summary) = result.succeeded();
+    assert_eq!(summary["counts"]["skipped"], 1);
+    assert!(result.size() <= 1024);
+    // What a text weighs in tokens is a few numbers, whatever the limit.
+    let result = client.call("count_tokens", json!({"text": "x".repeat(4096)}));
+    result.succeeded();
     client.close();
 }
 
@@ -1053,81 +1190,58 @@ fn client_never_heard_of(id: u64, messages: &[Value]) -> bool {
         .all(|message| message.get("id") != Some(&json!(id)))
 }
 
-/// The same for a run that is in the middle of its document when the cancellation
-/// arrives. The run is held there by a file that does not answer: a FIFO, which is
-/// read once somebody writes to it. The client cancels the request, and when the
-/// server has taken note, lets the read go on: the run ends as cancelled, although
-/// there were files left to read.
+/// A FIFO holds whoever opens it until somebody writes to it, which here nobody
+/// does. The server opens none: not as a file of a project, not through a link,
+/// not by name, not as an ignore file. It names them and goes on. (The test would
+/// not end otherwise.)
 #[cfg(unix)]
 #[test]
-fn a_run_that_is_cancelled_in_the_middle_reads_no_further() {
+fn what_is_no_file_is_not_opened() {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::OpenOptionsExt;
 
     let fixture = Fixture::new();
-    let root = fixture.served().join("held");
-    fs::create_dir(&root).unwrap();
-    for number in 0..5 {
-        fs::write(root.join(format!("a{number}.txt")), "before\n").unwrap();
-    }
-    let fifo = root.join("m-held.txt");
-    let path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
-    // SAFETY: `path` is a string that ends with a NUL byte, and lives longer than
-    // the call.
-    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
-    for number in 0..200 {
-        fs::write(root.join(format!("z{number:03}.txt")), "after\n").unwrap();
-    }
+    let root = fixture.project();
+    let fifo = |path: PathBuf| {
+        let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` ends with a NUL byte and lives longer than the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o644) }, 0);
+    };
+    fifo(root.join("pipe.txt"));
+    fifo(root.join("docs/.gitignore"));
+    std::os::unix::fs::symlink("pipe.txt", root.join("to-pipe.txt")).unwrap();
     let mut client = fixture.client();
 
-    let id = client.send(
-        "tools/call",
-        json!({
-            "name": "concat",
-            "arguments": {"root": "held", "tree": false},
-            "_meta": {"progressToken": 7},
-        }),
-    );
-    // The run has begun its document when it reports its first file, and it does
-    // not get past the file that is held.
-    let first = client
-        .messages
-        .recv_timeout(PATIENCE)
-        .expect("the first file is reported");
-    assert_eq!(first["method"], "notifications/progress", "{first}");
-
-    client.notify("notifications/cancelled", json!({"requestId": id}));
-    // Messages are read in their order: when this one is answered, the
-    // cancellation has been taken note of. A moment for the run to be told.
-    client.request("ping", json!({}));
-    std::thread::sleep(Duration::from_millis(300));
-    // Somebody writes to the file (nothing), and the read that was held ends. The
-    // file is opened without waiting for a reader, so that a run that never got to
-    // it fails the test instead of holding it for good.
-    let waiting_since = std::time::Instant::now();
-    let writer = loop {
-        let opened = fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&fifo);
-        match opened {
-            Ok(writer) => break writer,
-            Err(error) if waiting_since.elapsed() > PATIENCE => {
-                panic!("the run is not reading the file that holds it: {error}")
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+    for (tool, arguments) in [
+        ("plan", json!({"root": "project"})),
+        ("concat", json!({"root": "project"})),
+        (
+            "concat",
+            json!({"root": "project", "content_contains": "main"}),
+        ),
+        (
+            "concat",
+            json!({"root": "project", "use_ignore_files": false}),
+        ),
+    ] {
+        let result = client.call(tool, arguments.clone());
+        let (texts, summary) = result.succeeded();
+        if arguments.get("content_contains").is_none() {
+            assert_eq!(
+                files_where(summary, |file| file["skipped"]["reason"] == "special_file"),
+                ["docs/.gitignore", "pipe.txt", "to-pipe.txt"],
+                "{arguments}"
+            );
         }
-    };
-    drop(writer);
-
+        assert!(!texts[0].contains("pipe.txt"), "{arguments}");
+    }
+    for file in ["pipe.txt", "to-pipe.txt"] {
+        let result = client.call("concat", json!({"root": "project", "files": [file]}));
+        result.failed("not_a_file");
+    }
     let ended = client.close();
     assert!(ended.status.success(), "{}", ended.stderr);
-    assert_eq!(
-        ended.stderr,
-        format!("cfc-mcp: concat (request {id}) was cancelled\n")
-    );
-    assert!(client_never_heard_of(id, &ended.unread));
+    assert_eq!(ended.stderr, "");
 }
 
 /// A client that goes away takes the server with it, also while a tool runs:
