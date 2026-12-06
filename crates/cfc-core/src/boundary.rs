@@ -132,12 +132,8 @@ impl Boundary {
             }
         }
         if let Some(circle) = walk.circle {
-            // Its links lead in a circle. One that has been inside leads nowhere;
-            // one that never was is as much outside as anything else out there.
-            return match walk.entered {
-                true => Place::Unreadable(circle),
-                false => Place::Outside,
-            };
+            // Its links lead in a circle inside the directories: it leads nowhere.
+            return Place::Unreadable(circle);
         }
         if !self.holds(&walk.resolved) {
             // It ends on the way to a directory, not in one.
@@ -220,10 +216,8 @@ struct Walk<'a> {
     /// The steps that are still to be taken.
     ahead: VecDeque<Step>,
     links: usize,
-    /// Whether the walk has been inside a directory of the boundary.
-    entered: bool,
-    /// Set when the walk has followed more links than a path has: it goes in a
-    /// circle.
+    /// Set when the walk has followed more links than a path has and the last of
+    /// them was inside a directory of the boundary: it goes in a circle there.
     circle: Option<io::Error>,
 }
 
@@ -237,7 +231,6 @@ impl<'a> Walk<'a> {
             unreadable: None,
             ahead: VecDeque::new(),
             links: 0,
-            entered: false,
             circle: None,
         };
         walk.restart(path).then_some(walk)
@@ -288,7 +281,6 @@ impl<'a> Walk<'a> {
                     self.missing += 1;
                     true
                 } else if self.boundary.holds(&self.resolved) {
-                    self.entered = true;
                     self.look_at(entry, true)
                 } else if self.boundary.leads_to_a_directory(&entry) {
                     // Not inside a directory yet, and written as the next step on
@@ -331,11 +323,18 @@ impl<'a> Walk<'a> {
         match link {
             Ok(target) => {
                 self.links += 1;
-                if self.links > MAX_LINKS {
-                    // In a circle that never left: the walk ends here.
+                // More links than a path has: a circle. If this link of it is inside
+                // a directory, the path leads nowhere, and may be said to. If it is
+                // not, the walk goes on to the next link that is, for a circle that
+                // passes through the directories; one that never does ends as what
+                // everything out there is, whether it is a circle or not there.
+                if self.links > MAX_LINKS && inside {
                     self.ahead.clear();
                     self.circle = Some(io::Error::other("too many links in a row"));
                     return true;
+                }
+                if self.links > 2 * MAX_LINKS {
+                    return false;
                 }
                 // What a link says is relative to the directory the link is in.
                 if target.has_root()
@@ -719,6 +718,23 @@ mod tests {
         }
         for path in ["to-nothing", "to-nothing/below", "itself", "itself/below"] {
             unreadable(boundary.locate(&named.join("allowed").join(path)));
+        }
+        // A circle through the directories, by way of a spelling from outside.
+        symlink(named.join("allowed/through"), allowed.join("through")).unwrap();
+        unreadable(boundary.locate(&named.join("allowed/through")));
+
+        // A circle beside the directories is what a name is that is not there:
+        // outside, however the path got to it.
+        symlink("circle", resolved.join("circle")).unwrap();
+        symlink(resolved.join("outside/far"), outside.join("far")).unwrap();
+        for way in ["", "allowed/..", "allowed/project/../.."] {
+            for name in ["circle", "outside/far", "not-there", "outside/not-there"] {
+                let path = named.join(way).join(name);
+                let place = boundary.locate(&path);
+                assert!(matches!(place, Place::Outside), "{way} {name}: {place:?}");
+                let below = boundary.locate(&path.join("below"));
+                assert!(matches!(below, Place::Outside), "{way} {name}: {below:?}");
+            }
         }
         for path in [
             "way-out",
