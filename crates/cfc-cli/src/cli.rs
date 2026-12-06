@@ -4,9 +4,9 @@
 //! laid out; every option becomes the option of [`RunOptions`] that it names, and
 //! those become a run of the facade.
 
-use cfc_cli::options::RunOptions;
-use cfc_cli::size::parse_size;
 use cfc_core::{Format, Header};
+use cfc_interface::options::RunOptions;
+use cfc_interface::size::parse_size;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use std::ffi::OsString;
 use std::path::PathBuf;

@@ -528,6 +528,7 @@ name = "cfc-cli"
 version = "0.5.0"
 dependencies = [
  "cfc-core",
+ "cfc-interface",
  "clap",
  "ctrlc",
  "insta",
@@ -563,11 +564,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cfc-interface"
+version = "0.5.0"
+dependencies = [
+ "cfc-core",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "cfc-mcp"
 version = "0.5.0"
 dependencies = [
- "cfc-cli",
  "cfc-core",
+ "cfc-interface",
  "clap",
  "dunce",
  "insta",

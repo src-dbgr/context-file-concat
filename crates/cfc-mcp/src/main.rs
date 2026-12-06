@@ -3,7 +3,7 @@
 //! It lets an AI agent use `cfc` through the Model Context Protocol, over standard
 //! input and output: plan a document, generate it, count tokens. Like `cfc` it is a
 //! front end of `cfc-core` and holds none of its logic; it answers in the words of
-//! `cfc` (the JSON and the kinds of failure of the library `cfc_cli`). It is
+//! `cfc` (the JSON and the kinds of failure of the library `cfc_interface`). It is
 //! described in docs/mcp.md.
 //!
 //! The modules, from the outside in: this file starts the server on its
@@ -23,7 +23,7 @@ mod roots;
 mod run;
 mod server;
 
-use cfc_cli::size::parse_size;
+use cfc_interface::size::parse_size;
 use clap::Parser;
 use rmcp::ServiceExt;
 use roots::AllowedRoots;

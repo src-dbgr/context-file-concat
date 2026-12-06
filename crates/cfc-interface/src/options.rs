@@ -1,9 +1,9 @@
 //! What a front end asks of a run: the project, the selection of its files and the
 //! shape of the document, and how that becomes a run of the facade.
 //!
-//! A front end reads these options from wherever its caller writes them (`cfc` from
-//! its arguments, the MCP server from the arguments of a tool call) and hands them
-//! on here. Nothing here decides what a file is, which files are taken or how a
+//! A front end reads these options from wherever its caller writes them (the
+//! arguments of a command line, the arguments of a tool call) and hands them on
+//! here. Nothing here decides what a file is, which files are taken or how a
 //! document is laid out: every option is handed to the method of [`Concat`] that it
 //! names, and what is not set keeps the default of the facade.
 

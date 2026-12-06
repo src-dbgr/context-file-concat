@@ -10,8 +10,8 @@
 //! A path that is refused is refused with the same answer whether it exists or
 //! not: the server tells nothing about what lies outside its roots.
 
-use cfc_cli::error::CliError;
 use cfc_core::{resolve_path, CoreError};
+use cfc_interface::error::Failure;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -91,14 +91,14 @@ impl AllowedRoots {
     /// of the roots, or the call is refused ([`CoreError::OutsideProject`], in the
     /// words of the core). A directory below a root that is not there is a failure
     /// to read it.
-    pub fn project(&self, root: Option<&str>) -> Result<PathBuf, CliError> {
+    pub fn project(&self, root: Option<&str>) -> Result<PathBuf, Failure> {
         let named = match root {
             Some(root) => self.first().join(root),
             None => self.first().to_path_buf(),
         };
         match self.locate(&named) {
             Place::Inside(canonical) => Ok(dunce::simplified(&canonical).to_path_buf()),
-            Place::Unreadable(error) => Err(CliError::reading(&named, &error)),
+            Place::Unreadable(error) => Err(Failure::reading(&named, &error)),
             Place::Outside => Err(outside(&named)),
         }
     }
@@ -112,7 +112,7 @@ impl AllowedRoots {
     /// A path stays as it was written if it is relative to the project. An absolute
     /// path is written with its directory as the file system resolves it, so that a
     /// file is one of the project however the way to the project was spelled.
-    pub fn files(&self, project: &Path, files: &[String]) -> Result<Vec<PathBuf>, CliError> {
+    pub fn files(&self, project: &Path, files: &[String]) -> Result<Vec<PathBuf>, Failure> {
         files
             .iter()
             .map(|file| {
@@ -156,7 +156,7 @@ impl AllowedRoots {
 
 /// The refusal of `path`, in the words of the core for a path that is not one of
 /// the project.
-fn outside(path: &Path) -> CliError {
+fn outside(path: &Path) -> Failure {
     CoreError::OutsideProject {
         path: path.to_path_buf(),
     }
@@ -181,7 +181,7 @@ fn in_its_directory(file: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cfc_cli::error::ErrorKind;
+    use cfc_interface::error::ErrorKind;
     use std::fs;
     use tempfile::TempDir;
 
@@ -221,7 +221,7 @@ mod tests {
     }
 
     #[track_caller]
-    fn refused(result: Result<impl std::fmt::Debug, CliError>, named: &Path) {
+    fn refused(result: Result<impl std::fmt::Debug, Failure>, named: &Path) {
         let error = result.unwrap_err();
         assert_eq!(error.kind, ErrorKind::OutsideProject, "{error:?}");
         // The path that was named, in the words of the core.

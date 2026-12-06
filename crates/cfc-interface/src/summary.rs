@@ -1,5 +1,5 @@
 //! A run and a plan in one sentence, for whoever reads the result without reading
-//! the JSON: a person in front of `cfc`, the model behind another front end.
+//! the JSON: a person at a terminal, the model behind a tool call.
 
 use crate::json::{format_name, ConcatCounts, PlanCounts, TOKEN_ENCODING};
 use cfc_core::{ConcatPlan, Report};

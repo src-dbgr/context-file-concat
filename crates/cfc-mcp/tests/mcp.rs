@@ -7,9 +7,9 @@
 //! with what the facade of the core, and the JSON of `cfc`, make of the same
 //! options.
 
-use cfc_cli::json::{ConcatOutput, PlanOutput, TokensOutput};
 use cfc_core::token_counter::count_tokens;
 use cfc_core::{CancellationToken, Concat, Format, Header};
+use cfc_interface::json::{ConcatOutput, PlanOutput, TokensOutput};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
