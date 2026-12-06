@@ -715,7 +715,7 @@ where
         // Before the entry is handed over: nobody opens what a scan that keeps to
         // its project leaves aside, not even to tell whether it is text.
         if let Some(project) = settings.project.as_ref().filter(|_| !item.is_directory) {
-            match project.entry(&item.path) {
+            match project.entry(&item.path, metadata.file_type()) {
                 Entry::Ordinary => {}
                 Entry::LinkOutOfProject => {
                     left_out.links_out_of_project.push(item);
@@ -2719,27 +2719,30 @@ mod tests {
         symlink(&root, &link).unwrap();
 
         let project = Project::at(&link);
-        assert_eq!(project.entry(&link.join("inside")), Entry::Ordinary);
+        assert_eq!(project.named_entry(&link.join("inside")), Entry::Ordinary);
         assert_eq!(
-            project.entry(&link.join("outside")),
+            project.named_entry(&link.join("outside")),
             Entry::LinkOutOfProject
         );
         // No link, nothing that leads anywhere.
-        assert_eq!(project.entry(&link.join("text")), Entry::Ordinary);
-        assert_eq!(project.entry(&link.join("missing")), Entry::Ordinary);
+        assert_eq!(project.named_entry(&link.join("text")), Entry::Ordinary);
+        assert_eq!(project.named_entry(&link.join("missing")), Entry::Ordinary);
         // A link that leads to nothing: where it would lead decides.
         symlink("not-there", root.join("broken")).unwrap();
         symlink("../not-there", root.join("broken-out")).unwrap();
-        assert_eq!(project.entry(&link.join("broken")), Entry::Ordinary);
+        assert_eq!(project.named_entry(&link.join("broken")), Entry::Ordinary);
         assert_eq!(
-            project.entry(&link.join("broken-out")),
+            project.named_entry(&link.join("broken-out")),
             Entry::LinkOutOfProject
         );
         // In a circle: nowhere, so not out of the project either.
         symlink("circle", root.join("circle")).unwrap();
-        assert_eq!(project.entry(&link.join("circle")), Entry::Ordinary);
+        assert_eq!(project.named_entry(&link.join("circle")), Entry::Ordinary);
         // A root that is not there has nothing inside it.
         let nowhere = Project::at(&temp_dir.path().join("missing"));
-        assert_eq!(nowhere.entry(&link.join("inside")), Entry::LinkOutOfProject);
+        assert_eq!(
+            nowhere.named_entry(&link.join("inside")),
+            Entry::LinkOutOfProject
+        );
     }
 }

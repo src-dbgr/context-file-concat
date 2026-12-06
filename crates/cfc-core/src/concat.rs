@@ -801,7 +801,7 @@ fn named_files_beside_the_listing(
             }
             continue;
         }
-        let entry = project.map_or(Entry::Ordinary, |project| project.entry(path));
+        let entry = project.map_or(Entry::Ordinary, |project| project.named_entry(path));
         if linked_directory_above(root, path).is_some() || entry == Entry::LinkOutOfProject {
             return Err(CoreError::OutsideProject { path: path.clone() });
         }
@@ -2847,5 +2847,51 @@ mod tests {
                 }
             );
         }
+    }
+
+    /// A project may be named in another case than the disk spells it, where the
+    /// file system does not tell the cases apart. It is the same project, with the
+    /// same links: the ones that stay inside are files of it, the ones that lead
+    /// out are left aside. (Where the cases are told apart, another case names
+    /// another directory, and there is nothing to test.)
+    #[cfg(unix)]
+    #[test]
+    fn a_project_that_is_named_in_another_case_keeps_its_links() {
+        let (dir, root) = project_with_links();
+        let shouted = dir.path().join("PROJECT");
+        if !shouted.exists() {
+            return;
+        }
+        let expected = concat(&root).keep_to_project(true).run().unwrap();
+        let reasons = |report: &Report| -> Vec<(String, Option<SkipReason>)> {
+            report
+                .files
+                .iter()
+                .map(|file| {
+                    let name = file.path.file_name().unwrap().to_string_lossy();
+                    (name.into_owned(), file.skipped.clone())
+                })
+                .collect()
+        };
+
+        let kept = concat(&shouted).keep_to_project(true).run().unwrap();
+        assert_eq!(reasons(&kept.report), reasons(&expected.report));
+        assert!(kept
+            .document
+            .contains("inside.txt\n===FILE-START===\nMain points\n"));
+        assert!(!kept.document.contains("not of this project"));
+
+        let named = concat(&shouted)
+            .keep_to_project(true)
+            .only_files(["inside.txt"])
+            .run()
+            .unwrap();
+        assert_eq!(named.report.embedded().count(), 1);
+        let refused = concat(&shouted)
+            .keep_to_project(true)
+            .only_files(["out.txt"])
+            .run()
+            .unwrap_err();
+        assert!(matches!(refused, CoreError::OutsideProject { .. }));
     }
 }

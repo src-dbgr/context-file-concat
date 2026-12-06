@@ -26,11 +26,13 @@ const MAX_LINKS: usize = 64;
 /// system beyond that step has been touched.
 ///
 /// What is looked at is what lies inside the directories, and, on the way from the
-/// root of the file system down to one of them, whether a name that is not the next
-/// one on that way is a link (the usual spelling of a directory may lead through
-/// one: `/tmp`, a home directory on another volume). A link is followed by what it
-/// says, under the same rule. Anything else that is not on the way is outside,
-/// whether it is there or not.
+/// root of the file system down to one of them, the one entry a name names that is
+/// not written as the next one on that way: it may be a link (the usual spelling
+/// of a directory may lead through one: `/tmp`, a home directory on another
+/// volume), which is followed by what it says under the same rule, or another
+/// name of the next entry on the way (in another case where the file system does
+/// not tell the cases apart, the short name Windows keeps for a long one), which is
+/// that entry. Anything else is outside, whether it is there or not.
 ///
 /// ```
 /// use cfc_core::{Boundary, Place};
@@ -71,7 +73,8 @@ struct Directory {
 #[non_exhaustive]
 pub enum Place {
     /// Inside one of the directories (or one of them): the path as the file system
-    /// resolves it, every link followed.
+    /// resolves it, every link followed and every name spelled as the file system
+    /// spells it.
     Inside(PathBuf),
     /// Inside one of the directories as far as it goes, and not to be resolved: a
     /// part of it is not there or cannot be looked at, or its links lead in a
@@ -128,11 +131,28 @@ impl Boundary {
                 return Place::Outside;
             }
         }
-        match walk.unreadable {
-            Some(error) => Place::Unreadable(error),
-            None if self.holds(&walk.resolved) => Place::Inside(walk.resolved),
+        if let Some(circle) = walk.circle {
+            // Its links lead in a circle. One that has been inside leads nowhere;
+            // one that never was is as much outside as anything else out there.
+            return match walk.entered {
+                true => Place::Unreadable(circle),
+                false => Place::Outside,
+            };
+        }
+        if !self.holds(&walk.resolved) {
             // It ends on the way to a directory, not in one.
-            None => Place::Outside,
+            return Place::Outside;
+        }
+        if let Some(error) = walk.unreadable {
+            return Place::Unreadable(error);
+        }
+        // Every part of it was found inside and is no link: what the file system
+        // makes of it now is the same path, with the names as they are on disk
+        // (which a path may write in another case, or in a short form).
+        match walk.resolved.canonicalize() {
+            Ok(spelled) if self.holds(&spelled) => Place::Inside(spelled),
+            Ok(_) => Place::Outside,
+            Err(error) => Place::Unreadable(error),
         }
     }
 
@@ -144,20 +164,12 @@ impl Boundary {
             .any(|directory| resolved.starts_with(&directory.resolved))
     }
 
-    /// The beginning of a directory that `resolved` followed by `name` is, in the
-    /// spelling of that directory: the next step on the way to it.
-    fn way_to_a_directory(&self, resolved: &Path, name: &OsStr) -> Option<PathBuf> {
-        let depth = resolved.components().count();
-        self.directories.iter().find_map(|directory| {
-            let mut components = directory.resolved.components();
-            let leads_there = components.by_ref().take(depth).eq(resolved.components());
-            match components.next() {
-                Some(Component::Normal(next)) if leads_there && same_name(next, name) => {
-                    Some(resolved.join(next))
-                }
-                _ => None,
-            }
-        })
+    /// `true` if `resolved`, a path without links, is on the way from the root of a
+    /// file system to one of the directories (or is one of them).
+    fn leads_to_a_directory(&self, resolved: &Path) -> bool {
+        self.directories
+            .iter()
+            .any(|directory| directory.resolved.starts_with(resolved))
     }
 
     /// The root of the file system a directory is on that `path` begins at, in the
@@ -208,6 +220,11 @@ struct Walk<'a> {
     /// The steps that are still to be taken.
     ahead: VecDeque<Step>,
     links: usize,
+    /// Whether the walk has been inside a directory of the boundary.
+    entered: bool,
+    /// Set when the walk has followed more links than a path has: it goes in a
+    /// circle.
+    circle: Option<io::Error>,
 }
 
 impl<'a> Walk<'a> {
@@ -220,6 +237,8 @@ impl<'a> Walk<'a> {
             unreadable: None,
             ahead: VecDeque::new(),
             links: 0,
+            entered: false,
+            circle: None,
         };
         walk.restart(path).then_some(walk)
     }
@@ -258,49 +277,64 @@ impl<'a> Walk<'a> {
                 }
                 self.is_on_the_way()
             }
-            Step::Name(name) if self.missing > 0 => {
-                // Below what is not there, there is nothing to look at.
-                self.resolved.push(name);
-                self.missing += 1;
-                true
-            }
-            Step::Name(name) if self.boundary.holds(&self.resolved) => self.look_at(&name, true),
-            // Not inside a directory yet: the way to one leads on, and that way is
-            // known without asking the file system.
-            Step::Name(name) => match self.boundary.way_to_a_directory(&self.resolved, &name) {
-                Some(next) => {
-                    self.resolved = next;
+            Step::Name(name) => {
+                let Some(entry) = entry_of(&self.resolved, &name) else {
+                    // No name of an entry: nothing a path inside is made of.
+                    return false;
+                };
+                if self.missing > 0 {
+                    // Below what is not there, there is nothing to look at.
+                    self.resolved = entry;
+                    self.missing += 1;
                     true
+                } else if self.boundary.holds(&self.resolved) {
+                    self.entered = true;
+                    self.look_at(entry, true)
+                } else if self.boundary.leads_to_a_directory(&entry) {
+                    // Not inside a directory yet, and written as the next step on
+                    // the way to one: known without asking the file system.
+                    self.resolved = entry;
+                    true
+                } else {
+                    self.look_at(entry, false)
                 }
-                // Beside the way only a link leads on, if it leads back.
-                None => self.look_at(&name, false),
-            },
+            }
         }
     }
 
-    /// Takes the step to `name`, an entry of the directory the walk is in, as the
-    /// file system has it: a link is followed by what it says. Anything else is the
-    /// next part of the path if the walk is `inside` a directory of the boundary,
-    /// and the step out of them if it is not. `false` if the step leads out.
-    fn look_at(&mut self, name: &OsStr, inside: bool) -> bool {
-        let entry = self.resolved.join(name);
+    /// Takes the step to `entry`, an entry of the directory the walk is in, as the
+    /// file system has it. A link is followed by what it says. Anything else is the
+    /// next part of the path if the walk is `inside` a directory of the boundary.
+    /// If it is not, the entry leads on only if it is the next step on the way to a
+    /// directory under another name. `false` if the step leads out.
+    fn look_at(&mut self, entry: PathBuf, inside: bool) -> bool {
         let link = match entry.symlink_metadata() {
             Ok(metadata) if metadata.file_type().is_symlink() => std::fs::read_link(&entry),
             Ok(_) if inside => {
                 self.resolved = entry;
                 return true;
             }
-            Ok(_) => return false,
+            // Beside the way as it is written. It is an entry of a directory that
+            // is no link, so the file system resolves it to itself, under the name
+            // it has on disk: the next step on the way, or not.
+            Ok(_) => {
+                return match entry.canonicalize() {
+                    Ok(spelled) if self.boundary.leads_to_a_directory(&spelled) => {
+                        self.resolved = spelled;
+                        true
+                    }
+                    _ => false,
+                };
+            }
             Err(error) => Err(error),
         };
         match link {
             Ok(target) => {
                 self.links += 1;
                 if self.links > MAX_LINKS {
-                    // In a circle that never left: it leads nowhere.
+                    // In a circle that never left: the walk ends here.
                     self.ahead.clear();
-                    self.unreadable
-                        .get_or_insert_with(|| io::Error::other("too many links in a row"));
+                    self.circle = Some(io::Error::other("too many links in a row"));
                     return true;
                 }
                 // What a link says is relative to the directory the link is in.
@@ -378,15 +412,38 @@ fn lower_case(name: &OsStr) -> String {
     name.to_string_lossy().to_lowercase()
 }
 
-/// `true` if `written` names the entry `name` of a directory on the way to a
-/// directory of a boundary. Windows does not tell upper case from lower case
-/// there; everywhere else a name is the name it is.
-fn same_name(name: &OsStr, written: &OsStr) -> bool {
-    if cfg!(windows) {
-        lower_case(name) == lower_case(written)
+/// The entry `name` of `directory`: the path of the directory followed by the
+/// name, and by nothing else. `None` if `name` is not the name of one entry.
+///
+/// A path is not made by joining here. Joining reads what it is handed as a path:
+/// a name such as `D:` or `\\server\share` would replace the directory on Windows,
+/// and one with `/` or `..` in it (which a path that begins with `\\?\` may hold as
+/// a name) would be taken apart and lead somewhere else.
+fn entry_of(directory: &Path, name: &OsStr) -> Option<PathBuf> {
+    let is_one_name = {
+        let mut components = Path::new(name).components();
+        matches!(components.next(), Some(Component::Normal(only)) if only == name)
+            && components.next().is_none()
+    };
+    let text = name.to_string_lossy();
+    let reserved = if cfg!(windows) {
+        text.contains(['/', '\\', ':'])
     } else {
-        name == written
+        text.contains('/')
+    };
+    if !is_one_name || reserved || text == "." || text == ".." {
+        return None;
     }
+    let mut entry = directory.as_os_str().to_os_string();
+    let ends_with_a_separator = directory
+        .as_os_str()
+        .to_string_lossy()
+        .ends_with(std::path::is_separator);
+    if !ends_with_a_separator {
+        entry.push(std::path::MAIN_SEPARATOR_STR);
+    }
+    entry.push(name);
+    Some(PathBuf::from(entry))
 }
 
 #[cfg(test)]
@@ -508,13 +565,16 @@ mod tests {
             "allowed/missing/../other",
         ] {
             let error = unreadable(boundary.locate(&named.join(path)));
-            assert!(
-                matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ),
-                "{path}: {error}"
-            );
+            // What a file system says about what is not there is its own to word.
+            if cfg!(unix) {
+                assert!(
+                    matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ),
+                    "{path}: {error}"
+                );
+            }
         }
         // Back from what is not there to what is: a path like any other.
         inside(boundary.locate(&named.join("allowed/missing/../project")));
@@ -525,7 +585,14 @@ mod tests {
     #[test]
     fn a_path_that_leaves_the_directories_is_outside() {
         let (_dir, named, resolved, boundary) = fixture();
-        for base in [&named, &resolved] {
+        // (On Windows the resolved spelling begins with `\\?\`, and a path that is
+        // joined to one is taken apart by the join: `..` is gone before the boundary
+        // sees it. There the paths are made of the named spelling only.)
+        let bases = match cfg!(windows) {
+            true => vec![&named],
+            false => vec![&named, &resolved],
+        };
+        for base in bases {
             for path in [
                 "",
                 "outside",
@@ -559,6 +626,62 @@ mod tests {
             boundary.locate(&top.join("no-such-entry-at-the-top/..")),
             Place::Outside
         ));
+    }
+
+    /// A name is one entry of a directory and nothing else: what would be read as
+    /// a path of its own is no name.
+    #[test]
+    fn a_name_is_added_to_a_directory_and_never_replaces_it() {
+        let directory = Path::new("some").join("directory");
+        let entry = |name: &str| entry_of(&directory, OsStr::new(name));
+        assert_eq!(entry("file.txt"), Some(directory.join("file.txt")));
+        assert_eq!(entry("with space"), Some(directory.join("with space")));
+        for name in ["", ".", "..", "a/b", "/", "/etc"] {
+            assert_eq!(entry(name), None, "{name:?}");
+        }
+        if cfg!(windows) {
+            for name in ["D:", "D:x", "a\\b", "\\\\server\\share", "file:stream"] {
+                assert_eq!(entry(name), None, "{name:?}");
+            }
+        }
+        // After a directory that ends with a separator (the root of a file system).
+        let top = Path::new(std::path::MAIN_SEPARATOR_STR);
+        assert_eq!(entry_of(top, OsStr::new("x")), Some(top.join("x")));
+    }
+
+    /// A directory may be spelled in another case where the file system does not
+    /// tell the cases apart. What is inside is answered in the spelling of the
+    /// disk, whichever way it was asked; where the cases are told apart, another
+    /// case is another name, and nothing that is there.
+    #[test]
+    fn a_path_in_another_case_is_spelled_as_the_disk_spells_it() {
+        let (_dir, named, resolved, boundary) = fixture();
+        let main = resolved
+            .join("allowed")
+            .join("project")
+            .join("src")
+            .join("main.rs");
+        let tells_cases_apart = !named.join("ALLOWED").exists();
+        // Above the directory, the directory itself, and below it.
+        for path in [
+            "ALLOWED/project/src/main.rs",
+            "allowed/PROJECT/SRC/Main.rs",
+            "Allowed/Project/Src/MAIN.RS",
+        ] {
+            let place = boundary.locate(&named.join(path));
+            match tells_cases_apart {
+                false => assert_eq!(inside(place), main, "{path}"),
+                true => assert!(
+                    matches!(place, Place::Outside | Place::Unreadable(_)),
+                    "{path}: {place:?}"
+                ),
+            }
+        }
+        // Beside the way, another case is no way in.
+        let place = boundary.locate(&named.join("OUTSIDE/secret.txt"));
+        assert!(matches!(place, Place::Outside), "{place:?}");
+        let place = boundary.locate(&named.join("ALLOWED-NOT"));
+        assert!(matches!(place, Place::Outside), "{place:?}");
     }
 
     #[cfg(unix)]
