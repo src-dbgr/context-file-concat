@@ -18,7 +18,7 @@ use crate::cancellation::Cancellation;
 use crate::file_detection::{self, has_binary_extension};
 use crate::format::{Part, Summary};
 use crate::read_ahead::{read_ahead, Limits, Probed, Source};
-use crate::tree_generator::shown_name;
+use crate::tree_generator::shown_name_len;
 use crate::{
     CancellationToken, CoreError, FileItem, Format, Header, TreeGenerator, DEFAULT_MAX_FILE_SIZE,
 };
@@ -918,7 +918,7 @@ impl FileHandler {
                     let name = item
                         .path
                         .file_name()
-                        .map_or(0, |name| shown_name(name).len() as u64);
+                        .map_or(0, |name| shown_name_len(name) as u64);
                     (item.depth as u64).saturating_mul(6) + 16 + name
                 })
                 .fold(overhead.tree, u64::saturating_add)

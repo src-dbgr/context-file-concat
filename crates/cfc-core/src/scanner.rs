@@ -158,9 +158,8 @@ impl ScanRequest {
     ///
     /// A path is relative to the project root, or absolute. It has to be one of the
     /// project by the rule of [`directory_level`](Self::directory_level), or the
-    /// request is refused. A
-    /// path that names the project root itself asks for all of it: the request is
-    /// then that of [`project`](Self::project).
+    /// request is refused. A path that names the project root itself asks for all
+    /// of it: the request is then that of [`project`](Self::project).
     pub fn entries<P: Into<PathBuf>>(
         project_root: impl Into<PathBuf>,
         paths: impl IntoIterator<Item = P>,
@@ -900,10 +899,10 @@ impl DirectoryScanner {
     /// of the project, not about the project itself: the directory a scan is asked
     /// for is scanned, also where the repository ignores it.
     ///
-    /// With `false` only the patterns the scanner was created
-    /// with hide anything: the scan lists what is on disk, the content of build
-    /// directories included. What a version control system keeps for itself
-    /// (`.git`) is not listed either way: see [`DirectoryScanner`].
+    /// With `false` only the patterns the scanner was created with hide anything:
+    /// the scan lists what is on disk, the content of build directories included.
+    /// What a version control system keeps for itself (`.git`) is not listed
+    /// either way: see [`DirectoryScanner`].
     pub fn with_ignore_files(mut self, respect: bool) -> Self {
         self.respect_ignore_files = respect;
         self
