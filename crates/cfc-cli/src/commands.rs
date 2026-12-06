@@ -71,20 +71,27 @@ pub fn concat(args: &ConcatArgs, context: &Context) -> Result<(), CliError> {
 
     let mut run = run_of(&args.project, context)?;
     // A document that is written into the project is no part of the project: not
-    // the one of the run before under its name, and not the one that is being
-    // written beside it.
-    if let Some(Destination::File { file, .. }) = &destination {
-        run = run.exclude_files(std::iter::once(file.target()).chain(file.temporary()));
+    // the one of the run before (under the name of the file, or under the name of a
+    // link that was given for it), and not what is being written beside it, by this
+    // run or by another one.
+    if let Some(Destination::File { file, path }) = &destination {
+        run = run
+            .exclude_files([file.target(), path.as_path()])
+            .exclude_files(file.temporaries_beside());
     }
     let plan = run.plan()?;
 
     let warnings: Vec<Warning> = match &destination {
-        Some(Destination::File { file, path }) => plan
-            .excluded()
-            .iter()
-            .filter(|excluded| excluded.file_name() == file.target().file_name())
-            .map(|_| Warning::output_in_project(path))
-            .collect(),
+        // Said once, if a document of an earlier run was there to leave out; a
+        // temporary file is nothing its caller would have expected in a document.
+        Some(Destination::File { file, path })
+            if plan
+                .excluded()
+                .iter()
+                .any(|excluded| !file.is_temporary(excluded)) =>
+        {
+            vec![Warning::output_in_project(path)]
+        }
         _ => Vec::new(),
     };
     for warning in &warnings {
