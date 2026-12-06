@@ -1,9 +1,12 @@
-//! The command line: what `cfc` accepts, and how that becomes a run of the facade.
+//! The command line: what `cfc` accepts, and how that becomes the options of a run.
 //!
 //! Nothing here decides what a file is, which files are taken or how a document is
-//! laid out; every option is handed to the method of [`Concat`] that it names.
+//! laid out; every option becomes the option of [`RunOptions`] that it names, and
+//! those become a run of the facade.
 
-use cfc_core::{CancellationToken, Concat, Format, Header};
+use cfc_cli::options::RunOptions;
+use cfc_cli::size::parse_size;
+use cfc_core::{Format, Header};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -296,50 +299,47 @@ impl ProjectArgs {
         self.files_from.as_ref().filter(|path| !is_dash(path))
     }
 
-    /// The run of the facade these arguments describe, cancelled through `cancel`.
-    /// `listed_files` is what `--files-from` named (`None` without the option):
-    /// reading it is for the caller, as it may be standard input.
-    pub fn to_concat(
-        &self,
-        listed_files: Option<Vec<PathBuf>>,
-        cancel: &CancellationToken,
-    ) -> Concat<'static> {
-        let mut concat = Concat::new(&self.root)
-            .ignore(&self.ignore)
-            .ignore_files(!self.no_ignore_files)
-            .include(&self.include)
-            .extensions(&self.ext)
-            .name_contains(self.name.clone().unwrap_or_default())
-            .content_contains(self.grep.clone().unwrap_or_default())
-            .case_sensitive(self.case_sensitive)
-            .binary_markers(self.binary_markers)
-            .tree(!self.no_tree)
-            .tree_ignore(&self.tree_ignore)
-            .prune_empty_directories(self.prune_empty_dirs)
-            .relative_paths(!self.absolute)
-            .format(self.format)
-            .cancel_with(cancel.clone());
+    /// The run these arguments describe. `listed_files` is what `--files-from`
+    /// named (`None` without the option): reading it is for the caller, as it may
+    /// be standard input.
+    pub fn run_options(&self, listed_files: Option<Vec<PathBuf>>) -> RunOptions {
         // No file named: all of them are candidates, which is not "none of them".
         // A list that names none is a list: none of them is a candidate.
-        if !self.file.is_empty() {
-            concat = concat.only_files(&self.file);
+        let files = match (self.file.is_empty(), listed_files) {
+            (true, None) => None,
+            (_, listed) => Some(
+                self.file
+                    .iter()
+                    .cloned()
+                    .chain(listed.unwrap_or_default())
+                    .collect(),
+            ),
+        };
+        let header = match (&self.timestamp, self.no_header) {
+            (_, true) => Header::None,
+            (Some(timestamp), false) => Header::Timestamp(timestamp.clone()),
+            (None, false) => Header::default(),
+        };
+        RunOptions {
+            format: self.format,
+            ignore: self.ignore.clone(),
+            ignore_files: !self.no_ignore_files,
+            include: self.include.clone(),
+            files,
+            extensions: self.ext.clone(),
+            name_contains: self.name.clone(),
+            content_contains: self.grep.clone(),
+            case_sensitive: self.case_sensitive,
+            max_file_size: self.max_file_size,
+            binary_markers: self.binary_markers,
+            tree: !self.no_tree,
+            tree_ignore: self.tree_ignore.clone(),
+            prune_empty_dirs: self.prune_empty_dirs,
+            relative_paths: !self.absolute,
+            header,
+            max_output: self.max_output,
+            ..RunOptions::new(&self.root)
         }
-        if let Some(listed_files) = listed_files {
-            concat = concat.only_files(listed_files);
-        }
-        if self.no_header {
-            concat = concat.header(Header::None);
-        } else if let Some(timestamp) = &self.timestamp {
-            concat = concat.header(Header::Timestamp(timestamp.clone()));
-        }
-        // What is not given keeps the default of the facade.
-        if let Some(bytes) = self.max_file_size {
-            concat = concat.max_file_size(bytes);
-        }
-        if let Some(bytes) = self.max_output {
-            concat = concat.max_output_size(bytes);
-        }
-        concat
     }
 }
 
@@ -347,28 +347,6 @@ impl ProjectArgs {
 fn parse_format(text: &str) -> Result<Format, String> {
     text.parse::<Format>()
         .map_err(|unknown| unknown.to_string())
-}
-
-/// A number of bytes: digits, optionally followed by `K`, `M` or `G` (powers of
-/// 1024; `KB`, `KiB` and lower case are read as well).
-fn parse_size(text: &str) -> Result<u64, String> {
-    let digits_end = text
-        .find(|character: char| !character.is_ascii_digit())
-        .unwrap_or(text.len());
-    let (digits, unit) = text.split_at(digits_end);
-    let number: u64 = digits
-        .parse()
-        .map_err(|_| "expected a number of bytes, as 1048576 or 1M".to_string())?;
-    let factor: u64 = match unit.trim().to_ascii_lowercase().as_str() {
-        "" | "b" => 1,
-        "k" | "kb" | "kib" => 1 << 10,
-        "m" | "mb" | "mib" => 1 << 20,
-        "g" | "gb" | "gib" => 1 << 30,
-        _ => return Err(format!("unknown unit `{unit}`, expected K, M or G")),
-    };
-    number
-        .checked_mul(factor)
-        .ok_or_else(|| "that is more bytes than can be counted".to_string())
 }
 
 #[cfg(test)]
@@ -530,18 +508,88 @@ mod tests {
         assert!(parse_format("pdf").unwrap_err().contains("plain"));
     }
 
+    /// What the arguments say and what the options of a run say are the same
+    /// thing, where the command line writes it the other way round as well.
     #[test]
-    fn sizes_are_bytes_with_an_optional_unit() {
-        assert_eq!(parse_size("0"), Ok(0));
-        assert_eq!(parse_size("1500"), Ok(1500));
-        assert_eq!(parse_size("64k"), Ok(64 * 1024));
-        assert_eq!(parse_size("64KiB"), Ok(64 * 1024));
-        assert_eq!(parse_size("20M"), Ok(20 * 1024 * 1024));
-        assert_eq!(parse_size("2gb"), Ok(2 << 30));
-        assert_eq!(parse_size("7B"), Ok(7));
-        for refused in ["", "k", "-1", "1.5M", "12 parsecs", "99999999999G"] {
-            assert!(parse_size(refused).is_err(), "{refused:?}");
-        }
+    fn the_arguments_become_the_options_of_a_run() {
+        let project = |args: &[&str]| match parse(args).unwrap().0 {
+            Command::Concat(concat) => concat.project,
+            _ => panic!("{args:?} is concat"),
+        };
+        let plain = project(&["p"]).run_options(None);
+        assert_eq!(plain, RunOptions::new("p"));
+        assert_eq!(plain.header, Header::Now);
+
+        let options = project(&[
+            "p",
+            "--format",
+            "xml",
+            "--ignore",
+            "*.log",
+            "--no-ignore-files",
+            "--include",
+            "src/",
+            "--file",
+            "a.txt",
+            "--ext",
+            "rs",
+            "--name",
+            "main",
+            "--grep",
+            "fn",
+            "--case-sensitive",
+            "--max-file-size",
+            "1K",
+            "--binary-markers",
+            "--no-tree",
+            "--tree-ignore",
+            "docs/",
+            "--prune-empty-dirs",
+            "--absolute",
+            "--timestamp",
+            "then",
+            "--max-output",
+            "2M",
+        ])
+        .run_options(Some(vec![PathBuf::from("b.txt")]));
+        assert_eq!(
+            options,
+            RunOptions {
+                format: Format::Xml,
+                ignore: vec!["*.log".to_string()],
+                ignore_files: false,
+                links_out_of_project: true,
+                include: vec!["src/".to_string()],
+                files: Some(vec![PathBuf::from("a.txt"), PathBuf::from("b.txt")]),
+                extensions: vec!["rs".to_string()],
+                name_contains: Some("main".to_string()),
+                content_contains: Some("fn".to_string()),
+                case_sensitive: true,
+                max_file_size: Some(1024),
+                binary_markers: true,
+                tree: false,
+                tree_ignore: vec!["docs/".to_string()],
+                prune_empty_dirs: true,
+                relative_paths: false,
+                header: Header::Timestamp("then".to_string()),
+                max_output: Some(2 << 20),
+                ..RunOptions::new("p")
+            }
+        );
+
+        assert_eq!(
+            project(&["p", "--no-header"]).run_options(None).header,
+            Header::None
+        );
+        // A list that names no file is a list.
+        assert_eq!(
+            project(&["p"]).run_options(Some(Vec::new())).files,
+            Some(Vec::new())
+        );
+        assert_eq!(
+            project(&["p", "--file", "a"]).run_options(None).files,
+            Some(vec![PathBuf::from("a")])
+        );
     }
 
     #[test]

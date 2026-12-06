@@ -9,10 +9,8 @@ use crate::diagnostics::Diagnostics;
 use crate::files_from;
 use crate::output::OutputFile;
 use cfc_cli::error::{CliError, ErrorKind};
-use cfc_cli::json::{
-    file_entries, format_name, shown_path, ConcatCounts, ConcatOutput, PlanCounts, PlanOutput,
-    Tokens, TokensOutput, VersionOutput, Warning, SCHEMA_VERSION, TOKEN_ENCODING,
-};
+use cfc_cli::json::{ConcatOutput, PlanOutput, TokensOutput, VersionOutput, Warning};
+use cfc_cli::summary;
 use cfc_core::token_counter::{count_tokens, TokenCountingWriter};
 use cfc_core::{CancellationToken, Concat, ConcatPlan, CoreError, Report};
 use serde::Serialize;
@@ -45,7 +43,8 @@ fn run_of(project: &ProjectArgs, context: &Context) -> Result<Concat<'static>, C
     };
     let diagnostics = context.diagnostics;
     Ok(project
-        .to_concat(listed_files, &context.cancel)
+        .run_options(listed_files)
+        .to_concat(&context.cancel)
         .on_progress(move |progress| diagnostics.progress(progress)))
 }
 
@@ -109,33 +108,16 @@ pub fn concat(args: &ConcatArgs, context: &Context) -> Result<(), CliError> {
         document,
         output,
     } = generated;
-    let counts = ConcatCounts {
-        embedded: report.embedded().count(),
-        skipped: report.skipped().count(),
-    };
     if context.json {
-        return write_json(&ConcatOutput {
-            schema_version: SCHEMA_VERSION,
-            command: "concat",
-            root: shown_path(&report.root),
-            format: format_name(report.format),
-            output: output.as_deref().map(shown_path),
-            bytes: report.bytes,
-            tokens: tokens.map(Tokens::new),
-            counts,
-            files: file_entries(&report.root, &report.files),
-            warnings,
-            document: document.as_deref(),
-        });
+        return write_json(
+            &ConcatOutput::new(&report, tokens)
+                .written_to(output.as_deref())
+                .with_warnings(warnings)
+                .with_document(document.as_deref()),
+        );
     }
     context.diagnostics.tell(|| {
-        let mut summary = format!(
-            "{} files embedded, {} skipped, {} bytes",
-            counts.embedded, counts.skipped, report.bytes
-        );
-        if let Some(tokens) = tokens {
-            summary += &format!(", {tokens} tokens ({TOKEN_ENCODING})");
-        }
+        let mut summary = summary::of_run(&report, tokens);
         if let Some(output) = &output {
             summary += &format!(", written to {}", output.display());
         }
@@ -292,22 +274,8 @@ impl Write for Destination {
 pub fn plan(args: &PlanArgs, context: &Context) -> Result<(), CliError> {
     let plan = run_of(&args.project, context)?.plan()?;
     let files = plan.expected_files()?;
-    let counts = PlanCounts {
-        selected: plan.files().len(),
-        left_out: plan.left_out().len(),
-    };
-    let format = format_name(plan.request().format);
     if context.json {
-        return write_json(&PlanOutput {
-            schema_version: SCHEMA_VERSION,
-            command: "plan",
-            root: shown_path(plan.root()),
-            format,
-            estimated_bytes: plan.estimated_size(),
-            total_bytes: plan.selected_bytes(),
-            counts,
-            files: file_entries(plan.root(), &files),
-        });
+        return write_json(&PlanOutput::new(&plan, &files));
     }
 
     // The files of the document on standard output, one per line, for a pipe to
@@ -329,15 +297,7 @@ pub fn plan(args: &PlanArgs, context: &Context) -> Result<(), CliError> {
             format!("left out ({reason}): {}", file.display_path)
         });
     }
-    context.diagnostics.tell(|| {
-        format!(
-            "{} files selected ({} bytes), {} left out, about {} bytes ({format})",
-            counts.selected,
-            plan.selected_bytes(),
-            counts.left_out,
-            plan.estimated_size()
-        )
-    });
+    context.diagnostics.tell(|| summary::of_plan(&plan));
     Ok(())
 }
 
@@ -374,13 +334,11 @@ pub fn tokens(args: &TokensArgs, context: &Context) -> Result<(), CliError> {
     })?;
 
     if context.json {
-        return write_json(&TokensOutput {
-            schema_version: SCHEMA_VERSION,
-            command: "tokens",
-            input: input.map(|path| shown_path(path)),
-            bytes: counted.bytes,
-            tokens: Tokens::new(counted.tokens),
-        });
+        return write_json(&TokensOutput::new(
+            input.map(PathBuf::as_path),
+            counted.bytes,
+            counted.tokens,
+        ));
     }
     // The number alone, for `$(cfc tokens file)`.
     let mut stdout = io::stdout().lock();
