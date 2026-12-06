@@ -59,7 +59,9 @@ pub enum CoreError {
         path: PathBuf,
     },
 
-    /// A path that was to be a file is a directory.
+    /// A path that was to be a file of a project is neither a file nor a
+    /// directory: a FIFO, a socket, a device (for a run that keeps to its project,
+    /// which opens no such thing).
     #[error("Not a file: {}", .path.display())]
     NotAFile {
         /// The path that was refused.

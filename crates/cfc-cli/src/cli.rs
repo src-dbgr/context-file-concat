@@ -221,12 +221,13 @@ pub struct ProjectArgs {
     #[arg(long, value_name = "PATTERN", help_heading = "Selection")]
     pub include: Vec<String>,
 
-    /// Embed only this file (a path of the project, relative to ROOT)
+    /// Embed only this file, or the files below this directory (a path of the
+    /// project, relative to ROOT)
     #[arg(long, value_name = "PATH", help_heading = "Selection")]
     pub file: Vec<PathBuf>,
 
-    /// Embed only the files this file names, one path per line (`-`: standard
-    /// input); adds to --file. Paths as --file takes them
+    /// Embed only the files and directories this file names, one path per line
+    /// (`-`: standard input); adds to --file. Paths as --file takes them
     #[arg(long, value_name = "FILE", help_heading = "Selection")]
     pub files_from: Option<PathBuf>,
 

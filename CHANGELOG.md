@@ -8,6 +8,7 @@
 
 ### Added
 
+- **Directories where files are named.** `cfc --file` and `--files-from`, `Concat::only_files` and the `files` of the MCP tools take directories beside files, so a caller names the folders and files it wants in one run instead of planning the whole project and filtering by prefix. A named directory stands for the files the scan lists below it: the ignore files and patterns apply in it (naming `src` does not embed `src/target`), and the other filters apply to what it selects. A named file is still embedded even if the scan does not list it. A named directory the scan does not list (hidden by an ignore file or a pattern, inside a hidden directory, or `.git`) stands for no file: it is not walked on the word of the caller, the run does not fail, and the result names it with the new `skipped.reason` `ignored` (`SkipReason::Ignored`). `cfc version --json` announces the ability as `directories_in_files`. Naming a directory failed the run before (`not_a_file`, exit code 2); that kind is now only reported for what is neither a file nor a directory, by a run that keeps to its project.
 - `ScanRequest::entries(root, paths)`: a scan of named files and directories of a project. It lists what a scan of the whole project lists of them and below them (the same items, by the same ignore rules, anchored at the root) and visits nothing else but the directories that lead to them, so its cost is that of what is named, not that of the project.
 
 ### Fixed

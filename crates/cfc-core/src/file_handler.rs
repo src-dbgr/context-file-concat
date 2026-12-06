@@ -78,11 +78,19 @@ pub enum SkipReason {
     /// link out of the project it is not listed by such a scan and has no block in
     /// the document; the reason is for the [`Report`](crate::Report) of a run.
     SpecialFile,
+    /// The entry is a directory that was named for a run
+    /// ([`Concat::only_files`](crate::Concat::only_files)) and that the scan does
+    /// not list: an ignore file or a pattern hides it or a directory above it, or
+    /// it is what a version control system keeps for itself. A named directory
+    /// stands for the files the scan lists below it, so this one stands for none
+    /// and has no block in the document; the reason is for the
+    /// [`Report`](crate::Report) of a run.
+    Ignored,
 }
 
 impl SkipReason {
     /// The name of the reason: `binary`, `too_large`, `unreadable`, `directory`,
-    /// `link_out_of_project` or `special_file`.
+    /// `link_out_of_project`, `special_file` or `ignored`.
     /// It is what the format [`Xml`](Format::Xml) writes and what the feature
     /// `serde` writes.
     pub fn name(&self) -> &'static str {
@@ -93,6 +101,7 @@ impl SkipReason {
             SkipReason::Directory => "directory",
             SkipReason::LinkOutOfProject => "link_out_of_project",
             SkipReason::SpecialFile => "special_file",
+            SkipReason::Ignored => "ignored",
         }
     }
 
@@ -112,6 +121,8 @@ impl SkipReason {
             // Never shown either: such a link has no block.
             SkipReason::LinkOutOfProject => "[LINK OUT OF PROJECT - CONTENT SKIPPED]".to_string(),
             SkipReason::SpecialFile => "[NOT A FILE - CONTENT SKIPPED]".to_string(),
+            // Nor this: a directory has no block.
+            SkipReason::Ignored => "[IGNORED DIRECTORY - NO CONTENT]".to_string(),
         }
     }
 }

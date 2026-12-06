@@ -13,7 +13,8 @@ expression: "serde_json::to_string_pretty(&result).unwrap()"
   "features": [
     "files_from",
     "progress",
-    "include_document"
+    "include_document",
+    "directories_in_files"
   ],
   "formats": [
     "plain",
