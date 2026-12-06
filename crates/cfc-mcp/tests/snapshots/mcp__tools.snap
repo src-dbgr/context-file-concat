@@ -1,0 +1,326 @@
+---
+source: crates/cfc-mcp/tests/mcp.rs
+expression: "portable(&listed[\"tools\"], &fixture.base)"
+---
+[
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "Concatenate files into a document"
+    },
+    "description": "Concatenates the text files of a project directory into one document for a language model and returns it: the directory tree of the project, then every selected file under its path. The second text block of the result is a JSON summary of the run: the files in the document, the files left out and why, its size, and its token count if `count_tokens` is set. Respects .gitignore, leaves out binary files. Fails with the error kind `output_too_large` if the document would be larger than the output limit of the server (or `max_output_bytes`): call `plan` with the same arguments first to see the size and to narrow the selection. Read-only: the document is returned, nothing is written to disk.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "absolute_paths": {
+          "default": false,
+          "description": "Whether the files are headed by their full paths instead of paths\nthat begin with the name of the project directory.",
+          "type": "boolean"
+        },
+        "binary_markers": {
+          "default": false,
+          "description": "Whether a binary file gets a block with a marker in the document\ninstead of being left out of it.",
+          "type": "boolean"
+        },
+        "case_sensitive": {
+          "default": false,
+          "description": "Whether `name_contains` and `content_contains` tell upper case from\nlower case.",
+          "type": "boolean"
+        },
+        "content_contains": {
+          "default": null,
+          "description": "Take only files whose content contains this text (plain text, not a\nregular expression). This reads the files.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "count_tokens": {
+          "default": false,
+          "description": "Whether the tokens of the document are counted (cl100k_base) and\nreported in the summary of the run.",
+          "type": "boolean"
+        },
+        "extensions": {
+          "default": [],
+          "description": "Take only files with one of these extensions, written `rs` or `.rs`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "files": {
+          "default": null,
+          "description": "Take only these files: paths relative to `root` with `/` between the\nnames (the `relative_path` of a plan), or absolute paths below\n`root`. A file named here is taken even if an ignore rule hides it;\nthe other filters still apply. Default: every file is a candidate.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "format": {
+          "default": "plain",
+          "description": "The layout of the document: `plain` (the default: each file under a\nline with its path), `markdown` (a heading and a fenced code block\nper file) or `xml` (a `<file path=\"...\">` element per file).",
+          "enum": [
+            "plain",
+            "markdown",
+            "xml"
+          ],
+          "type": "string"
+        },
+        "header": {
+          "default": false,
+          "description": "Whether the document begins with a line that names the time it was\ngenerated at. Off by default, so that the same project gives the same\ndocument.",
+          "type": "boolean"
+        },
+        "ignore": {
+          "default": [],
+          "description": "Leave out what these patterns match (gitignore syntax), on top of the\nproject's .gitignore files: such entries are neither embedded nor\nshown in the directory tree. Example: `[\"target/\", \"*.lock\"]`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "include": {
+          "default": [],
+          "description": "Take only files these patterns match. gitignore syntax, anchored at\nthe root: `src/` (everything below src), `*.rs`, `/docs/*.md`,\n`!*_test.rs` (takes back what another pattern took). Default: every\nfile is a candidate.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "max_file_size": {
+          "default": null,
+          "description": "Leave out files larger than this many bytes. Default: 20 MiB.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_output_bytes": {
+          "default": null,
+          "description": "Refuse to generate a document larger than this many bytes (error kind\n`output_too_large`). The limit of the server, which the server\ninstructions name, is the default and the most that can be asked for.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name_contains": {
+          "default": null,
+          "description": "Take only files whose name contains this text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prune_empty_dirs": {
+          "default": false,
+          "description": "Whether directories without files are left out of the directory tree.",
+          "type": "boolean"
+        },
+        "root": {
+          "default": null,
+          "description": "The project directory: an absolute path, or one relative to the\nfirst directory the server serves. It has to lie inside one of the\ndirectories the server serves (the server instructions name them).\nDefault: the first of them.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tree": {
+          "default": true,
+          "description": "Whether the document begins with the directory tree of the project\n(of all of it, not only of the selected files).",
+          "type": "boolean"
+        },
+        "tree_ignore": {
+          "default": [],
+          "description": "Hide what these patterns match (gitignore syntax) from the directory\ntree, and from the tree only: a file they match is still embedded.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "use_ignore_files": {
+          "default": true,
+          "description": "Whether .gitignore and .ignore files decide what is listed. With\n`false` everything on disk is, build directories and the content of\n`.git` included.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "name": "concat"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "Count tokens"
+    },
+    "description": "Counts the tokens of a text in the cl100k_base encoding (the tokenizer of GPT-4 and GPT-3.5; for other models the count is an estimate). To count the tokens of a document of `concat`, set `count_tokens` there instead of passing the document here. Read-only.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "description": "The text whose tokens are counted.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "name": "count_tokens"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "Plan a document"
+    },
+    "description": "Lists what a `concat` call with the same arguments would do, without generating the document: every file of the project directory that passes the filters (path, size, whether it would be in the document, and if not why: binary, too_large, link_out_of_project), and the size the document would have (`estimated_bytes`). Respects .gitignore. Reads no file content unless `content_contains` is set. Call this first: check `estimated_bytes` against the output limit of the server, and narrow the selection (include, extensions, ignore, files) until the document is as small as you need it. Read-only.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "absolute_paths": {
+          "default": false,
+          "description": "Whether the files are headed by their full paths instead of paths\nthat begin with the name of the project directory.",
+          "type": "boolean"
+        },
+        "binary_markers": {
+          "default": false,
+          "description": "Whether a binary file gets a block with a marker in the document\ninstead of being left out of it.",
+          "type": "boolean"
+        },
+        "case_sensitive": {
+          "default": false,
+          "description": "Whether `name_contains` and `content_contains` tell upper case from\nlower case.",
+          "type": "boolean"
+        },
+        "content_contains": {
+          "default": null,
+          "description": "Take only files whose content contains this text (plain text, not a\nregular expression). This reads the files.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "extensions": {
+          "default": [],
+          "description": "Take only files with one of these extensions, written `rs` or `.rs`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "files": {
+          "default": null,
+          "description": "Take only these files: paths relative to `root` with `/` between the\nnames (the `relative_path` of a plan), or absolute paths below\n`root`. A file named here is taken even if an ignore rule hides it;\nthe other filters still apply. Default: every file is a candidate.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "format": {
+          "default": "plain",
+          "description": "The layout of the document: `plain` (the default: each file under a\nline with its path), `markdown` (a heading and a fenced code block\nper file) or `xml` (a `<file path=\"...\">` element per file).",
+          "enum": [
+            "plain",
+            "markdown",
+            "xml"
+          ],
+          "type": "string"
+        },
+        "header": {
+          "default": false,
+          "description": "Whether the document begins with a line that names the time it was\ngenerated at. Off by default, so that the same project gives the same\ndocument.",
+          "type": "boolean"
+        },
+        "ignore": {
+          "default": [],
+          "description": "Leave out what these patterns match (gitignore syntax), on top of the\nproject's .gitignore files: such entries are neither embedded nor\nshown in the directory tree. Example: `[\"target/\", \"*.lock\"]`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "include": {
+          "default": [],
+          "description": "Take only files these patterns match. gitignore syntax, anchored at\nthe root: `src/` (everything below src), `*.rs`, `/docs/*.md`,\n`!*_test.rs` (takes back what another pattern took). Default: every\nfile is a candidate.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "max_file_size": {
+          "default": null,
+          "description": "Leave out files larger than this many bytes. Default: 20 MiB.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name_contains": {
+          "default": null,
+          "description": "Take only files whose name contains this text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prune_empty_dirs": {
+          "default": false,
+          "description": "Whether directories without files are left out of the directory tree.",
+          "type": "boolean"
+        },
+        "root": {
+          "default": null,
+          "description": "The project directory: an absolute path, or one relative to the\nfirst directory the server serves. It has to lie inside one of the\ndirectories the server serves (the server instructions name them).\nDefault: the first of them.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tree": {
+          "default": true,
+          "description": "Whether the document begins with the directory tree of the project\n(of all of it, not only of the selected files).",
+          "type": "boolean"
+        },
+        "tree_ignore": {
+          "default": [],
+          "description": "Hide what these patterns match (gitignore syntax) from the directory\ntree, and from the tree only: a file they match is still embedded.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "use_ignore_files": {
+          "default": true,
+          "description": "Whether .gitignore and .ignore files decide what is listed. With\n`false` everything on disk is, build directories and the content of\n`.git` included.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "name": "plan"
+  }
+]
