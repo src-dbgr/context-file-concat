@@ -11,6 +11,11 @@
 //! ignore rule is a preference of the project and can be switched off, this is what
 //! a project is not.
 //!
+//! A link that leads there is the same content under another name: no scan lists
+//! it either, and the scan names it ([`ScanListing::links_into_vcs_metadata`]).
+//!
+//! [`ScanListing::links_into_vcs_metadata`]: crate::ScanListing::links_into_vcs_metadata
+//!
 //! A scan is what nobody named. A file in there that a caller names is read like
 //! any file a scan does not list, unless the run keeps to its project
 //! ([`confinement`](crate::confinement)): its names are written by a program,
@@ -92,6 +97,20 @@ pub fn lies_in_vcs_metadata(path: &Path) -> bool {
             .ancestors()
             .find_map(|existing| existing.canonicalize().ok())
             .is_some_and(|resolved| lies_in_metadata(&resolved))
+}
+
+/// `true` if the link at `link`, an entry of the project that the file system
+/// resolves to `resolved_root`, leads into what a version control system keeps
+/// for itself: the same content as the entries no scan lists, under another name
+/// (`notes.txt -> .git/config`).
+///
+/// The link is resolved by the file system, wherever it leads. What it leads to
+/// is judged by its names below the project if it lies there (the project may be
+/// a directory of such metadata itself, for a scan that was asked for one), and
+/// by all of its names otherwise. A link that leads nowhere leads to no metadata.
+pub(crate) fn link_leads_into_metadata(link: &Path, resolved_root: &Path) -> bool {
+    link.canonicalize()
+        .is_ok_and(|target| lies_in_metadata(target.strip_prefix(resolved_root).unwrap_or(&target)))
 }
 
 /// The entry that makes a directory the root of a Git repository.

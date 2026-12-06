@@ -51,9 +51,10 @@ pub struct ScanListing {
     /// been opened.
     pub special_files: Vec<FileItem>,
     /// The links that are not among the items because they lead to what a version
-    /// control system keeps for itself inside the project (`.git/config` under
-    /// another name), in the order of the walk: nothing, unless the scan keeps to
-    /// its project. What they lead to has not been looked at.
+    /// control system keeps for itself (`.git/config` under another name), in the
+    /// order of the walk. No scan lists such a link, as none lists what it leads
+    /// to. What they lead to has not been opened (`is_binary` is `false`, the size
+    /// is that of the link).
     pub links_into_vcs_metadata: Vec<FileItem>,
 }
 
@@ -308,7 +309,9 @@ pub(crate) fn linked_directory_above(project_root: &Path, path: &Path) -> Option
 ///
 /// The entries a version control system keeps its own data under (`.git`, be it a
 /// directory or the file of a worktree or a submodule, `.hg`, `.svn`, `.jj`, at
-/// any depth) and what lies below them are not listed. They are not part of a
+/// any depth) and what lies below them are not listed, and neither is a symbolic
+/// link that leads to one of them (`notes.txt -> .git/config`: the same content
+/// under another name; [`ScanListing::links_into_vcs_metadata`] names it). They are not part of a
 /// project but its history, and they can hold what must not leave the machine
 /// (`.git/config` names the remotes, with the credentials somebody wrote into
 /// their addresses). This is no ignore rule and cannot be switched off: it holds
@@ -596,6 +599,11 @@ struct WalkSettings<'a> {
     max_file_size: u64,
     /// The project the scan keeps to; `None` if it lists whatever is there.
     project: Option<Project>,
+    /// The project directory of a scan that does not keep to its project, to tell
+    /// which of its links lead into the metadata of a version control system (a
+    /// scan that keeps to its project is told by `project`). `None`: no link is
+    /// looked at.
+    links_judged_below: Option<&'a Path>,
     cancellation: Cancellation<'a>,
     /// The minimum time between two progress reports.
     progress_throttle: Duration,
@@ -764,6 +772,8 @@ where
     F: FnMut(ScanProgress),
 {
     let mut left_out = LeftOut::default();
+    // The project directory as the file system resolves it, once a link asks.
+    let mut resolved_root: Option<PathBuf> = None;
     let mut files_scanned = 0;
     let mut last_update = Instant::now();
 
@@ -860,6 +870,18 @@ where
                     continue;
                 }
             }
+        } else if let Some(root) = settings
+            .links_judged_below
+            .filter(|_| metadata.file_type().is_symlink())
+        {
+            // A link to what no scan lists is not listed either, by any scan. (Few
+            // entries are links: the others are not looked at for this.)
+            let resolved_root = resolved_root
+                .get_or_insert_with(|| root.canonicalize().unwrap_or_else(|_| root.into()));
+            if vcs::link_leads_into_metadata(&item.path, resolved_root) {
+                left_out.links_into_vcs_metadata.push(item);
+                continue;
+            }
         }
 
         lock(open_batch).push(ListedEntry { item, kind });
@@ -878,8 +900,7 @@ struct LeftOut {
     links_out_of_project: Vec<FileItem>,
     /// What is neither a file nor a directory, where the scan keeps to its project.
     special_files: Vec<FileItem>,
-    /// Links to metadata of a version control system, where the scan keeps to its
-    /// project.
+    /// Links to metadata of a version control system.
     links_into_vcs_metadata: Vec<FileItem>,
 }
 
@@ -943,10 +964,6 @@ impl DirectoryScanner {
     /// - An entry that is neither a file nor a directory (a FIFO, a socket, a
     ///   device, or a link to one) is not listed and not opened; the result names
     ///   it ([`ScanListing::special_files`]).
-    /// - A link that leads to what a version control system keeps for itself
-    ///   inside the project (`.git/config` under another name) is not listed and
-    ///   not opened; the result names it
-    ///   ([`ScanListing::links_into_vcs_metadata`]).
     /// - Of the ignore files only the `.gitignore` and `.ignore` files inside the
     ///   project are read, and none of them through a link that leads out of it.
     ///   The global gitignore of the user and `.git/info/exclude` are not, and
@@ -1133,6 +1150,7 @@ impl DirectoryScanner {
             start_depth: request.start_depth,
             only: request.only.clone(),
             max_file_size: self.max_file_size,
+            links_judged_below: project.is_none().then_some(request.project_root()),
             project,
             cancellation: Cancellation::requested_by(cancel),
             progress_throttle: self.progress_throttle,
@@ -1220,6 +1238,7 @@ mod tests {
             only: None,
             max_file_size,
             project: None,
+            links_judged_below: None,
             cancellation: Cancellation::requested_by(&cancel),
             progress_throttle,
             batch_limits: BATCH_LIMITS,
@@ -2452,6 +2471,7 @@ mod tests {
             only: None,
             max_file_size: DEFAULT_MAX_FILE_SIZE,
             project: None,
+            links_judged_below: None,
             cancellation: Cancellation::requested_by(cancel),
             progress_throttle: PROGRESS_UPDATE_THROTTLE,
             batch_limits,
