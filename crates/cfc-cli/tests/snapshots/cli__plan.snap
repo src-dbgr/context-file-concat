@@ -1,0 +1,55 @@
+---
+source: crates/cfc-cli/tests/cli.rs
+expression: "portable(&result, dir.path())"
+---
+{
+  "command": "plan",
+  "counts": {
+    "left_out": 1,
+    "selected": 5
+  },
+  "estimated_bytes": 1082,
+  "files": [
+    {
+      "display_path": "project/.gitignore",
+      "in_document": true,
+      "path": "[TMP]/project/.gitignore",
+      "skipped": null
+    },
+    {
+      "display_path": "project/docs/guide.md",
+      "in_document": true,
+      "path": "[TMP]/project/docs/guide.md",
+      "skipped": null
+    },
+    {
+      "display_path": "project/logo.png",
+      "in_document": false,
+      "path": "[TMP]/project/logo.png",
+      "skipped": {
+        "reason": "binary"
+      }
+    },
+    {
+      "display_path": "project/notes.txt",
+      "in_document": true,
+      "path": "[TMP]/project/notes.txt",
+      "skipped": null
+    },
+    {
+      "display_path": "project/src/lib.rs",
+      "in_document": true,
+      "path": "[TMP]/project/src/lib.rs",
+      "skipped": null
+    },
+    {
+      "display_path": "project/src/main.rs",
+      "in_document": true,
+      "path": "[TMP]/project/src/main.rs",
+      "skipped": null
+    }
+  ],
+  "format": "xml",
+  "root": "[TMP]/project",
+  "schema_version": 1
+}
