@@ -750,6 +750,68 @@ fn every_served_directory_is_served() {
         .failed("outside_project");
 }
 
+/// A project below the root of its repository is seen as git sees it: the ignore
+/// files of the directories above it decide, as far as the server serves them.
+/// Above what it serves the server reads nothing, and so tells nothing.
+#[test]
+fn the_ignore_files_above_a_project_are_read_inside_the_served_directories() {
+    let fixture = Fixture::new();
+    let repo = fixture.served().join("repo");
+    let backend = repo.join("backend");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(&backend).unwrap();
+    fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(repo.join(".gitignore"), ".env\n*.pem\n").unwrap();
+    fs::write(backend.join(".env"), "TOKEN=hunter2\n").unwrap();
+    fs::write(backend.join("server.pem"), "a key\n").unwrap();
+    fs::write(backend.join("app.rs"), "fn app() {}\n").unwrap();
+
+    // The repository is served: its rules hide what they hide for git.
+    let mut client = fixture.client();
+    for root in [json!("repo/backend"), json!(backend)] {
+        let result = client.call("concat", json!({"root": root}));
+        let (texts, summary) = result.succeeded();
+        assert_eq!(embedded(summary), ["app.rs"]);
+        assert!(!texts[0].contains("hunter2") && !texts[0].contains(".env"));
+    }
+    let result = client.call("plan", json!({"root": "repo"}));
+    assert_eq!(
+        embedded(result.succeeded().1),
+        [".gitignore", "backend/app.rs"]
+    );
+    // Switched off with the other ignore files, and a file that is named is taken.
+    let result = client.call(
+        "plan",
+        json!({"root": "repo/backend", "use_ignore_files": false}),
+    );
+    assert_eq!(
+        embedded(result.succeeded().1),
+        [".env", "app.rs", "server.pem"]
+    );
+    let result = client.call("plan", json!({"root": "repo/backend", "files": [".env"]}));
+    assert_eq!(embedded(result.succeeded().1), [".env"]);
+    client.close();
+
+    // Only the project is served: what lies above it is not read, whatever it
+    // says and whether it is there.
+    let mut client = Client::start(&[&backend]);
+    let listed = |client: &mut Client| {
+        let result = client.call("plan", json!({}));
+        let files: Vec<String> = embedded(result.succeeded().1)
+            .into_iter()
+            .map(String::from)
+            .collect();
+        files
+    };
+    let unruled = listed(&mut client);
+    assert_eq!(unruled, [".env", "app.rs", "server.pem"]);
+    fs::write(repo.join(".gitignore"), "app.rs\n").unwrap();
+    assert_eq!(listed(&mut client), unruled);
+    fs::remove_file(repo.join(".gitignore")).unwrap();
+    fs::remove_dir_all(repo.join(".git")).unwrap();
+    assert_eq!(listed(&mut client), unruled);
+}
+
 /// The files a call names are files of its project: no path leads out of it.
 #[test]
 fn a_named_file_outside_the_project_is_refused() {

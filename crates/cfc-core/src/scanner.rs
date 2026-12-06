@@ -1,8 +1,10 @@
 //! Provides the functionality for recursively scanning directories.
 
+use crate::boundary::Boundary;
 use crate::cancellation::Cancellation;
-use crate::confinement::{Entry, IgnoreFiles, Project};
+use crate::confinement::{Entry, Project};
 use crate::file_detection::is_text_file;
+use crate::ignore_files::IgnoreFiles;
 use crate::vcs;
 use crate::{CancellationToken, CoreError, FileItem, IgnoreRules, DEFAULT_MAX_FILE_SIZE};
 use std::collections::{BTreeMap, HashSet};
@@ -221,6 +223,9 @@ pub struct DirectoryScanner {
     respect_ignore_files: bool,
     /// Whether the scan keeps to its project (see [`crate::confinement`]).
     keep_to_project: bool,
+    /// Where a scan that keeps to its project may read the ignore files of the
+    /// directories above the project.
+    parent_ignore_files_within: Option<Boundary>,
     /// Files larger than this many bytes are not listed.
     max_file_size: u64,
     /// The minimum time between two progress reports.
@@ -768,6 +773,7 @@ impl DirectoryScanner {
             ignore_patterns,
             respect_ignore_files: true,
             keep_to_project: false,
+            parent_ignore_files_within: None,
             max_file_size: DEFAULT_MAX_FILE_SIZE,
             progress_throttle: PROGRESS_UPDATE_THROTTLE,
             batch_limits: BATCH_LIMITS,
@@ -776,7 +782,20 @@ impl DirectoryScanner {
 
     /// Whether the scan respects ignore files: the `.gitignore` and `.ignore` files
     /// of the project, `.git/info/exclude` and the global gitignore of the user.
-    /// `true` by default. With `false` only the patterns the scanner was created
+    /// `true` by default.
+    ///
+    /// The ignore files of a project are those git reads for it. Where the project
+    /// is a directory below the root of a Git repository (the nearest directory
+    /// above it that has a `.git` entry), these are also the `.gitignore` and
+    /// `.ignore` files of the directories above it up to that root, and the
+    /// `.git/info/exclude` of the repository: `.env` in the `.gitignore` of a
+    /// repository hides `backend/.env` in a scan of `backend` as well. No file
+    /// above the repository is a rule of the project, and a project in no
+    /// repository has no rules above it. The files above decide about the entries
+    /// of the project, not about the project itself: the directory a scan is asked
+    /// for is scanned, also where the repository ignores it.
+    ///
+    /// With `false` only the patterns the scanner was created
     /// with hide anything: the scan lists what is on disk, the content of build
     /// directories included. What a version control system keeps for itself
     /// (`.git`) is not listed either way: see [`DirectoryScanner`].
@@ -808,13 +827,41 @@ impl DirectoryScanner {
     ///   it ([`ScanListing::special_files`]).
     /// - Of the ignore files only the `.gitignore` and `.ignore` files inside the
     ///   project are read, and none of them through a link that leads out of it.
-    ///   The global gitignore of the user and `.git/info/exclude` are not.
+    ///   The global gitignore of the user and `.git/info/exclude` are not, and
+    ///   neither are the ignore files of the directories above the project, unless
+    ///   the caller says where the scan may read them
+    ///   ([`with_parent_ignore_files_within`](Self::with_parent_ignore_files_within)).
     ///
     /// This is for a caller that reads a project on behalf of somebody who must not
     /// read anything else. It says what is so when the scan passes an entry: it is
     /// no protection against a project that is changed while it is read.
     pub fn with_keep_to_project(mut self, keep: bool) -> Self {
         self.keep_to_project = keep;
+        self
+    }
+
+    /// Where a scan that keeps to its project
+    /// ([`with_keep_to_project`](Self::with_keep_to_project)) may read the ignore
+    /// files of the directories above the project: inside the directories of
+    /// `readable`, and nowhere else. Not set, such a scan reads no ignore file
+    /// above its project. A scan that does not keep to its project reads them as
+    /// git does and is not told anything by this.
+    ///
+    /// This is for a caller that serves a set of directories and scans projects
+    /// inside them: a project below the root of its repository is then listed as
+    /// git sees it, as far as the repository lies inside what is served. The
+    /// `.gitignore` and `.ignore` files of the directories above the project are
+    /// read, going up, as long as the directory lies inside `readable` and up to
+    /// the root of the repository (a directory with a `.git` entry); each of them
+    /// only if it is a regular file inside `readable`, or a link to one.
+    ///
+    /// Nothing outside `readable` is looked at, not even to learn whether a
+    /// repository begins there: what a scan lists must not depend on what lies out
+    /// there. So where the root of the repository is not inside `readable`, the
+    /// files of every directory between the project and the edge of `readable`
+    /// decide; those above the edge do not, whatever git would make of them.
+    pub fn with_parent_ignore_files_within(mut self, readable: Boundary) -> Self {
+        self.parent_ignore_files_within = Some(readable);
         self
     }
 
@@ -916,18 +963,26 @@ impl DirectoryScanner {
         let project = self
             .keep_to_project
             .then(|| Project::at(request.project_root()));
-        // The walk reads the ignore files itself, wherever they are and whatever
-        // they are. A scan that keeps to its project reads them here instead, the
-        // ones it may read ([`IgnoreFiles`]), and applies them in the filter below.
+        // The walk reads the ignore files of the project itself, wherever they are
+        // and whatever they are; those above the project are read here. A scan
+        // that keeps to its project reads all of them here, the ones it may read.
+        // Either way they are applied in the filter below ([`IgnoreFiles`]).
         let read_by_the_walk = self.respect_ignore_files && project.is_none();
-        let ignore_files = project
-            .clone()
-            .filter(|_| self.respect_ignore_files)
-            .map(|project| IgnoreFiles::of(request.project_root(), project));
+        let ignore_files = match (&project, self.respect_ignore_files) {
+            (_, false) => None,
+            (None, true) => IgnoreFiles::above_the_walk(request.project_root()),
+            (Some(project), true) => Some(IgnoreFiles::of_project(
+                request.project_root(),
+                project.clone(),
+                self.parent_ignore_files_within.as_ref(),
+            )),
+        };
 
         walker_builder
             .max_depth(request.max_depth_from_project_root())
             .hidden(false)
+            // The files above the project are read here: the walk would not stop
+            // at the repository ([`IgnoreFiles`]).
             .parents(false)
             .ignore(read_by_the_walk)
             .git_global(read_by_the_walk)

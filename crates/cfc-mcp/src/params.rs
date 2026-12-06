@@ -89,7 +89,10 @@ macro_rules! selection_params {
             #[serde(default)]
             pub case_sensitive: bool,
 
-            /// Whether .gitignore and .ignore files decide what is listed. With
+            /// Whether .gitignore and .ignore files decide what is listed: those
+            /// of the project and, where it lies below the root of its git
+            /// repository, those of the directories above it (as far as the server
+            /// serves them). With
             /// `false` everything on disk is, build directories included. The
             /// content of `.git` is never listed.
             #[serde(default = "on")]
@@ -149,7 +152,8 @@ macro_rules! selection_params {
             /// The run these arguments describe, with the paths among them resolved
             /// and checked against the directories the server serves (`roots`). A
             /// run of this server keeps to its project: it reads no link that leads
-            /// out of it.
+            /// out of it. The ignore files above the project it reads where the
+            /// server may read: inside the roots.
             pub fn run_options(&self, roots: &AllowedRoots) -> Result<RunOptions, Failure> {
                 let root = roots.project(self.root.as_deref())?;
                 let files = match &self.files {
@@ -161,6 +165,7 @@ macro_rules! selection_params {
                     ignore: self.ignore.clone(),
                     ignore_files: self.use_ignore_files,
                     keep_to_project: true,
+                    parent_ignore_files_within: Some(roots.boundary().clone()),
                     include: self.include.clone(),
                     files,
                     extensions: self.extensions.clone(),
@@ -314,14 +319,16 @@ mod tests {
     }
 
     /// A call that names nothing is a run over the first root with the defaults
-    /// of the facade, apart from what a server does differently: no header, and no
-    /// link out of the project.
+    /// of the facade, apart from what a server does differently: no header, no
+    /// link out of the project, and the ignore files above the project read where
+    /// the server serves.
     #[test]
     fn a_call_without_arguments_is_a_run_with_the_defaults() {
         let (_dir, base, roots) = served();
         let plan: PlanParams = from_value(json!({})).unwrap();
         let expected = RunOptions {
             keep_to_project: true,
+            parent_ignore_files_within: Some(roots.boundary().clone()),
             header: Header::None,
             ..RunOptions::new(base.join("allowed"))
         };
@@ -359,6 +366,7 @@ mod tests {
             ignore: vec!["*.log".to_string()],
             ignore_files: false,
             keep_to_project: true,
+            parent_ignore_files_within: Some(roots.boundary().clone()),
             include: vec!["src/".to_string()],
             files: Some(vec![PathBuf::from("src/main.rs")]),
             extensions: vec!["rs".to_string()],

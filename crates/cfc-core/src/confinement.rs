@@ -19,17 +19,16 @@
 //!   can hold a reader for as long as it likes, or forever.
 //! - **No rules from outside.** Of the ignore files only the `.gitignore` and
 //!   `.ignore` files inside the project are read, and none of them through a link
-//!   that leads out of it ([`IgnoreFiles`]).
+//!   that leads out of it
+//!   ([`IgnoreFiles`](crate::ignore_files::IgnoreFiles)). Those of the directories
+//!   above the project are read only as far as the caller says the run may read
+//!   there, by the same rule.
 //!
 //! Everything here says what is so when it is asked. It is no protection against a
 //! project that is changed while it is read.
 
 use crate::boundary::{Boundary, Place};
-use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use ignore::Match;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 /// What an entry of a project is to a run that keeps to its project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,133 +100,30 @@ impl Project {
         }
     }
 
-    /// The regular file inside the project that `path` is or leads to, if it is or
-    /// leads to one: what may be opened in its place.
-    fn file(&self, path: &Path) -> Option<PathBuf> {
-        // Most directories have no ignore file, and most ignore files are files.
-        let file_type = path.symlink_metadata().ok()?.file_type();
-        if file_type.is_file() {
-            return Some(path.to_path_buf());
-        }
-        if !file_type.is_symlink() {
-            return None;
-        }
-        match self.where_it_leads(path) {
-            Place::Inside(file) => file
-                .symlink_metadata()
-                .is_ok_and(|metadata| metadata.is_file())
-                .then_some(file),
-            _ => None,
-        }
+    /// The directory of the project, as a boundary: what lies inside it.
+    pub(crate) fn boundary(&self) -> &Boundary {
+        &self.boundary
     }
 }
 
-/// The ignore files of a project, as a run reads them that keeps to its project:
-/// the `.gitignore` and `.ignore` files of its directories, each of them only if it
-/// is a regular file inside the project (or a link to one).
-///
-/// The rules and the way they add up are those of the walk that reads the ignore
-/// files otherwise (the `ignore` crate): a file decides about what lies below its
-/// directory, the file of a deeper directory before the one of a directory above
-/// it, `.ignore` before `.gitignore`, and a pattern that takes back (`!`) before
-/// what it takes back. What is not read here is everything from outside the
-/// project: the global gitignore of the user, `.git/info/exclude` (which a
-/// worktree keeps elsewhere), and an ignore file that is a link out of the project.
-///
-/// The files of a directory are read when the first entry of the directory is
-/// asked about, and kept.
-#[derive(Debug)]
-pub(crate) struct IgnoreFiles {
-    project: Project,
-    root: PathBuf,
-    directories: Mutex<HashMap<PathBuf, Arc<Rules>>>,
-}
-
-/// The rules of the ignore files of one directory, and those of the directory
-/// above it.
-#[derive(Debug)]
-struct Rules {
-    ignore: Gitignore,
-    gitignore: Gitignore,
-    above: Option<Arc<Rules>>,
-}
-
-impl IgnoreFiles {
-    /// The ignore files of the project at `root`.
-    pub(crate) fn of(root: &Path, project: Project) -> Self {
-        Self {
-            project,
-            root: root.to_path_buf(),
-            directories: Mutex::new(HashMap::new()),
-        }
+/// The regular file inside `boundary` that `path` is or leads to, if it is or leads
+/// to one: what a reader that must not leave the boundary may open in its place.
+/// `path` is a path whose directory lies inside the boundary.
+pub(crate) fn regular_file_within(boundary: &Boundary, path: &Path) -> Option<PathBuf> {
+    // Most directories have no ignore file, and most ignore files are files.
+    let file_type = path.symlink_metadata().ok()?.file_type();
+    if file_type.is_file() {
+        return Some(path.to_path_buf());
     }
-
-    /// `true` if the ignore files hide the entry at `path`, a path below the root.
-    /// The walk is top-down, so the directories above the entry are not hidden.
-    pub(crate) fn ignore(&self, path: &Path, is_dir: bool) -> bool {
-        let Some(directory) = path
-            .parent()
-            .filter(|parent| parent.starts_with(&self.root))
-        else {
-            return false;
-        };
-        let rules = self.rules_of(directory);
-        let (mut by_ignore, mut by_gitignore) = (Match::None, Match::None);
-        let mut level = Some(&rules);
-        while let Some(rules) = level {
-            if by_ignore.is_none() {
-                by_ignore = rules.ignore.matched(path, is_dir).map(|_| ());
-            }
-            if by_gitignore.is_none() {
-                by_gitignore = rules.gitignore.matched(path, is_dir).map(|_| ());
-            }
-            level = rules.above.as_ref();
-        }
-        by_ignore.or(by_gitignore).is_ignore()
+    if !file_type.is_symlink() {
+        return None;
     }
-
-    /// The rules of `directory`, a directory of the project.
-    fn rules_of(&self, directory: &Path) -> Arc<Rules> {
-        let mut directories = self
-            .directories
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.rules_in(&mut directories, directory)
-    }
-
-    fn rules_in(
-        &self,
-        directories: &mut HashMap<PathBuf, Arc<Rules>>,
-        directory: &Path,
-    ) -> Arc<Rules> {
-        if let Some(rules) = directories.get(directory) {
-            return Arc::clone(rules);
-        }
-        let above = directory
-            .parent()
-            .filter(|_| directory != self.root)
-            .filter(|parent| parent.starts_with(&self.root))
-            .map(|parent| self.rules_in(directories, parent));
-        let rules = Arc::new(Rules {
-            ignore: self.read(directory, ".ignore"),
-            gitignore: self.read(directory, ".gitignore"),
-            above,
-        });
-        directories.insert(directory.to_path_buf(), Arc::clone(&rules));
-        rules
-    }
-
-    /// The rules of the ignore file `name` of `directory`; none if there is no such
-    /// file, or none that a run may read which keeps to its project.
-    fn read(&self, directory: &Path, name: &str) -> Gitignore {
-        let Some(file) = self.project.file(&directory.join(name)) else {
-            return Gitignore::empty();
-        };
-        let mut builder = GitignoreBuilder::new(directory);
-        // A line that is no pattern is no rule, as for the walk that reads the
-        // files otherwise.
-        let _ = builder.add(file);
-        builder.build().unwrap_or_else(|_| Gitignore::empty())
+    match boundary.locate(&std::path::absolute(path).ok()?) {
+        Place::Inside(file) => file
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_file())
+            .then_some(file),
+        _ => None,
     }
 }
 

@@ -29,6 +29,7 @@
 //! not tell the cases apart `.GIT` is the same directory, and git treats it so.
 
 use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
 /// The names an entry has that is metadata of a version control system.
 const METADATA_NAMES: [&str; 4] = [".git", ".hg", ".svn", ".jj"];
@@ -39,6 +40,25 @@ pub(crate) fn is_metadata(name: &OsStr) -> bool {
     METADATA_NAMES
         .iter()
         .any(|metadata| name.eq_ignore_ascii_case(metadata))
+}
+
+/// The entry that makes a directory the root of a Git repository.
+const GIT: &str = ".git";
+
+/// `true` if `directory` is the root of a Git repository (of its working tree):
+/// it has a `.git` entry, be it the directory of a repository or the file a
+/// worktree or a submodule has in its place. This is where the ignore files of a
+/// repository begin ([`ignore_files`](crate::ignore_files)).
+///
+/// Only Git is asked about: the ignore files a scan reads are those of Git.
+pub(crate) fn has_repository(directory: &Path) -> bool {
+    directory.join(GIT).symlink_metadata().is_ok()
+}
+
+/// Where the repository at `repository` keeps the ignore rules that are not part
+/// of the project (`.git/info/exclude`), if its `.git` is a directory.
+pub(crate) fn exclude_file(repository: &Path) -> PathBuf {
+    repository.join(GIT).join("info").join("exclude")
 }
 
 #[cfg(test)]

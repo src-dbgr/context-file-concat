@@ -51,6 +51,14 @@ impl AllowedRoots {
         self.boundary.directories().map(dunce::simplified)
     }
 
+    /// The roots as the boundary they are: what the server may read, for a run
+    /// that is to be told so ([`RunOptions::parent_ignore_files_within`]).
+    ///
+    /// [`RunOptions::parent_ignore_files_within`]: cfc_interface::options::RunOptions::parent_ignore_files_within
+    pub fn boundary(&self) -> &Boundary {
+        &self.boundary
+    }
+
     /// The first root.
     fn first(&self) -> &Path {
         self.paths().next().expect("a server has a root to serve")
