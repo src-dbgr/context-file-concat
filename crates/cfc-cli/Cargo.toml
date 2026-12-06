@@ -11,6 +11,13 @@ homepage.workspace = true
 readme = "README.md"
 publish = false
 
+# The machine interface as a library: the types of the JSON and the mapping of the
+# core's errors to kinds and exit codes, for other front ends of the core (an MCP
+# server) to answer in the same words.
+[lib]
+name = "cfc_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "cfc"
 path = "src/main.rs"
@@ -22,8 +29,10 @@ path = "src/main.rs"
 [dependencies]
 cfc-core.workspace = true
 clap = { workspace = true, features = ["derive"] }
-# Ctrl-C cancels the run instead of killing the process (src/main.rs).
-ctrlc.workspace = true
+# Ctrl-C cancels the run instead of killing the process (src/main.rs); with
+# `termination` SIGTERM and SIGHUP do the same, so that a tool that stops its child
+# (which sends SIGTERM) leaves no temporary file behind.
+ctrlc = { workspace = true, features = ["termination"] }
 serde.workspace = true
 serde_json.workspace = true
 

@@ -21,10 +21,12 @@ use std::path::PathBuf;
         the tokens of a text.",
     override_usage = "cfc [concat] <ROOT> [OPTIONS]\n       \
         cfc plan <ROOT> [OPTIONS]\n       \
-        cfc tokens [FILE]",
+        cfc tokens [FILE]\n       \
+        cfc version",
     after_help = "`cfc <ROOT>` is `cfc concat <ROOT>`; its options: cfc concat --help.\n\
         Exit codes: 0 success, 1 failure at run time, 2 invalid arguments, \
-        3 the document would exceed --max-output, 130 interrupted.\n\
+        3 the document would exceed --max-output, 130 interrupted, \
+        141 standard output was closed.\n\
         The JSON of --json is described in docs/cli.md.",
     arg_required_else_help = true
 )]
@@ -54,9 +56,17 @@ impl Cli {
 /// `cfc concat plan`.)
 pub fn with_default_command(mut arguments: Vec<OsString>) -> Vec<OsString> {
     const ANSWERED_WITHOUT_A_COMMAND: [&str; 5] = ["help", "-h", "--help", "-V", "--version"];
-    const BEFORE_A_COMMAND: [&str; 3] = ["--json", "-q", "--quiet"];
-
     let definition = Cli::command();
+    // The options every command takes, as the command line writes them.
+    let before_a_command: Vec<String> = definition
+        .get_arguments()
+        .filter(|argument| argument.is_global_set())
+        .flat_map(|argument| {
+            let long = argument.get_long().map(|long| format!("--{long}"));
+            let short = argument.get_short().map(|short| format!("-{short}"));
+            long.into_iter().chain(short)
+        })
+        .collect();
     let names_a_command = |argument: &OsString| {
         argument.to_str().is_some_and(|argument| {
             ANSWERED_WITHOUT_A_COMMAND.contains(&argument)
@@ -72,7 +82,7 @@ pub fn with_default_command(mut arguments: Vec<OsString>) -> Vec<OsString> {
         .find(|(_, argument)| {
             !argument
                 .to_str()
-                .is_some_and(|argument| BEFORE_A_COMMAND.contains(&argument))
+                .is_some_and(|argument| before_a_command.iter().any(|option| option == argument))
         })
         .map(|(position, argument)| (position, names_a_command(argument)));
     if let Some((position, false)) = first {
@@ -95,6 +105,11 @@ pub struct GlobalArgs {
     /// Do not write the summary to standard error
     #[arg(short, long, global = true)]
     pub quiet: bool,
+
+    /// Report the progress of concat and plan on standard error, as one JSON
+    /// object per line (see docs/cli.md); nothing else is written there then
+    #[arg(long, global = true, conflicts_with = "quiet")]
+    pub progress: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -106,6 +121,17 @@ pub enum Command {
     Plan(PlanArgs),
     /// Count the tokens (cl100k_base) of a file or of standard input
     Tokens(TokensArgs),
+    /// Tell the version, and with --json what this cfc can do: the version of the
+    /// JSON schema, the formats, the encoding of the token count
+    Version,
+}
+
+/// The names of the commands, as the command line knows them.
+pub fn command_names() -> Vec<String> {
+    Cli::command()
+        .get_subcommands()
+        .map(|command| command.get_name().to_string())
+        .collect()
 }
 
 /// `cfc concat`.
@@ -196,6 +222,15 @@ pub struct ProjectArgs {
     #[arg(long, value_name = "PATH", help_heading = "Selection")]
     pub file: Vec<PathBuf>,
 
+    /// Embed only the files this file names, one path per line (`-`: standard
+    /// input); adds to --file. Paths as --file takes them
+    #[arg(long, value_name = "FILE", help_heading = "Selection")]
+    pub files_from: Option<PathBuf>,
+
+    /// The paths of --files-from end with a NUL byte instead of a line end
+    #[arg(short = '0', long, requires = "files_from", help_heading = "Selection")]
+    pub null: bool,
+
     /// Embed only files with this extension
     #[arg(long, value_name = "EXTENSION", help_heading = "Selection")]
     pub ext: Vec<String>,
@@ -256,8 +291,19 @@ pub struct ProjectArgs {
 }
 
 impl ProjectArgs {
+    /// The file of `--files-from`; `None` for standard input.
+    pub fn files_from_file(&self) -> Option<&PathBuf> {
+        self.files_from.as_ref().filter(|path| !is_dash(path))
+    }
+
     /// The run of the facade these arguments describe, cancelled through `cancel`.
-    pub fn to_concat(&self, cancel: &CancellationToken) -> Concat<'static> {
+    /// `listed_files` is what `--files-from` named (`None` without the option):
+    /// reading it is for the caller, as it may be standard input.
+    pub fn to_concat(
+        &self,
+        listed_files: Option<Vec<PathBuf>>,
+        cancel: &CancellationToken,
+    ) -> Concat<'static> {
         let mut concat = Concat::new(&self.root)
             .ignore(&self.ignore)
             .ignore_files(!self.no_ignore_files)
@@ -274,8 +320,12 @@ impl ProjectArgs {
             .format(self.format)
             .cancel_with(cancel.clone());
         // No file named: all of them are candidates, which is not "none of them".
+        // A list that names none is a list: none of them is a candidate.
         if !self.file.is_empty() {
             concat = concat.only_files(&self.file);
+        }
+        if let Some(listed_files) = listed_files {
+            concat = concat.only_files(listed_files);
         }
         if self.no_header {
             concat = concat.header(Header::None);
@@ -349,8 +399,16 @@ mod tests {
             ["cfc", "concat", "--format", "xml", "p"]
         );
         assert_eq!(
-            with_default(&["cfc", "--json", "-q", "p", "--tokens"]),
-            ["cfc", "--json", "-q", "concat", "p", "--tokens"]
+            with_default(&["cfc", "--json", "-q", "--progress", "p", "--tokens"]),
+            [
+                "cfc",
+                "--json",
+                "-q",
+                "--progress",
+                "concat",
+                "p",
+                "--tokens"
+            ]
         );
         assert_eq!(
             with_default(&["cfc", "./plan"]),
@@ -361,6 +419,7 @@ mod tests {
             "concat",
             "plan",
             "tokens",
+            "version",
             "help",
             "-h",
             "--help",
@@ -452,6 +511,10 @@ mod tests {
         assert!(parse(&["plan", "p", "--tokens"]).is_err());
         assert!(parse(&["plan", "p", "-o", "f"]).is_err());
         assert!(parse(&["tokens", "f", "--format", "xml"]).is_err());
+        assert!(parse(&["p", "-0"]).is_err());
+        assert!(parse(&["p", "-0", "--files-from", "-"]).is_ok());
+        assert!(parse(&["p", "--progress", "--quiet"]).is_err());
+        assert!(parse(&["version", "p"]).is_err());
         // Values.
         assert!(parse(&["p", "--format", "pdf"]).is_err());
         assert!(parse(&["p", "--max-output", "many"]).is_err());
@@ -479,5 +542,31 @@ mod tests {
         for refused in ["", "k", "-1", "1.5M", "12 parsecs", "99999999999G"] {
             assert!(parse_size(refused).is_err(), "{refused:?}");
         }
+    }
+
+    #[test]
+    fn the_commands_are_named() {
+        assert_eq!(command_names(), ["concat", "plan", "tokens", "version"]);
+        let (command, global) = parse(&["version", "--json"]).unwrap();
+        assert!(matches!(command, Command::Version) && global.json);
+    }
+
+    #[test]
+    fn a_list_of_files_comes_from_a_file_or_from_standard_input() {
+        let project = |args: &[&str]| match parse(args).unwrap().0 {
+            Command::Concat(concat) => concat.project,
+            Command::Plan(plan) => plan.project,
+            _ => panic!("{args:?} has a project"),
+        };
+        let from_file = project(&["p", "--files-from", "list.txt"]);
+        assert_eq!(
+            from_file.files_from_file(),
+            Some(&PathBuf::from("list.txt"))
+        );
+        assert!(!from_file.null);
+        let from_stdin = project(&["plan", "p", "--files-from", "-", "--null", "--progress"]);
+        assert!(from_stdin.files_from.is_some() && from_stdin.null);
+        assert_eq!(from_stdin.files_from_file(), None);
+        assert!(project(&["p"]).files_from.is_none());
     }
 }

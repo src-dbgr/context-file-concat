@@ -1,19 +1,20 @@
 //! The commands: arguments in, the facade of the core in the middle, output out.
 //!
-//! A command writes its result to standard output and what a person wants to know
-//! about it to standard error; with `--json` the result is one JSON object and
-//! standard error stays empty. What a command fails with is returned: `main` decides
-//! how it is shown.
+//! A command writes its result to standard output and nothing else; what it says
+//! beside the result goes through [`Diagnostics`]. What a command fails with is
+//! returned: `main` decides how it is shown.
 
-use crate::cli::{ConcatArgs, PlanArgs, TokensArgs};
-use crate::error::{CliError, ErrorKind};
-use crate::json::{
-    file_entries, format_name, shown_path, ConcatCounts, ConcatOutput, PlanCounts, PlanOutput,
-    Tokens, TokensOutput, SCHEMA_VERSION, TOKEN_ENCODING,
-};
+use crate::cli::{command_names, ConcatArgs, PlanArgs, ProjectArgs, TokensArgs};
+use crate::diagnostics::Diagnostics;
+use crate::files_from;
 use crate::output::OutputFile;
+use cfc_cli::error::{CliError, ErrorKind};
+use cfc_cli::json::{
+    file_entries, format_name, shown_path, ConcatCounts, ConcatOutput, PlanCounts, PlanOutput,
+    Tokens, TokensOutput, VersionOutput, Warning, SCHEMA_VERSION, TOKEN_ENCODING,
+};
 use cfc_core::token_counter::{count_tokens, TokenCountingWriter};
-use cfc_core::{CancellationToken, ConcatPlan, Report};
+use cfc_core::{CancellationToken, Concat, ConcatPlan, CoreError, Report};
 use serde::Serialize;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, StdoutLock, Write};
@@ -28,18 +29,24 @@ pub struct Context {
     pub cancel: CancellationToken,
     /// The result goes to standard output as JSON.
     pub json: bool,
-    /// No summary on standard error.
-    pub quiet: bool,
+    /// Standard error.
+    pub diagnostics: Diagnostics,
 }
 
-impl Context {
-    /// Writes `line` to standard error, for a person: not with `--json`, where
-    /// standard output says it all, and not with `--quiet`.
-    pub fn tell(&self, line: impl FnOnce() -> String) {
-        if !self.json && !self.quiet {
-            eprintln!("{}", line());
-        }
-    }
+/// The run of the facade `project` describes, with the list of `--files-from` read
+/// and its progress reported.
+fn run_of(project: &ProjectArgs, context: &Context) -> Result<Concat<'static>, CliError> {
+    let listed_files = match &project.files_from {
+        Some(_) => Some(files_from::read(
+            project.files_from_file().map(PathBuf::as_path),
+            project.null,
+        )?),
+        None => None,
+    };
+    let diagnostics = context.diagnostics;
+    Ok(project
+        .to_concat(listed_files, &context.cancel)
+        .on_progress(move |progress| diagnostics.progress(progress)))
 }
 
 /// `cfc concat`: generates the document.
@@ -50,20 +57,43 @@ pub fn concat(args: &ConcatArgs, context: &Context) -> Result<(), CliError> {
              (-o <FILE>) or ask for it in the JSON (--include-document)",
         ));
     }
-    let plan = args.project.to_concat(&context.cancel).plan()?;
+    // Where the document goes, before anything is scanned: a place that cannot be
+    // written to fails the run at once, not after the scan of a large project.
+    let destination = match (args.output_file(), args.include_document, context.json) {
+        (_, true, _) => None,
+        (Some(path), _, _) => Some(Destination::file(path)?),
+        (None, _, false) => Some(Destination::Stdout(io::stdout().lock())),
+        // The JSON has standard output, and nobody asked for the document: the run
+        // still reads every file, to report what became of each and how large the
+        // document is.
+        (None, _, true) => Some(Destination::Nowhere),
+    };
 
-    let generated = if args.include_document {
-        in_memory(plan, args.tokens, &context.cancel)?
-    } else {
-        let destination = match (args.output_file(), context.json) {
-            (Some(path), _) => Destination::file(path)?,
-            (None, false) => Destination::Stdout(io::stdout().lock()),
-            // The JSON has standard output, and nobody asked for the document: the
-            // run still reads every file, to report what became of each and how
-            // large the document is.
-            (None, true) => Destination::Nowhere,
-        };
-        streamed(plan, destination, args.tokens, &context.cancel)?
+    let mut run = run_of(&args.project, context)?;
+    // A document that is written into the project is no part of the project: not
+    // the one of the run before under its name, and not the one that is being
+    // written beside it.
+    if let Some(Destination::File { file, .. }) = &destination {
+        run = run.exclude_files(std::iter::once(file.target()).chain(file.temporary()));
+    }
+    let plan = run.plan()?;
+
+    let warnings: Vec<Warning> = match &destination {
+        Some(Destination::File { file, path }) => plan
+            .excluded()
+            .iter()
+            .filter(|excluded| excluded.file_name() == file.target().file_name())
+            .map(|_| Warning::output_in_project(path))
+            .collect(),
+        _ => Vec::new(),
+    };
+    for warning in &warnings {
+        context.diagnostics.warn(warning);
+    }
+
+    let generated = match destination {
+        Some(destination) => streamed(plan, destination, args.tokens, &context.cancel)?,
+        None => in_memory(plan, args.tokens, &context.cancel)?,
     };
 
     let Generated {
@@ -86,13 +116,14 @@ pub fn concat(args: &ConcatArgs, context: &Context) -> Result<(), CliError> {
             bytes: report.bytes,
             tokens: tokens.map(Tokens::new),
             counts,
-            files: file_entries(&report.files),
+            files: file_entries(&report.root, &report.files),
+            warnings,
             document: document.as_deref(),
         });
     }
-    context.tell(|| {
+    context.diagnostics.tell(|| {
         let mut summary = format!(
-            "cfc: {} files embedded, {} skipped, {} bytes",
+            "{} files embedded, {} skipped, {} bytes",
             counts.embedded, counts.skipped, report.bytes
         );
         if let Some(tokens) = tokens {
@@ -144,20 +175,34 @@ fn streamed(
     cancel: &CancellationToken,
 ) -> Result<Generated, CliError> {
     let mut writer = BufWriter::with_capacity(BUFFER_SIZE, &mut destination);
-    let (report, tokens) = if count {
+    let written = if count {
         let mut counting = TokenCountingWriter::new(&mut writer, cancel);
-        let report = plan.write_to(&mut counting)?;
-        let tokens = counting
-            .finish()
-            .map_err(|error| CliError::new(ErrorKind::Internal, error.to_string()))?
-            .ok_or_else(CliError::cancelled)?;
-        (report, Some(tokens))
+        plan.write_to(&mut counting).map(|report| {
+            let tokens = counting
+                .finish()
+                .map(|tokens| tokens.ok_or(CoreError::Cancelled));
+            (report, Some(tokens))
+        })
     } else {
-        (plan.write_to(&mut writer)?, None)
+        plan.write_to(&mut writer).map(|report| (report, None))
     };
     let flushed = writer.flush();
     drop(writer);
-    flushed.map_err(|error| destination.write_error(&error))?;
+
+    // A failure of the writer is one of this destination, which knows what to
+    // call it; every other failure is what the core says it is.
+    let (report, tokens) = written.map_err(|error| match error {
+        CoreError::Write { kind, message } => destination.write_failure(kind, message),
+        other => other.into(),
+    })?;
+    let tokens = match tokens {
+        // The count fails with nothing but a text that is none, which a document is
+        // not: said as what it is, should it ever happen.
+        Some(Err(error)) => return Err(CliError::new(counting_failure(&error), error.to_string())),
+        Some(Ok(tokens)) => Some(tokens?),
+        None => None,
+    };
+    flushed.map_err(|error| destination.write_failure(error.kind(), error))?;
     let output = destination.complete()?;
     Ok(Generated {
         report,
@@ -167,11 +212,21 @@ fn streamed(
     })
 }
 
+/// The kind of failure a token count ends with: a text that is not UTF-8 is that,
+/// anything else is a failure of the tool.
+fn counting_failure(error: &io::Error) -> ErrorKind {
+    match error.kind() {
+        io::ErrorKind::InvalidData => ErrorKind::InvalidUtf8,
+        _ => ErrorKind::Internal,
+    }
+}
+
 /// Where a streamed document goes.
 enum Destination {
     /// A file, which appears under its name once the document is complete.
     File {
         file: OutputFile,
+        /// The path as it was given, absolute: what the caller is told.
         path: PathBuf,
     },
     Stdout(StdoutLock<'static>),
@@ -184,7 +239,7 @@ impl Destination {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         match OutputFile::create(&path) {
             Ok(file) => Ok(Self::File { file, path }),
-            Err(error) => Err(CliError::writing(&path, &error)),
+            Err(error) => Err(CliError::writing(&path, error)),
         }
     }
 
@@ -193,16 +248,17 @@ impl Destination {
         match self {
             Self::File { file, path } => match file.commit() {
                 Ok(()) => Ok(Some(path)),
-                Err(error) => Err(CliError::writing(&path, &error)),
+                Err(error) => Err(CliError::writing(&path, error)),
             },
             Self::Stdout(_) | Self::Nowhere => Ok(None),
         }
     }
 
-    fn write_error(&self, error: &io::Error) -> CliError {
+    /// A write to this destination has failed with an error of `kind`.
+    fn write_failure(&self, kind: io::ErrorKind, reason: impl std::fmt::Display) -> CliError {
         match self {
-            Self::File { path, .. } => CliError::writing(path, error),
-            Self::Stdout(_) | Self::Nowhere => CliError::writing_stdout(error),
+            Self::File { path, .. } => CliError::writing(path, reason),
+            Self::Stdout(_) | Self::Nowhere => CliError::writing_stdout(kind, reason),
         }
     }
 }
@@ -227,7 +283,7 @@ impl Write for Destination {
 
 /// `cfc plan`: what a run would do, without doing it.
 pub fn plan(args: &PlanArgs, context: &Context) -> Result<(), CliError> {
-    let plan = args.project.to_concat(&context.cancel).plan()?;
+    let plan = run_of(&args.project, context)?.plan()?;
     let files = plan.expected_files()?;
     let counts = PlanCounts {
         selected: plan.files().len(),
@@ -241,8 +297,9 @@ pub fn plan(args: &PlanArgs, context: &Context) -> Result<(), CliError> {
             root: shown_path(plan.root()),
             format,
             estimated_bytes: plan.estimated_size(),
+            total_bytes: plan.selected_bytes(),
             counts,
-            files: file_entries(&files),
+            files: file_entries(plan.root(), &files),
         });
     }
 
@@ -254,21 +311,22 @@ pub fn plan(args: &PlanArgs, context: &Context) -> Result<(), CliError> {
         .filter(|file| file.in_document)
         .try_for_each(|file| writeln!(stdout, "{}", file.display_path))
         .and_then(|()| stdout.flush());
-    listed.map_err(|error| CliError::writing_stdout(&error))?;
+    listed.map_err(stdout_failure)?;
 
     for file in files.iter().filter(|file| !file.in_document) {
-        context.tell(|| {
+        context.diagnostics.tell(|| {
             let reason = file
                 .skipped
                 .as_ref()
                 .map_or("left out", |reason| reason.name());
-            format!("cfc: left out ({reason}): {}", file.display_path)
+            format!("left out ({reason}): {}", file.display_path)
         });
     }
-    context.tell(|| {
+    context.diagnostics.tell(|| {
         format!(
-            "cfc: {} files selected, {} left out, about {} bytes ({format})",
+            "{} files selected ({} bytes), {} left out, about {} bytes ({format})",
             counts.selected,
+            plan.selected_bytes(),
             counts.left_out,
             plan.estimated_size()
         )
@@ -305,6 +363,7 @@ pub fn tokens(args: &TokensArgs, context: &Context) -> Result<(), CliError> {
             ErrorKind::InvalidUtf8,
             "Standard input is not valid UTF-8: its tokens cannot be counted",
         ),
+        (CountError::Failed(error), _) => CliError::new(ErrorKind::Internal, error.to_string()),
     })?;
 
     if context.json {
@@ -318,8 +377,17 @@ pub fn tokens(args: &TokensArgs, context: &Context) -> Result<(), CliError> {
     }
     // The number alone, for `$(cfc tokens file)`.
     let mut stdout = io::stdout().lock();
-    writeln!(stdout, "{}", counted.tokens).map_err(|error| CliError::writing_stdout(&error))?;
-    Ok(())
+    writeln!(stdout, "{}", counted.tokens).map_err(stdout_failure)
+}
+
+/// `cfc version`: what this tool is, and with `--json` what it can do.
+pub fn version(context: &Context) -> Result<(), CliError> {
+    let version = env!("CARGO_PKG_VERSION");
+    if context.json {
+        return write_json(&VersionOutput::new(version, command_names()));
+    }
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "cfc {version}").map_err(stdout_failure)
 }
 
 /// A text that was counted.
@@ -333,9 +401,24 @@ struct Counted {
 /// words it.
 #[derive(Debug)]
 enum CountError {
+    /// The text could not be read.
     Read(io::Error),
+    /// The text is not UTF-8.
     NotUtf8,
     Cancelled,
+    /// The count itself failed, with something that is not about the text.
+    Failed(io::Error),
+}
+
+impl CountError {
+    /// What a failure of the counter is: bytes that are no text are that, and
+    /// nothing else is expected of a counter that writes nowhere.
+    fn of_the_counter(error: io::Error) -> Self {
+        match counting_failure(&error) {
+            ErrorKind::InvalidUtf8 => Self::NotUtf8,
+            _ => Self::Failed(error),
+        }
+    }
 }
 
 /// Counts the tokens of what `text` yields, as it comes.
@@ -354,17 +437,20 @@ fn count_tokens_of(mut text: impl Read, cancel: &CancellationToken) -> Result<Co
             Err(error) => return Err(CountError::Read(error)),
         };
         bytes += read as u64;
-        // Nothing is written anywhere: the one thing this fails with is bytes that
-        // are no text.
         counter
             .write_all(&buffer[..read])
-            .map_err(|_| CountError::NotUtf8)?;
+            .map_err(CountError::of_the_counter)?;
     }
     let tokens = counter
         .finish()
-        .map_err(|_| CountError::NotUtf8)?
+        .map_err(CountError::of_the_counter)?
         .ok_or(CountError::Cancelled)?;
     Ok(Counted { bytes, tokens })
+}
+
+/// Standard output did not take what a command wrote to it.
+fn stdout_failure(error: io::Error) -> CliError {
+    CliError::writing_stdout(error.kind(), error)
 }
 
 /// Writes `value` to standard output as one line of JSON.
@@ -374,7 +460,7 @@ pub fn write_json(value: &impl Serialize) -> Result<(), CliError> {
         .map_err(io::Error::from)
         .and_then(|()| stdout.write_all(b"\n"))
         .and_then(|()| stdout.flush())
-        .map_err(|error| CliError::writing_stdout(&error))
+        .map_err(stdout_failure)
 }
 
 #[cfg(test)]
@@ -412,5 +498,34 @@ mod tests {
         }
         let failed = count_tokens_of(Broken, &CancellationToken::new()).unwrap_err();
         assert!(matches!(failed, CountError::Read(error) if error.to_string() == "unplugged"));
+    }
+
+    /// A failure is named by the kind of the error behind it, not by its text.
+    #[test]
+    fn failures_are_told_apart_by_their_kind() {
+        let not_text = io::Error::new(io::ErrorKind::InvalidData, "no text");
+        assert_eq!(counting_failure(&not_text), ErrorKind::InvalidUtf8);
+        assert!(matches!(
+            CountError::of_the_counter(not_text),
+            CountError::NotUtf8
+        ));
+        let other = io::Error::other("something else");
+        assert_eq!(counting_failure(&other), ErrorKind::Internal);
+        assert!(matches!(
+            CountError::of_the_counter(other),
+            CountError::Failed(_)
+        ));
+
+        let closed = Destination::Nowhere.write_failure(io::ErrorKind::BrokenPipe, "closed");
+        assert_eq!(closed.kind, ErrorKind::ClosedPipe);
+        let full = Destination::Nowhere.write_failure(io::ErrorKind::StorageFull, "full");
+        assert_eq!(full.kind, ErrorKind::Write);
+        // A file whose reader went away (a named pipe) is a file that could not be
+        // written: only standard output ends a command quietly.
+        let dir = tempfile::tempdir().unwrap();
+        let file = Destination::file(&dir.path().join("out.txt")).unwrap();
+        let failed = file.write_failure(io::ErrorKind::BrokenPipe, "closed");
+        assert_eq!(failed.kind, ErrorKind::Write);
+        assert!(failed.path.is_some());
     }
 }

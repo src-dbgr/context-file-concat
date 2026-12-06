@@ -8,20 +8,37 @@ use std::path::{Path, PathBuf};
 /// How many names are tried for the temporary file before giving up.
 const ATTEMPTS: u32 = 16;
 
+/// How many links are followed from the path of an output file to the file.
+const MAX_LINKS: u32 = 40;
+
+/// The most a temporary file takes of the name of its target, in bytes. A file name
+/// may be 255 bytes long on the usual file systems; the rest of the name of a
+/// temporary file (a dot, the process id, a counter, `.tmp`) fits beside this.
+const MAX_NAME_IN_TEMPORARY: usize = 200;
+
 /// A file that is being written and takes the place of its target only when it is
 /// complete ([`commit`](Self::commit)).
 ///
 /// The bytes go to a temporary file in the directory of the target, which a rename
 /// puts in the place of the target at the end. Whatever ends the writing before that
-/// (an error, a document beyond its limit, Ctrl-C, a panic) removes the temporary
-/// file when this value is dropped and leaves the target as it was: a document of a
-/// previous run stays, and no part of a document is ever found under the name of the
-/// target.
+/// (an error, a document beyond its limit, an interrupt, a panic) removes the
+/// temporary file when this value is dropped and leaves the target as it was: a
+/// document of a previous run stays, and no part of a document is ever found under
+/// the name of the target.
 ///
-/// A link at the target is followed: the file behind it is replaced, the link
-/// stays. An existing file keeps its permissions. A target that exists and is no
-/// regular file (`/dev/null`, a pipe) is written to directly, as there is nothing a
-/// rename could replace it with.
+/// - A link at the path is followed, also one whose file does not exist yet: the
+///   file behind it is written, the link stays.
+/// - Nobody can read the temporary file who could not read the target: where a file
+///   is replaced, the temporary file is created for its owner alone and given the
+///   permissions of that file before a byte is written (on Unix; elsewhere the
+///   permissions are taken over when the document is complete). A new file has the
+///   permissions any new file gets.
+/// - A target that exists and is no regular file (`/dev/null`, a pipe) is written to
+///   directly, as there is nothing a rename could replace it with.
+///
+/// The target is replaced, not rewritten: it is a new file under the old name. What
+/// follows from that (ownership, hard links, extended attributes, a target that is
+/// read-only or open elsewhere) is described in docs/cli.md.
 pub struct OutputFile {
     file: Option<File>,
     target: PathBuf,
@@ -30,11 +47,11 @@ pub struct OutputFile {
 }
 
 impl OutputFile {
-    /// Begins writing the file at `path`.
+    /// Begins writing the file at `path`. Fails if the file cannot be created
+    /// there: its directory is missing or not writable, or it is a directory.
     pub fn create(path: &Path) -> io::Result<Self> {
-        // Renaming over a link would replace the link, not the file behind it.
-        let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        match fs::metadata(&target) {
+        let target = resolve_target(path)?;
+        let existing = match fs::metadata(&target) {
             Ok(metadata) if metadata.is_dir() => {
                 return Err(io::Error::other("is a directory"));
             }
@@ -45,14 +62,27 @@ impl OutputFile {
                     temporary: None,
                 });
             }
-            _ => {}
-        }
-        let (file, temporary) = create_beside(&target)?;
+            Ok(metadata) => Some(metadata),
+            Err(_) => None,
+        };
+        let (file, temporary) = create_beside(&target, existing.as_ref())?;
         Ok(Self {
             file: Some(file),
             target,
             temporary: Some(temporary),
         })
+    }
+
+    /// The file that is written in the end: the path that was given, with its
+    /// directory and every link resolved.
+    pub fn target(&self) -> &Path {
+        &self.target
+    }
+
+    /// The temporary file the bytes go to until then, beside the target; `None` if
+    /// the target is written directly.
+    pub fn temporary(&self) -> Option<&Path> {
+        self.temporary.as_deref()
     }
 
     /// The file is complete: makes it the target. Everything written has to have
@@ -67,6 +97,8 @@ impl OutputFile {
         // On disk before the rename makes it the file: after a crash the name holds
         // the previous document or this one, not an empty file.
         file.sync_all()?;
+        // Where the permissions were not set when the file was created.
+        #[cfg(not(unix))]
         if let Ok(metadata) = fs::metadata(&self.target) {
             fs::set_permissions(&temporary, metadata.permissions())?;
         }
@@ -77,6 +109,38 @@ impl OutputFile {
         self.temporary = None;
         Ok(())
     }
+}
+
+/// The file `path` stands for: `path` with the links it names followed, in its
+/// directory as the file system resolves it. The file itself need not exist; its
+/// directory has to.
+///
+/// A link is followed by reading it, not by asking the file system for the file
+/// behind it, so that a link to a file that does not exist yet leads to that file
+/// (and is not replaced by one).
+fn resolve_target(path: &Path) -> io::Result<PathBuf> {
+    let mut current = path.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        let is_link =
+            fs::symlink_metadata(&current).is_ok_and(|metadata| metadata.file_type().is_symlink());
+        if !is_link {
+            let name = current
+                .file_name()
+                .ok_or_else(|| io::Error::other("names no file"))?;
+            let directory = match current.parent() {
+                Some(directory) if !directory.as_os_str().is_empty() => directory,
+                _ => Path::new("."),
+            };
+            return Ok(fs::canonicalize(directory)?.join(name));
+        }
+        let leads_to = fs::read_link(&current)?;
+        // A relative link is one from the directory it lies in.
+        current = match current.parent() {
+            Some(directory) => directory.join(leads_to),
+            None => leads_to,
+        };
+    }
+    Err(io::Error::other("too many levels of symbolic links"))
 }
 
 /// Devices and pipes have nothing to synchronize, and say so in different ways.
@@ -112,15 +176,35 @@ impl Drop for OutputFile {
 }
 
 /// Creates a new file in the directory of `target`, under a name no other run uses.
-fn create_beside(target: &Path) -> io::Result<(File, PathBuf)> {
+/// `existing` is the file the new one is going to replace, if there is one: the new
+/// file is never readable by more than that one is.
+fn create_beside(target: &Path, existing: Option<&fs::Metadata>) -> io::Result<(File, PathBuf)> {
     let mut last_error = None;
     for attempt in 0..ATTEMPTS {
-        let mut name = OsString::from(".");
-        name.push(target.file_name().unwrap_or_default());
-        name.push(format!(".{}.{attempt}.tmp", std::process::id()));
-        let path = target.with_file_name(name);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => return Ok((file, path)),
+        let path = target.with_file_name(temporary_name(target, attempt));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if existing.is_some() {
+            use std::os::unix::fs::OpenOptionsExt;
+            // For the owner alone until it has the permissions of the file it
+            // replaces; a file that replaces none is created like any new file.
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(file) => {
+                #[cfg(unix)]
+                if let Some(existing) = existing {
+                    if let Err(error) = file.set_permissions(existing.permissions()) {
+                        drop(file);
+                        let _ = fs::remove_file(&path);
+                        return Err(error);
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = existing;
+                return Ok((file, path));
+            }
             // Left behind by a process of this id that was killed: the next name.
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 last_error = Some(error);
@@ -129,6 +213,27 @@ fn create_beside(target: &Path) -> io::Result<(File, PathBuf)> {
         }
     }
     Err(last_error.unwrap_or_else(|| io::Error::other("no name for a temporary file")))
+}
+
+/// The name of the temporary file of `target`: hidden, with the name of the target
+/// in it (as much of it as leaves the name short enough for a file name), the id of
+/// this process and `attempt`.
+fn temporary_name(target: &Path, attempt: u32) -> OsString {
+    let name = target.file_name().unwrap_or_default();
+    let mut temporary = OsString::from(".");
+    if name.len() <= MAX_NAME_IN_TEMPORARY {
+        temporary.push(name);
+    } else {
+        // Only a name: what is not Unicode in it may be replaced.
+        let name = name.to_string_lossy();
+        let mut end = MAX_NAME_IN_TEMPORARY;
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        temporary.push(&name[..end]);
+    }
+    temporary.push(format!(".{}.{attempt}.tmp", std::process::id()));
+    temporary
 }
 
 #[cfg(test)]
@@ -195,8 +300,8 @@ mod tests {
     fn a_name_that_is_taken_is_passed_over() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("out.txt");
-        let (_file, first) = create_beside(&target).unwrap();
-        let (_file, second) = create_beside(&target).unwrap();
+        let (_file, first) = create_beside(&target, None).unwrap();
+        let (_file, second) = create_beside(&target, None).unwrap();
         assert_ne!(first, second);
         assert_eq!(first.parent(), target.parent());
     }
@@ -243,5 +348,106 @@ mod tests {
         output.write_all(b"gone").unwrap();
         output.commit().unwrap();
         assert!(!fs::metadata(null).unwrap().is_file());
+    }
+
+    #[test]
+    fn the_target_and_the_temporary_file_are_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let directory = dir.path().canonicalize().unwrap();
+        let output = OutputFile::create(&dir.path().join("out.txt")).unwrap();
+        assert_eq!(output.target(), directory.join("out.txt"));
+        let temporary = output.temporary().unwrap();
+        assert_eq!(temporary.parent(), Some(directory.as_path()));
+        assert!(temporary.exists());
+        let name = temporary.file_name().unwrap().to_str().unwrap();
+        assert!(
+            name.starts_with(".out.txt.") && name.ends_with(".tmp"),
+            "{name}"
+        );
+    }
+
+    /// A name at the limit of what a file may be called still has a temporary file.
+    /// (Where a whole path may not be longer than such a name, there is no such
+    /// file to begin with.)
+    #[cfg(unix)]
+    #[test]
+    fn a_long_name_has_a_temporary_file_with_a_shorter_one() {
+        let dir = tempfile::tempdir().unwrap();
+        // 255 bytes, and with characters of several bytes around the cut.
+        let name = format!("{}.txt", "ä".repeat(125));
+        assert_eq!(name.len(), 254);
+        let target = dir.path().join(&name);
+        assert!(temporary_name(&target, 0).len() < 255);
+        assert!(temporary_name(Path::new("out.txt"), 3)
+            .to_str()
+            .unwrap()
+            .starts_with(".out.txt."));
+
+        let mut output = OutputFile::create(&target).unwrap();
+        output.write_all(b"the document").unwrap();
+        output.commit().unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"the document");
+        assert_eq!(names_in(dir.path()), [name]);
+    }
+
+    /// A link to a file that is not there yet leads to that file: the file is
+    /// created, the link is not replaced by one.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_that_does_not_exist_is_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let directory = dir.path().canonicalize().unwrap();
+        fs::create_dir(directory.join("real")).unwrap();
+        // Relative, as links usually are, and through a second link.
+        std::os::unix::fs::symlink("real/out.txt", directory.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink("link.txt", directory.join("link-to-link.txt")).unwrap();
+
+        let mut output = OutputFile::create(&directory.join("link-to-link.txt")).unwrap();
+        assert_eq!(output.target(), directory.join("real/out.txt"));
+        output.write_all(b"the document").unwrap();
+        output.commit().unwrap();
+
+        for link in ["link.txt", "link-to-link.txt"] {
+            let metadata = fs::symlink_metadata(directory.join(link)).unwrap();
+            assert!(metadata.file_type().is_symlink(), "{link} is still a link");
+            assert_eq!(fs::read(directory.join(link)).unwrap(), b"the document");
+        }
+        assert_eq!(names_in(&directory.join("real")), ["out.txt"]);
+
+        // A link that leads to itself leads nowhere.
+        std::os::unix::fs::symlink("loop.txt", directory.join("loop.txt")).unwrap();
+        assert!(OutputFile::create(&directory.join("loop.txt")).is_err());
+    }
+
+    /// While it is written, the temporary file is readable by nobody who could not
+    /// read the file it replaces.
+    #[cfg(unix)]
+    #[test]
+    fn the_temporary_file_has_the_permissions_of_the_file_it_replaces_from_the_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("secret.txt");
+        fs::write(&target, "before").unwrap();
+        for permissions in [0o600, 0o640, 0o400] {
+            fs::set_permissions(&target, fs::Permissions::from_mode(permissions)).unwrap();
+            let mut output = OutputFile::create(&target).unwrap();
+            // Before a byte of the document is in it.
+            assert_eq!(mode(output.temporary().unwrap()), permissions);
+            output.write_all(b"after").unwrap();
+            output.commit().unwrap();
+            assert_eq!(mode(&target), permissions);
+            assert_eq!(fs::read(&target).unwrap(), b"after");
+        }
+
+        // A file that replaces none is a new file like any other.
+        let fresh = dir.path().join("fresh.txt");
+        let reference = dir.path().join("reference.txt");
+        fs::write(&reference, "").unwrap();
+        let output = OutputFile::create(&fresh).unwrap();
+        assert_eq!(mode(output.temporary().unwrap()), mode(&reference));
+        output.commit().unwrap();
+        assert_eq!(mode(&fresh), mode(&reference));
     }
 }

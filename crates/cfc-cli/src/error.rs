@@ -16,8 +16,14 @@ pub mod exit_code {
     pub const USAGE: u8 = 2;
     /// The document would be larger than `--max-output` allows.
     pub const OUTPUT_TOO_LARGE: u8 = 3;
-    /// The run was interrupted (Ctrl-C): 128 + SIGINT, as a shell reports it.
+    /// The run was interrupted (Ctrl-C) or asked to end (SIGTERM, SIGHUP): 128 +
+    /// SIGINT, as a shell reports an interrupted process. One code for all three,
+    /// as it is one outcome: the run was cancelled from outside and has tidied up.
     pub const INTERRUPTED: u8 = 130;
+    /// Whoever read standard output has closed it before the output was complete
+    /// (`cfc . | head`): 128 + SIGPIPE, as a shell reports a process that the
+    /// signal ended. Nothing is said about it: nobody is listening.
+    pub const CLOSED_PIPE: u8 = 141;
 }
 
 /// What went wrong, as a tool tells it apart. The names are part of the JSON
@@ -40,6 +46,9 @@ pub enum ErrorKind {
     Io,
     /// The output could not be written.
     Write,
+    /// The reader of standard output has closed it. No failure to report: the
+    /// command ends quietly.
+    ClosedPipe,
     /// The text whose tokens were to be counted is not UTF-8.
     InvalidUtf8,
     /// Anything else: a failure inside the tool.
@@ -48,8 +57,7 @@ pub enum ErrorKind {
 
 impl ErrorKind {
     /// Every kind.
-    #[cfg(test)]
-    pub const ALL: [ErrorKind; 10] = [
+    pub const ALL: [ErrorKind; 11] = [
         ErrorKind::Usage,
         ErrorKind::InvalidPattern,
         ErrorKind::OutsideProject,
@@ -58,6 +66,7 @@ impl ErrorKind {
         ErrorKind::Cancelled,
         ErrorKind::Io,
         ErrorKind::Write,
+        ErrorKind::ClosedPipe,
         ErrorKind::InvalidUtf8,
         ErrorKind::Internal,
     ];
@@ -73,6 +82,7 @@ impl ErrorKind {
             ErrorKind::Cancelled => "cancelled",
             ErrorKind::Io => "io",
             ErrorKind::Write => "write",
+            ErrorKind::ClosedPipe => "closed_pipe",
             ErrorKind::InvalidUtf8 => "invalid_utf8",
             ErrorKind::Internal => "internal",
         }
@@ -87,6 +97,7 @@ impl ErrorKind {
             | ErrorKind::NotAFile => exit_code::USAGE,
             ErrorKind::OutputTooLarge => exit_code::OUTPUT_TOO_LARGE,
             ErrorKind::Cancelled => exit_code::INTERRUPTED,
+            ErrorKind::ClosedPipe => exit_code::CLOSED_PIPE,
             ErrorKind::Io | ErrorKind::Write | ErrorKind::InvalidUtf8 | ErrorKind::Internal => {
                 exit_code::FAILURE
             }
@@ -97,6 +108,7 @@ impl ErrorKind {
 /// The failure of a command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliError {
+    /// What went wrong, for a program.
     pub kind: ErrorKind,
     /// What a person reads.
     pub message: String,
@@ -109,6 +121,7 @@ pub struct CliError {
 }
 
 impl CliError {
+    /// A failure of `kind` with a message for a person.
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
@@ -119,10 +132,12 @@ impl CliError {
         }
     }
 
+    /// The command line is invalid.
     pub fn usage(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Usage, message)
     }
 
+    /// The run was cancelled.
     pub fn cancelled() -> Self {
         CoreError::Cancelled.into()
     }
@@ -136,21 +151,29 @@ impl CliError {
         .about(path)
     }
 
-    /// `path` could not be written.
-    pub fn writing(path: &Path, error: &io::Error) -> Self {
+    /// `path` could not be written; `reason` is what the system said.
+    pub fn writing(path: &Path, reason: impl std::fmt::Display) -> Self {
         Self::new(
             ErrorKind::Write,
-            format!("Cannot write {}: {error}", path.display()),
+            format!("Cannot write {}: {reason}", path.display()),
         )
         .about(path)
     }
 
-    /// Standard output did not take what it was handed.
-    pub fn writing_stdout(error: &io::Error) -> Self {
-        Self::new(
-            ErrorKind::Write,
-            format!("Cannot write to standard output: {error}"),
-        )
+    /// Standard output did not take what it was handed. If its reader has closed
+    /// it (`kind` is [`BrokenPipe`](io::ErrorKind::BrokenPipe)) that is
+    /// [`ErrorKind::ClosedPipe`], which is no failure to report.
+    pub fn writing_stdout(kind: io::ErrorKind, reason: impl std::fmt::Display) -> Self {
+        match kind {
+            io::ErrorKind::BrokenPipe => Self::new(
+                ErrorKind::ClosedPipe,
+                "Standard output was closed before the output was complete",
+            ),
+            _ => Self::new(
+                ErrorKind::Write,
+                format!("Cannot write to standard output: {reason}"),
+            ),
+        }
     }
 
     /// Names the path the failure is about.
@@ -203,13 +226,14 @@ mod tests {
         let names: HashSet<&str> = ErrorKind::ALL.iter().map(|kind| kind.name()).collect();
         assert_eq!(names.len(), ErrorKind::ALL.len());
         for kind in ErrorKind::ALL {
-            assert!([1, 2, 3, 130].contains(&kind.exit_code()), "{kind:?}");
+            assert!([1, 2, 3, 130, 141].contains(&kind.exit_code()), "{kind:?}");
         }
         assert_eq!(ErrorKind::Usage.exit_code(), 2);
         assert_eq!(ErrorKind::InvalidPattern.exit_code(), 2);
         assert_eq!(ErrorKind::OutputTooLarge.exit_code(), 3);
         assert_eq!(ErrorKind::Cancelled.exit_code(), 130);
         assert_eq!(ErrorKind::Io.exit_code(), 1);
+        assert_eq!(ErrorKind::ClosedPipe.exit_code(), 141);
     }
 
     #[test]
@@ -236,6 +260,14 @@ mod tests {
         assert_eq!(pattern.pattern.as_deref(), Some("a["));
 
         assert_eq!(CliError::cancelled().kind, ErrorKind::Cancelled);
+
+        // A reader that went away is told apart from a write that failed, by the
+        // kind of the error and not by its text.
+        let closed = CliError::writing_stdout(io::ErrorKind::BrokenPipe, "Broken pipe");
+        assert_eq!(closed.kind, ErrorKind::ClosedPipe);
+        let full = CliError::writing_stdout(io::ErrorKind::StorageFull, "no space");
+        assert_eq!(full.kind, ErrorKind::Write);
+        assert_eq!(full.message, "Cannot write to standard output: no space");
         let failed: CliError = CoreError::WorkerFailed {
             message: "it panicked".into(),
         }

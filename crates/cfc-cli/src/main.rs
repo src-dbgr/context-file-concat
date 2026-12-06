@@ -2,24 +2,28 @@
 //!
 //! The tool is a thin layer over the facade of `cfc-core`
 //! ([`Concat`](cfc_core::Concat)): [`cli`] reads the arguments and turns them into a
-//! run, [`commands`] runs it and writes the result, [`json`] is the schema of the
-//! result for tools, [`output`] the file a document is written to, [`error`] what a
-//! command fails with and the exit code that goes with it. What a file is, which
-//! files are taken and what a document looks like is decided by the core alone.
+//! run, [`commands`] runs it and writes the result, [`diagnostics`] is standard
+//! error, [`files_from`] the list of `--files-from`, [`output`] the file a document
+//! is written to. The schema of the result for tools and what a command fails with
+//! are the library of this crate (`cfc_cli::json`, `cfc_cli::error`), for other
+//! front ends to share. What a file is, which files are taken and what a document
+//! looks like is decided by the core alone.
 //!
 //! The interface (commands, options, the JSON, exit codes) is described in
 //! `docs/cli.md`.
 
 mod cli;
 mod commands;
-mod error;
-mod json;
+mod diagnostics;
+mod files_from;
 mod output;
 
+use cfc_cli::error::{exit_code, CliError};
+use cfc_cli::json;
 use clap::error::ErrorKind as ClapErrorKind;
 use cli::{Cli, Command};
 use commands::Context;
-use error::{exit_code, CliError};
+use diagnostics::Diagnostics;
 use std::ffi::OsString;
 use std::process::ExitCode;
 
@@ -35,51 +39,54 @@ fn main() -> ExitCode {
     let context = Context {
         cancel: cfc_core::CancellationToken::new(),
         json: global.json,
-        quiet: global.quiet,
+        diagnostics: Diagnostics::new(global.json, global.quiet, global.progress),
     };
     let outcome = match &command {
         Command::Concat(args) => {
-            cancel_on_interrupt(&context);
+            cancel_on_signal(&context);
             commands::concat(args, &context)
         }
         Command::Plan(args) => {
-            cancel_on_interrupt(&context);
+            cancel_on_signal(&context);
             commands::plan(args, &context)
         }
         // Counting leaves nothing behind that would have to be tidied up, and it
-        // may be waiting for a terminal to say something: an interrupt ends it the
-        // way it ends any process.
+        // may be waiting for a terminal to say something: a signal ends it the way
+        // it ends any process.
         Command::Tokens(args) => commands::tokens(args, &context),
+        Command::Version => commands::version(&context),
     };
     match outcome {
         Ok(()) => ExitCode::from(exit_code::SUCCESS),
-        Err(error) => fail(&error, context.json),
+        Err(error) => fail(&error, context.json, context.diagnostics),
     }
 }
 
-/// From now on Ctrl-C (SIGINT, and on Windows Ctrl-Break) cancels the run instead
-/// of ending the process: the scan, the search and the generation stop at their next
-/// step, the command fails with `cancelled`, and what it was writing is removed.
+/// From now on the signals that ask a process to end cancel the run instead of
+/// ending the process: Ctrl-C (SIGINT), SIGTERM (what `kill` and a tool that stops
+/// its child send) and SIGHUP (the terminal went away); on Windows Ctrl-C and
+/// Ctrl-Break. The scan, the search and the generation stop at their next step, the
+/// command fails with `cancelled`, and what it was writing is removed.
 ///
-/// A second interrupt ends the process at once, for a run that cannot get to its
-/// next step (its output is a pipe nobody reads). Nothing is tidied up then: a
-/// temporary file may stay beside the output file.
-fn cancel_on_interrupt(context: &Context) {
+/// A second signal ends the process at once, for a run that cannot get to its next
+/// step (its output is a pipe nobody reads). Nothing is tidied up then: a temporary
+/// file may stay beside the output file.
+fn cancel_on_signal(context: &Context) {
     let cancel = context.cancel.clone();
-    let announce = !context.json;
+    let diagnostics = context.diagnostics;
     let installed = ctrlc::set_handler(move || {
         if cancel.is_cancelled() {
             std::process::exit(i32::from(exit_code::INTERRUPTED));
         }
         cancel.cancel();
-        // After the token: whoever reads this line knows the run is ending.
-        if announce {
-            eprintln!("cfc: interrupted, stopping");
-        }
+        // After the token: whoever reads this knows the run is ending.
+        diagnostics.cancelling();
     });
     if let Err(error) = installed {
-        // The run works without; an interrupt then ends it at once.
-        context.tell(|| format!("cfc: Ctrl-C will not be handled: {error}"));
+        // The run works without; a signal then ends it at once.
+        context
+            .diagnostics
+            .tell(|| format!("signals will not be handled: {error}"));
     }
 }
 
@@ -102,9 +109,10 @@ fn refuse(error: &clap::Error, json: bool) -> ExitCode {
             | ClapErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
     );
     if json && !informative {
-        let rendered = error.render().to_string();
-        let message = rendered.trim().trim_start_matches("error: ");
-        return fail(&CliError::usage(message), true);
+        // What is wrong, without the usage and the tips that follow it: those are
+        // for a person at a terminal, who gets them without `--json`.
+        let failure = CliError::usage(first_line_of_complaint(&error.render().to_string()));
+        return fail(&failure, true, Diagnostics::new(true, false, false));
     }
     // The help goes to standard output, a complaint to standard error.
     let _ = error.print();
@@ -116,15 +124,20 @@ fn refuse(error: &clap::Error, json: bool) -> ExitCode {
     })
 }
 
+/// The sentence a rendered error of clap begins with.
+fn first_line_of_complaint(rendered: &str) -> &str {
+    let line = rendered.trim().lines().next().unwrap_or_default();
+    line.strip_prefix("error: ").unwrap_or(line)
+}
+
 /// Reports `error` and returns the exit code that goes with it: as JSON on standard
-/// output for a tool, as a line on standard error for a person.
-fn fail(error: &CliError, json: bool) -> ExitCode {
+/// output for a tool, on standard error for whoever reads that.
+fn fail(error: &CliError, json: bool, diagnostics: Diagnostics) -> ExitCode {
     if json {
         // If standard output is gone as well, the exit code is all that is left.
         let _ = commands::write_json(&json::ErrorOutput::from(error));
-    } else {
-        eprintln!("cfc: {}", error.message);
     }
+    diagnostics.failed(error);
     ExitCode::from(error.kind.exit_code())
 }
 
@@ -146,5 +159,17 @@ mod tests {
         // Behind `--` it is a path.
         assert!(!asks_for_json(&arguments(&["--", "--json"])));
         assert!(!asks_for_json(&[OsString::from("--json")]));
+    }
+
+    #[test]
+    fn a_complaint_is_its_first_line() {
+        let rendered = "error: unexpected argument '--bogus' found\n\n  tip: to pass \
+                        '--bogus' as a value, use '-- --bogus'\n\nUsage: cfc concat <ROOT>\n";
+        assert_eq!(
+            first_line_of_complaint(rendered),
+            "unexpected argument '--bogus' found"
+        );
+        assert_eq!(first_line_of_complaint("plain\nmore"), "plain");
+        assert_eq!(first_line_of_complaint(""), "");
     }
 }
