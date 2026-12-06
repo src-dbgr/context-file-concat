@@ -380,6 +380,12 @@ impl<'a> Concat<'a> {
         self
     }
 
+    /// The token the run is cancelled through.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn cancellation(&self) -> &CancellationToken {
+        &self.cancellation
+    }
+
     /// Calls `callback` while the run goes on ([`Progress`]), on the thread that
     /// runs it. The callback may borrow from its surroundings and may cancel the
     /// run.
@@ -916,6 +922,20 @@ impl ConcatPlan<'_> {
     /// [`FileHandler`].
     pub fn request(&self) -> &GenerationRequest {
         &self.request
+    }
+
+    /// The token the generation is cancelled through: the one of the run the plan
+    /// is of ([`Concat::cancel_with`]).
+    #[cfg(feature = "tokio")]
+    pub(crate) fn cancellation(&self) -> &CancellationToken {
+        &self.cancellation
+    }
+
+    /// The plan with another token to cancel its generation through.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn cancel_with(mut self, token: CancellationToken) -> Self {
+        self.cancellation = token;
+        self
     }
 
     /// Generates the document and returns it with its [`Report`]. See

@@ -16,6 +16,8 @@
 mod cl100k;
 mod writer;
 
+#[cfg(feature = "tokio")]
+pub use crate::tokio_api::count_tokens_async;
 pub use writer::TokenCountingWriter;
 
 use crate::CancellationToken;

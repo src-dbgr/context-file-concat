@@ -148,7 +148,8 @@
 //! cancelled from another thread or from one of the operation's callbacks.
 //!
 //! A caller on an async runtime keeps them off its executor threads. For Tokio the
-//! feature below does that for the scan and the generation.
+//! feature below does that: for the facade, for the scan, for the generation and for
+//! the token count.
 //!
 //! # Features
 //!
@@ -156,7 +157,7 @@
 //!
 //! | Feature      | What it adds                                                |
 //! | ------------ | ----------------------------------------------------------- |
-//! | `tokio`      | `DirectoryScanner::scan_async`, `DirectoryScanner::scan_in_batches_async` and `FileHandler::generate_async`: the same operations as futures, run on Tokio's blocking pool. A panic of the work becomes [`CoreError::WorkerFailed`], and a future that is dropped cancels its work, as if its token had been cancelled. |
+//! | `tokio`      | The same operations as futures, run on Tokio's blocking pool: the finishers of the facade (`Concat::run_async`, `Concat::write_to_async`, `Concat::plan_async`, and `run_async` and `write_to_async` of a `ConcatPlan`), `DirectoryScanner::scan_async`, `DirectoryScanner::scan_in_batches_async`, `FileHandler::generate_async` and `token_counter::count_tokens_async`. A panic of the work becomes [`CoreError::WorkerFailed`], and a future that is dropped cancels its work, as if its token had been cancelled. |
 //! | `serde`      | `Serialize` and `Deserialize` for the values a caller passes on: [`Report`], [`ReportedFile`], [`SkipReason`], [`Format`], [`FileItem`], [`ScanProgress`]. |
 //! | `local-time` | `Header::local_now`: the header with the local time, as the desktop application shows it. Without it the crate knows UTC only. |
 //!

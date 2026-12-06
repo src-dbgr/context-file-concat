@@ -685,20 +685,16 @@ impl FileHandler {
         cancel: &CancellationToken,
         on_file: impl FnMut(&AppendedFile<'_>),
     ) -> Result<String, CoreError> {
-        Self::generate_until(request, Cancellation::requested_by(cancel), on_file)
+        Self::generate_reading_ahead(
+            request,
+            Cancellation::requested_by(cancel),
+            on_file,
+            read_ahead_limits(),
+        )
     }
 
-    /// [`Self::generate`], ended by whatever `cancellation` stands for.
-    pub(crate) fn generate_until(
-        request: GenerationRequest,
-        cancellation: Cancellation<'_>,
-        on_file: impl FnMut(&AppendedFile<'_>),
-    ) -> Result<String, CoreError> {
-        Self::generate_reading_ahead(request, cancellation, on_file, read_ahead_limits())
-    }
-
-    /// [`Self::generate_until`], reading `limits` ahead of the document. The document
-    /// does not depend on them.
+    /// [`Self::generate`], reading `limits` ahead of the document. The document does
+    /// not depend on them.
     fn generate_reading_ahead(
         request: GenerationRequest,
         cancellation: Cancellation<'_>,

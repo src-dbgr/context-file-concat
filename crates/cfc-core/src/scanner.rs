@@ -758,28 +758,10 @@ impl DirectoryScanner {
     where
         F: FnMut(ScanProgress),
     {
-        self.scan_until(
-            request,
-            Cancellation::requested_by(cancel),
-            progress_callback,
-        )
-    }
-
-    /// [`Self::scan`], ended by whatever `cancellation` stands for.
-    pub(crate) fn scan_until<F>(
-        &self,
-        request: &ScanRequest,
-        cancellation: Cancellation<'_>,
-        progress_callback: F,
-    ) -> Result<ScanListing, CoreError>
-    where
-        F: FnMut(ScanProgress),
-    {
         let collected = Mutex::new(Vec::new());
-        let summary =
-            self.scan_in_batches_until(request, cancellation, progress_callback, |batch| {
-                lock(&collected).extend(batch);
-            })?;
+        let summary = self.scan_in_batches(request, cancel, progress_callback, |batch| {
+            lock(&collected).extend(batch);
+        })?;
         let items = collected
             .into_inner()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -835,26 +817,6 @@ impl DirectoryScanner {
         F: FnMut(ScanProgress),
         B: Fn(Vec<FileItem>) + Sync,
     {
-        self.scan_in_batches_until(
-            request,
-            Cancellation::requested_by(cancel),
-            progress_callback,
-            on_batch,
-        )
-    }
-
-    /// [`Self::scan_in_batches`], ended by whatever `cancellation` stands for.
-    pub(crate) fn scan_in_batches_until<F, B>(
-        &self,
-        request: &ScanRequest,
-        cancellation: Cancellation<'_>,
-        progress_callback: F,
-        on_batch: B,
-    ) -> Result<ScanSummary, CoreError>
-    where
-        F: FnMut(ScanProgress),
-        B: Fn(Vec<FileItem>) + Sync,
-    {
         let mut walker_builder = ignore::WalkBuilder::new(request.project_root());
 
         let rules = Arc::new(IgnoreRules::new(
@@ -880,7 +842,7 @@ impl DirectoryScanner {
         let settings = WalkSettings {
             start_depth: request.start_depth,
             max_file_size: self.max_file_size,
-            cancellation,
+            cancellation: Cancellation::requested_by(cancel),
             progress_throttle: self.progress_throttle,
             batch_limits: self.batch_limits,
         };
