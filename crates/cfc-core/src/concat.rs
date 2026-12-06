@@ -213,7 +213,9 @@ impl<'a> Concat<'a> {
     /// files of the directories above it, up to the repository and not beyond, and
     /// the `.git/info/exclude` of the repository. They decide about the entries of
     /// the project, not about its root: a root the repository ignores is scanned
-    /// all the same. See [`DirectoryScanner::with_ignore_files`].
+    /// all the same. See [`DirectoryScanner::with_ignore_files`]. Where they hide
+    /// every entry of the project, so that a run has nothing to embed, the plan and
+    /// the report name them ([`ConcatPlan::hidden_by_ignore_files_above`]).
     ///
     /// With `false` only the patterns of
     /// [`ignore`](Self::ignore) hide anything, so the run sees what is on disk,
@@ -723,6 +725,27 @@ impl<'a> Concat<'a> {
             files
         });
 
+        // A scan that lists nothing because the ignore files above the project
+        // hide every entry of it is one its caller cannot make sense of by looking
+        // at the project: the files are remembered, to be named.
+        let nothing_listed = [
+            &listing.items,
+            &listing.too_large,
+            &listing.links_out_of_project,
+            &listing.special_files,
+            &listing.links_into_vcs_metadata,
+        ]
+        .iter()
+        .all(|entries| entries.is_empty());
+        let mut hidden_by_ignore_files_above: Vec<PathBuf> = match nothing_listed {
+            true => listing
+                .hidden_from_above
+                .iter()
+                .map(|hidden| hidden.ignore_file.clone())
+                .collect(),
+            false => Vec::new(),
+        };
+
         // What is left aside is no part of the run from here on.
         let mut excluded = Vec::new();
         if !excluded_files.is_empty() {
@@ -927,6 +950,12 @@ impl<'a> Concat<'a> {
                 .collect::<Vec<Option<u64>>>()
         };
 
+        // A file that was named is in the document whatever hides it: the document
+        // is not empty then, and there is nothing to explain.
+        if !selected_files.is_empty() {
+            hidden_by_ignore_files_above.clear();
+        }
+
         // What the tree is drawn from, if it is not the listing of the scan.
         let tree_of_the_selection = (tree && tree_scope == TreeScope::Selection)
             .then(|| items_of_selection(&root, &selected_files));
@@ -969,6 +998,7 @@ impl<'a> Concat<'a> {
             selected_sizes,
             left_out,
             excluded,
+            hidden_by_ignore_files_above,
             cancellation,
             on_progress,
         })
@@ -1027,6 +1057,16 @@ fn add_to_listing(listing: &mut crate::ScanListing, more: crate::ScanListing) {
         &mut listing.links_into_vcs_metadata,
         more.links_into_vcs_metadata,
     );
+    for hidden in more.hidden_from_above {
+        let known = listing
+            .hidden_from_above
+            .iter_mut()
+            .find(|known| known.ignore_file == hidden.ignore_file);
+        match known {
+            Some(known) => known.entries += hidden.entries,
+            None => listing.hidden_from_above.push(hidden),
+        }
+    }
 }
 
 /// The matchers a file name has to satisfy one of: one per extension, each with the
@@ -1327,6 +1367,8 @@ pub struct ConcatPlan<'a> {
     left_out: Vec<ReportedFile>,
     /// The files of the project that were left aside ([`Concat::exclude_files`]).
     excluded: Vec<PathBuf>,
+    /// See [`ConcatPlan::hidden_by_ignore_files_above`].
+    hidden_by_ignore_files_above: Vec<PathBuf>,
     cancellation: CancellationToken,
     on_progress: Option<ProgressCallback<'a>>,
 }
@@ -1358,6 +1400,19 @@ impl ConcatPlan<'_> {
     /// which would have been part of the tree and candidates for the document.
     pub fn excluded(&self) -> &[PathBuf] {
         &self.excluded
+    }
+
+    /// Why there is nothing, where the reason does not show in the project: the
+    /// ignore files of the directories above the project (git applies them to a
+    /// project below the root of its repository, see
+    /// [`Concat::ignore_files`]) that between them hid every entry of it, sorted
+    /// by path. Empty unless the scan listed nothing at all, no file is selected,
+    /// and such files hid entries: a `.gitignore` with `*` in a home directory
+    /// that is a repository does that to every directory below it. A front end
+    /// tells its caller ([`Report::hidden_by_ignore_files_above`] is the same for
+    /// the run); [`Concat::ignore_files`]`(false)` lists what they hide.
+    pub fn hidden_by_ignore_files_above(&self) -> &[PathBuf] {
+        &self.hidden_by_ignore_files_above
     }
 
     /// The sum of the sizes of the files the document will have a block for, in
@@ -1455,6 +1510,7 @@ impl ConcatPlan<'_> {
             selected_sizes,
             left_out: mut files,
             excluded: _,
+            hidden_by_ignore_files_above,
             cancellation,
             mut on_progress,
         } = self;
@@ -1552,6 +1608,7 @@ impl ConcatPlan<'_> {
                 format,
                 bytes,
                 files,
+                hidden_by_ignore_files_above,
             },
         ))
     }
@@ -1591,6 +1648,14 @@ pub struct Report {
     /// Every file that passed the filters, sorted by path: those in the document
     /// (in its order), and those that were left out of it.
     pub files: Vec<ReportedFile>,
+    /// The ignore files above the project that hid every entry of it, if that is
+    /// why the document has no file: see
+    /// [`ConcatPlan::hidden_by_ignore_files_above`]. Empty otherwise.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub hidden_by_ignore_files_above: Vec<PathBuf>,
 }
 
 impl Report {
@@ -2878,6 +2943,86 @@ mod tests {
             told(&root, &searched.report),
             [".git/config (vcs_metadata)"]
         );
+    }
+
+    /// A repository whose `.gitignore` hides everything (a home directory that
+    /// keeps its dotfiles in git), and a directory of notes below it.
+    fn notes_below_a_repository_that_ignores_everything() -> (TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let notes = home.join("dev/notes");
+        fs::create_dir_all(notes.join("sub")).unwrap();
+        fs::create_dir_all(home.join(".git")).unwrap();
+        fs::write(home.join(".gitignore"), "*\n").unwrap();
+        fs::write(notes.join("a.md"), "# a\n").unwrap();
+        fs::write(notes.join("sub/b.md"), "# b\n").unwrap();
+        (dir, home, notes)
+    }
+
+    /// A project whose every entry is hidden by an ignore file above it gives an
+    /// empty document, as git has it. The plan and the report say which file did
+    /// that: nothing in the project does.
+    #[test]
+    fn a_run_emptied_by_an_ignore_file_above_the_project_names_the_file() {
+        let (_dir, home, notes) = notes_below_a_repository_that_ignores_everything();
+        let ignore_files = [home.canonicalize().unwrap().join(".gitignore")];
+
+        let plan = concat(&notes).plan().unwrap();
+        assert!(plan.files().is_empty() && plan.left_out().is_empty());
+        assert_eq!(plan.hidden_by_ignore_files_above(), ignore_files);
+        let output = plan.run().unwrap();
+        assert_eq!(output.report.hidden_by_ignore_files_above, ignore_files);
+        assert!(output.report.files.is_empty());
+        // Named directories: the same.
+        for named in [&["sub"][..], &["sub", "."]] {
+            let plan = concat(&notes)
+                .only_files(named.iter().copied())
+                .tree(false)
+                .plan()
+                .unwrap();
+            assert_eq!(
+                plan.hidden_by_ignore_files_above(),
+                ignore_files,
+                "{named:?}"
+            );
+        }
+
+        // Nothing to say where the document is not empty, or not for that reason.
+        let quiet = |concat: Concat<'_>| {
+            let plan = concat.plan().unwrap();
+            let hidden = plan.hidden_by_ignore_files_above().to_vec();
+            assert_eq!(
+                plan.run().unwrap().report.hidden_by_ignore_files_above,
+                hidden
+            );
+            hidden.is_empty()
+        };
+        // A file that is named is embedded.
+        assert!(quiet(concat(&notes).only_files(["a.md"])));
+        // Without the ignore files, and as the repository itself sees it.
+        assert!(quiet(concat(&notes).ignore_files(false)));
+        assert!(quiet(concat(&home)));
+        // A run that keeps to its project reads no file above it.
+        assert!(quiet(concat(&notes).keep_to_project(true)));
+        // Something is listed: the rule above is one among others.
+        fs::write(home.join(".gitignore"), "*.md\n").unwrap();
+        fs::write(notes.join("c.txt"), "c\n").unwrap();
+        assert!(quiet(concat(&notes)));
+        assert!(quiet(concat(&notes).extension("md")));
+        // An empty project is empty.
+        fs::write(home.join(".gitignore"), "*\n").unwrap();
+        fs::create_dir_all(home.join("dev/empty")).unwrap();
+        assert!(quiet(concat(&home.join("dev/empty"))));
+
+        // A run that keeps to its project and may read up there says the same.
+        let mut readable = Boundary::new();
+        readable.add(&home).unwrap();
+        let kept = concat(&notes)
+            .keep_to_project(true)
+            .parent_ignore_files_within(readable)
+            .plan()
+            .unwrap();
+        assert_eq!(kept.hidden_by_ignore_files_above(), ignore_files);
     }
 
     /// The root is no way around it: a run that keeps to its project has no
