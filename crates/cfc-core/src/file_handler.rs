@@ -33,7 +33,8 @@ const BINARY_CONTENT_MARKER: &str = "[BINARY OR NON-UTF8 FILE - CONTENT SKIPPED]
 /// (`[FILE TOO LARGE: <size> bytes - CONTENT SKIPPED]`), for the estimate.
 const TOO_LARGE_MARKER_SIZE_ESTIMATE: u64 = 64;
 
-/// Why a document holds a marker instead of the content of a file.
+/// Why a document does not hold the content of a file: it holds a marker instead,
+/// or, for [`Directory`](Self::Directory), nothing at all.
 ///
 /// More reasons may follow: match with a wildcard arm.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,16 +60,24 @@ pub enum SkipReason {
         /// What the operating system said.
         message: String,
     },
+    /// The entry is a directory, or a link to one (which a scan lists as an entry
+    /// of its own and does not follow): it has no content. Such an entry gets no
+    /// block in the document, not even a marker, and the generation does not
+    /// report it; the reason is for those who account for every entry of a
+    /// selection (the [`Report`](crate::Report) of a run).
+    Directory,
 }
 
 impl SkipReason {
-    /// The name of the reason: `binary`, `too_large` or `unreadable`. It is what the
-    /// format [`Xml`](Format::Xml) writes and what the feature `serde` writes.
+    /// The name of the reason: `binary`, `too_large`, `unreadable` or `directory`.
+    /// It is what the format [`Xml`](Format::Xml) writes and what the feature
+    /// `serde` writes.
     pub fn name(&self) -> &'static str {
         match self {
             SkipReason::Binary => "binary",
             SkipReason::TooLarge { .. } => "too_large",
             SkipReason::Unreadable { .. } => "unreadable",
+            SkipReason::Directory => "directory",
         }
     }
 
@@ -83,6 +92,8 @@ impl SkipReason {
             SkipReason::Unreadable { message } => {
                 format!("[FILE UNREADABLE: {message} - CONTENT SKIPPED]")
             }
+            // Never shown: a directory has no block.
+            SkipReason::Directory => "[DIRECTORY - NO CONTENT]".to_string(),
         }
     }
 }
