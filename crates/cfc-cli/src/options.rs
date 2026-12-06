@@ -127,7 +127,6 @@ mod tests {
     use super::*;
     use cfc_core::CoreError;
     use std::fs;
-    use std::path::Path;
 
     fn project() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -261,7 +260,7 @@ mod tests {
         let document = |links_out_of_project: bool| {
             let options = RunOptions {
                 links_out_of_project,
-                ..RunOptions::new(Path::new(&root))
+                ..RunOptions::new(&root)
             };
             options.to_concat(&never()).run().unwrap().document
         };
