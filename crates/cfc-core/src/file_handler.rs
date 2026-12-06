@@ -211,6 +211,7 @@ impl<S: Sink> Document<'_, S> {
 /// The sink did not take what it was handed.
 fn write_error(error: io::Error) -> CoreError {
     CoreError::Write {
+        kind: error.kind(),
         message: error.to_string(),
     }
 }
@@ -1732,6 +1733,7 @@ mod tests {
         assert_eq!(
             document.append(&Part::new().with("a")),
             Err(CoreError::Write {
+                kind: io::ErrorKind::Other,
                 message: "no space left".to_string()
             })
         );
@@ -2856,7 +2858,10 @@ mod tests {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             let room = self.capacity - self.taken.len();
             if room == 0 {
-                return Err(io::Error::other("the disk is full"));
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "the disk is full",
+                ));
             }
             let taken = bytes.len().min(room);
             self.taken.extend_from_slice(&bytes[..taken]);
@@ -2891,7 +2896,9 @@ mod tests {
         );
         assert_eq!(
             result,
+            // With the kind of the failure, for a caller that tells them apart.
             Err(CoreError::Write {
+                kind: io::ErrorKind::StorageFull,
                 message: "the disk is full".to_string()
             })
         );

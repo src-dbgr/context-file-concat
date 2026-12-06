@@ -25,6 +25,10 @@ pub enum CoreError {
     /// stands.
     #[error("The output could not be written: {message}")]
     Write {
+        /// What kind of failure the writer reported, for a caller that treats some
+        /// of them in a way of their own (a reader that closed its pipe:
+        /// [`BrokenPipe`](std::io::ErrorKind::BrokenPipe)).
+        kind: std::io::ErrorKind,
         /// What the writer said.
         message: String,
     },
