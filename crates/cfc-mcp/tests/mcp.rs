@@ -1,0 +1,1175 @@
+//! The binary `cfc-mcp` as an MCP client meets it: a process that speaks JSON-RPC
+//! on standard input and output.
+//!
+//! Every test starts the server on directories below a temporary one and talks to
+//! it the way a client does. What a document or a plan has to look like is not
+//! tested here (that is the core's to say): what the server answers is compared
+//! with what the facade of the core, and the JSON of `cfc`, make of the same
+//! options.
+
+use cfc_cli::json::{ConcatOutput, PlanOutput, TokensOutput};
+use cfc_core::token_counter::count_tokens;
+use cfc_core::{CancellationToken, Concat, Format, Header};
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread::JoinHandle;
+use std::time::Duration;
+use tempfile::TempDir;
+
+/// How long a test waits for an answer of the server before it gives up.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// The version of the protocol the tests speak.
+const PROTOCOL: &str = "2025-06-18";
+
+// --- the client ---------------------------------------------------------------
+
+/// A client of a running server.
+struct Client {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    /// What the server writes to standard output, message by message.
+    messages: Receiver<Value>,
+    stderr: JoinHandle<String>,
+    /// The notifications that arrived while a response was waited for.
+    notifications: Vec<Value>,
+    last_id: u64,
+}
+
+/// What a server left behind when its client went away.
+struct Ended {
+    status: ExitStatus,
+    stderr: String,
+    /// The messages nobody had read.
+    unread: Vec<Value>,
+}
+
+impl Client {
+    /// Starts the server with `arguments`, without the handshake.
+    fn spawn(arguments: &[&std::ffi::OsStr]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_cfc-mcp"))
+            .args(arguments)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let (sender, messages) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in stdout.lines() {
+                let line = line.unwrap();
+                // Standard output carries the protocol and nothing else: every
+                // line is a message.
+                let message: Value = serde_json::from_str(&line).unwrap_or_else(|error| {
+                    panic!("no JSON on standard output: {line:?}: {error}")
+                });
+                assert_eq!(message["jsonrpc"], "2.0", "{line}");
+                if sender.send(message).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut stderr = child.stderr.take().unwrap();
+        let stderr = std::thread::spawn(move || {
+            let mut text = String::new();
+            stderr.read_to_string(&mut text).unwrap();
+            text
+        });
+        Self {
+            stdin: child.stdin.take(),
+            child,
+            messages,
+            stderr,
+            notifications: Vec::new(),
+            last_id: 0,
+        }
+    }
+
+    /// Starts the server on `roots` with more `options`, and shakes hands.
+    fn start_with(roots: &[&Path], options: &[&str]) -> (Self, Value) {
+        let mut arguments: Vec<&std::ffi::OsStr> = Vec::new();
+        for root in roots {
+            arguments.extend(["--root".as_ref(), root.as_os_str()]);
+        }
+        arguments.extend(options.iter().map(std::ffi::OsStr::new));
+        let mut client = Self::spawn(&arguments);
+        let initialized = client.request(
+            "initialize",
+            json!({
+                "protocolVersion": PROTOCOL,
+                "capabilities": {},
+                "clientInfo": {"name": "cfc-mcp-tests", "version": "0"},
+            }),
+        );
+        client.notify("notifications/initialized", json!({}));
+        (client, initialized)
+    }
+
+    /// Starts the server on `roots`.
+    fn start(roots: &[&Path]) -> Self {
+        Self::start_with(roots, &[]).0
+    }
+
+    fn write(&mut self, message: &Value) {
+        self.write_line(&message.to_string());
+    }
+
+    fn write_line(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().unwrap();
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    /// Sends a request and returns its number, without waiting for the answer.
+    fn send(&mut self, method: &str, params: Value) -> u64 {
+        self.last_id += 1;
+        let id = self.last_id;
+        self.write(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        id
+    }
+
+    fn notify(&mut self, method: &str, params: Value) {
+        self.write(&json!({"jsonrpc": "2.0", "method": method, "params": params}));
+    }
+
+    /// The answer to the request `id`: its response or its error. Notifications
+    /// that arrive before it are kept.
+    #[track_caller]
+    fn answer(&mut self, id: u64) -> Value {
+        loop {
+            let message = self
+                .messages
+                .recv_timeout(PATIENCE)
+                .unwrap_or_else(|error| panic!("no answer to request {id}: {error}"));
+            if message.get("id") == Some(&json!(id)) {
+                return message;
+            }
+            assert!(
+                message.get("id").is_none() && message["method"].is_string(),
+                "an answer nobody asked for: {message}"
+            );
+            self.notifications.push(message);
+        }
+    }
+
+    /// Sends a request and returns the result of its response.
+    #[track_caller]
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send(method, params);
+        let answer = self.answer(id);
+        assert!(answer.get("error").is_none(), "{method} failed: {answer}");
+        answer["result"].clone()
+    }
+
+    /// Calls a tool and returns the result of the call, failed or not.
+    #[track_caller]
+    fn call(&mut self, tool: &str, arguments: Value) -> ToolResult {
+        ToolResult(self.request("tools/call", json!({"name": tool, "arguments": arguments})))
+    }
+
+    /// Closes the connection and waits for the server to end.
+    fn close(mut self) -> Ended {
+        drop(self.stdin.take());
+        let status = self.child.wait().unwrap();
+        Ended {
+            status,
+            stderr: self.stderr.join().unwrap(),
+            unread: self.messages.iter().collect(),
+        }
+    }
+}
+
+/// The result of a tool call.
+#[derive(Debug)]
+struct ToolResult(Value);
+
+impl ToolResult {
+    /// The text blocks of the result.
+    #[track_caller]
+    fn texts(&self) -> Vec<&str> {
+        self.0["content"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no content: {}", self.0))
+            .iter()
+            .map(|block| {
+                assert_eq!(block["type"], "text", "{block}");
+                block["text"].as_str().unwrap()
+            })
+            .collect()
+    }
+
+    /// The JSON of a tool that succeeded: its structured content, which the last
+    /// text block spells out as `cfc` would write it. The texts before it are
+    /// returned with it.
+    #[track_caller]
+    fn succeeded(&self) -> (Vec<&str>, &Value) {
+        assert_eq!(self.0["isError"], false, "{}", self.0);
+        let mut texts = self.texts();
+        let structured = &self.0["structuredContent"];
+        assert_eq!(structured["schema_version"], 1, "{}", self.0);
+        let json = texts.pop().unwrap();
+        assert!(!json.contains('\n'), "one line: {json}");
+        assert_eq!(&serde_json::from_str::<Value>(json).unwrap(), structured);
+        (texts, structured)
+    }
+
+    /// The error of a tool that failed with `kind`, and the hint that follows it,
+    /// if one does.
+    #[track_caller]
+    fn failed(&self, kind: &str) -> (&Value, Option<&str>) {
+        assert_eq!(self.0["isError"], true, "{}", self.0);
+        let structured = &self.0["structuredContent"];
+        assert_eq!(structured["schema_version"], 1, "{}", self.0);
+        let error = &structured["error"];
+        assert_eq!(error["kind"], kind, "{}", self.0);
+        assert!(error["message"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()));
+        assert!(error.get("path").is_some(), "{error}");
+        let texts = self.texts();
+        assert_eq!(
+            &serde_json::from_str::<Value>(texts[0]).unwrap(),
+            structured
+        );
+        assert!(texts.len() <= 2, "{texts:?}");
+        (error, texts.get(1).copied())
+    }
+}
+
+// --- the projects ---------------------------------------------------------------
+
+/// A temporary directory, resolved as the server resolves the paths it is given,
+/// with a project named `project` in a directory the server is to serve, and a
+/// directory beside it that it is not:
+///
+/// ```text
+/// served/project/
+/// ├── docs/guide.md         "# Guide\nSee Main.\n"
+/// ├── src/lib.rs            "pub fn lib() {}\n"
+/// ├── src/main.rs           "fn main() { lib(); }\n"
+/// ├── target/out.log        (ignored by .gitignore)
+/// ├── .gitignore            "target/\n"
+/// ├── logo.png              (binary)
+/// └── notes.txt             "main points\n"
+/// outside/secret.txt        "not for the agent\n"
+/// ```
+struct Fixture {
+    _dir: TempDir,
+    base: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(dir.path()).unwrap();
+        let root = base.join("served").join("project");
+        for directory in ["docs", "src", "target"] {
+            fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        fs::write(root.join("docs/guide.md"), "# Guide\nSee Main.\n").unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn lib() {}\n").unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() { lib(); }\n").unwrap();
+        fs::write(root.join("target/out.log"), "built\n").unwrap();
+        fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        fs::write(root.join("logo.png"), [0x89, b'P', b'N', b'G', 0, 1, 2]).unwrap();
+        fs::write(root.join("notes.txt"), "main points\n").unwrap();
+        fs::create_dir(base.join("outside")).unwrap();
+        fs::write(base.join("outside/secret.txt"), "not for the agent\n").unwrap();
+        Self { _dir: dir, base }
+    }
+
+    /// The directory the server serves.
+    fn served(&self) -> PathBuf {
+        self.base.join("served")
+    }
+
+    fn project(&self) -> PathBuf {
+        self.served().join("project")
+    }
+
+    fn outside(&self) -> PathBuf {
+        self.base.join("outside")
+    }
+
+    /// A server on the served directory.
+    fn client(&self) -> Client {
+        Client::start(&[&self.served()])
+    }
+}
+
+/// The run of the facade a tool call without arguments is compared with: what the
+/// server makes of the defaults.
+fn facade(root: &Path) -> Concat<'static> {
+    Concat::new(root)
+        .header(Header::None)
+        .links_out_of_project(false)
+}
+
+/// A value as JSON that is the same on every machine: the temporary directory is
+/// `[TMP]`, paths are written with `/`, and the fields of an object are in the
+/// order of their names.
+fn portable(value: &Value, temporary: &Path) -> String {
+    fn walk(value: &Value, temporary: &str) -> Value {
+        match value {
+            Value::String(text) if text.contains(temporary) => {
+                Value::String(text.replace(temporary, "[TMP]").replace('\\', "/"))
+            }
+            Value::Array(values) => values.iter().map(|value| walk(value, temporary)).collect(),
+            Value::Object(fields) => {
+                let mut names: Vec<&String> = fields.keys().collect();
+                names.sort();
+                let mut sorted = serde_json::Map::new();
+                for name in names {
+                    let field = match (&fields[name], name.as_str()) {
+                        (Value::String(text), "display_path") => {
+                            Value::String(text.replace('\\', "/"))
+                        }
+                        (field, _) => walk(field, temporary),
+                    };
+                    sorted.insert(name.clone(), field);
+                }
+                Value::Object(sorted)
+            }
+            other => other.clone(),
+        }
+    }
+    serde_json::to_string_pretty(&walk(value, temporary.to_str().unwrap())).unwrap()
+}
+
+/// The relative paths of the files of a JSON result that `keep` keeps.
+fn files_where(result: &Value, keep: impl Fn(&Value) -> bool) -> Vec<&str> {
+    result["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|file| keep(file))
+        .map(|file| file["relative_path"].as_str().unwrap())
+        .collect()
+}
+
+/// The files whose content is in the document of a JSON result.
+fn embedded(result: &Value) -> Vec<&str> {
+    files_where(result, |file| {
+        file["in_document"] == true && file["skipped"].is_null()
+    })
+}
+
+// --- the handshake and the tools -------------------------------------------------
+
+#[test]
+fn the_server_introduces_itself() {
+    let fixture = Fixture::new();
+    let (client, initialized) = Client::start_with(&[&fixture.served()], &[]);
+
+    assert_eq!(initialized["protocolVersion"], PROTOCOL);
+    assert_eq!(initialized["serverInfo"]["name"], "cfc-mcp");
+    assert_eq!(
+        initialized["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(initialized["capabilities"]["tools"].is_object());
+    // It says where it reads and how much it returns: a model has nothing else to
+    // go by.
+    let instructions = initialized["instructions"].as_str().unwrap();
+    let served = fixture.served();
+    assert!(
+        instructions.contains(served.to_str().unwrap()),
+        "{instructions}"
+    );
+    assert!(instructions.contains("4194304 bytes"), "{instructions}");
+    assert!(instructions.contains("`plan` first"), "{instructions}");
+
+    let ended = client.close();
+    assert!(ended.status.success(), "{}", ended.stderr);
+    assert_eq!(ended.stderr, "");
+    assert!(ended.unread.is_empty(), "{:?}", ended.unread);
+}
+
+/// The tools as a client lists them: their names, what they say about themselves,
+/// and the schema of their arguments. A change here is a change of what a model
+/// reads.
+#[test]
+fn the_tools_are_listed_with_their_schemas() {
+    let fixture = Fixture::new();
+    let mut client = fixture.client();
+    let listed = client.request("tools/list", json!({}));
+
+    let tools = listed["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["concat", "count_tokens", "plan"]);
+    for tool in tools {
+        // Nothing is written, nothing is reached beyond the file system, and a
+        // call can be repeated.
+        assert_eq!(
+            tool["annotations"],
+            json!({
+                "title": tool["annotations"]["title"],
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            }),
+            "{}",
+            tool["name"]
+        );
+        assert_eq!(tool["inputSchema"]["type"], "object");
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+    }
+    insta::assert_snapshot!("tools", portable(&listed["tools"], &fixture.base));
+}
+
+#[test]
+fn plan_tells_what_a_run_would_embed() {
+    let fixture = Fixture::new();
+    let root = fixture.project();
+    let mut client = fixture.client();
+
+    let result = client.call("plan", json!({"root": "project"}));
+    let (texts, plan) = result.succeeded();
+
+    // The JSON is that of `cfc plan --json` for the same run.
+    let expected = facade(&root).plan().unwrap();
+    let files = expected.expected_files().unwrap();
+    assert_eq!(
+        plan,
+        &serde_json::to_value(PlanOutput::new(&expected, &files)).unwrap()
+    );
+    assert_eq!(plan["root"], json!(root));
+    assert_eq!(
+        embedded(plan),
+        [
+            ".gitignore",
+            "docs/guide.md",
+            "notes.txt",
+            "src/lib.rs",
+            "src/main.rs"
+        ]
+    );
+    // The sentence before it sums it up.
+    assert_eq!(
+        texts,
+        [format!(
+            "5 files selected (75 bytes), 1 left out, about {} bytes (plain)",
+            expected.estimated_size()
+        )]
+    );
+    insta::assert_snapshot!("plan", portable(plan, &fixture.base));
+
+    // The filters are those of the facade.
+    let result = client.call(
+        "plan",
+        json!({
+            "root": root,
+            "extensions": ["rs", "md"],
+            "ignore": ["lib.rs"],
+            "format": "markdown",
+        }),
+    );
+    let (_, plan) = result.succeeded();
+    assert_eq!(embedded(plan), ["docs/guide.md", "src/main.rs"]);
+    assert_eq!(plan["format"], "markdown");
+    let result = client.call(
+        "plan",
+        json!({"root": "project", "content_contains": "MAIN", "use_ignore_files": false}),
+    );
+    assert_eq!(
+        embedded(result.succeeded().1),
+        ["docs/guide.md", "notes.txt", "src/main.rs"]
+    );
+    let result = client.call(
+        "plan",
+        json!({"root": "project", "files": ["notes.txt", "target/out.log", "missing.txt"]}),
+    );
+    assert_eq!(
+        embedded(result.succeeded().1),
+        ["missing.txt", "notes.txt", "target/out.log"]
+    );
+
+    // Without a root: the directory the server serves.
+    let result = client.call("plan", json!({}));
+    let (_, plan) = result.succeeded();
+    assert_eq!(plan["root"], json!(fixture.served()));
+    assert_eq!(plan["counts"]["selected"], 5);
+}
+
+#[test]
+fn concat_returns_the_document_and_what_it_is_made_of() {
+    let fixture = Fixture::new();
+    let root = fixture.project();
+    let mut client = fixture.client();
+
+    for format in Format::ALL {
+        let result = client.call(
+            "concat",
+            json!({"root": "project", "format": format.name()}),
+        );
+        let (texts, summary) = result.succeeded();
+
+        // The document is that of the facade, and the JSON that of
+        // `cfc concat --json`, which does not hold the document a second time.
+        let expected = facade(&root).format(*format).run().unwrap();
+        assert_eq!(texts, [expected.document.as_str()], "{format}");
+        assert_eq!(
+            summary,
+            &serde_json::to_value(ConcatOutput::new(&expected.report, None)).unwrap(),
+            "{format}"
+        );
+        assert_eq!(summary["document"], Value::Null);
+        assert_eq!(summary["output"], Value::Null);
+        assert_eq!(summary["tokens"], Value::Null);
+        assert_eq!(summary["bytes"], expected.document.len());
+    }
+
+    // The options that shape the document, and the tokens on request.
+    let result = client.call(
+        "concat",
+        json!({
+            "root": "project",
+            "include": ["src/"],
+            "tree": false,
+            "absolute_paths": true,
+            "binary_markers": true,
+            "count_tokens": true,
+        }),
+    );
+    let (texts, summary) = result.succeeded();
+    let expected = facade(&root)
+        .include(["src/"])
+        .tree(false)
+        .relative_paths(false)
+        .binary_markers(true)
+        .run()
+        .unwrap();
+    assert_eq!(texts, [expected.document.as_str()]);
+    let tokens = count_tokens(&expected.document, &CancellationToken::new()).unwrap();
+    assert_eq!(
+        summary,
+        &serde_json::to_value(ConcatOutput::new(&expected.report, Some(tokens))).unwrap()
+    );
+    assert_eq!(
+        summary["tokens"],
+        json!({"encoding": "cl100k_base", "count": tokens})
+    );
+
+    // A header only on request: without one, a document is the same every time.
+    let with_header = client.call("concat", json!({"root": "project", "header": true}));
+    let (texts, _) = with_header.succeeded();
+    let without = facade(&root).run().unwrap().document;
+    assert!(texts[0].ends_with(&without) && texts[0].len() > without.len());
+
+    // The summary of a run, as a client reads it.
+    let result = client.call("concat", json!({"root": "project", "count_tokens": true}));
+    insta::assert_snapshot!("concat", portable(result.succeeded().1, &fixture.base));
+}
+
+#[test]
+fn count_tokens_counts_a_text() {
+    let fixture = Fixture::new();
+    let mut client = fixture.client();
+    let text = "Counting tokens is a step of its own.\n".repeat(50);
+
+    let result = client.call("count_tokens", json!({"text": text}));
+    let (texts, counted) = result.succeeded();
+    let tokens = count_tokens(&text, &CancellationToken::new()).unwrap();
+    assert_eq!(
+        counted,
+        &serde_json::to_value(TokensOutput::new(None, text.len() as u64, tokens)).unwrap()
+    );
+    assert_eq!(
+        texts,
+        [format!(
+            "{tokens} tokens (cl100k_base), {} bytes",
+            text.len()
+        )]
+    );
+
+    let result = client.call("count_tokens", json!({"text": ""}));
+    assert_eq!(result.succeeded().1["tokens"]["count"], 0);
+}
+
+// --- the roots -------------------------------------------------------------------
+
+/// A project outside the directories the server serves is refused, however it is
+/// named, and whether it is there or not; nothing of it is told.
+#[test]
+fn a_root_outside_the_served_directories_is_refused() {
+    let fixture = Fixture::new();
+    let mut client = fixture.client();
+    let outside = fixture.outside();
+    let served = fixture.served();
+
+    let roots = [
+        json!(outside),
+        json!(outside.join("missing")),
+        json!(fixture.base),
+        json!(".."),
+        json!("../outside"),
+        json!("project/../../outside"),
+        json!(served.join("..").join("outside")),
+    ];
+    for tool in ["plan", "concat"] {
+        for root in &roots {
+            let result = client.call(tool, json!({"root": root}));
+            let (error, hint) = result.failed("outside_project");
+            let message = error["message"].as_str().unwrap();
+            assert!(message.starts_with("Outside the project: "), "{message}");
+            assert!(!result.0.to_string().contains("not for the agent"));
+            // What can be done about it: the hint names where the server reads.
+            let hint = hint.unwrap();
+            assert!(hint.contains(served.to_str().unwrap()), "{hint}");
+        }
+    }
+    // A directory below a served one that is not there is said to be not there.
+    let result = client.call("plan", json!({"root": "project/missing"}));
+    let (error, hint) = result.failed("io");
+    assert_eq!(error["path"], json!(served.join("project").join("missing")));
+    assert_eq!(hint, None);
+    // A file is no project.
+    let result = client.call("plan", json!({"root": "project/notes.txt"}));
+    result.failed("io");
+}
+
+/// A server on several directories serves each of them, and a relative root is
+/// relative to the first.
+#[test]
+fn every_served_directory_is_served() {
+    let fixture = Fixture::new();
+    let (served, outside) = (fixture.served(), fixture.outside());
+    let mut client = Client::start(&[&outside, &served]);
+
+    let result = client.call("concat", json!({"tree": false}));
+    let (texts, summary) = result.succeeded();
+    assert_eq!(summary["root"], json!(outside));
+    assert!(texts[0].contains("not for the agent\n"));
+    let result = client.call("plan", json!({"root": served.join("project")}));
+    assert_eq!(result.succeeded().1["counts"]["selected"], 5);
+    client
+        .call("plan", json!({"root": fixture.base}))
+        .failed("outside_project");
+}
+
+/// The files a call names are files of its project: no path leads out of it.
+#[test]
+fn a_named_file_outside_the_project_is_refused() {
+    let fixture = Fixture::new();
+    let mut client = fixture.client();
+    let secret = fixture.outside().join("secret.txt");
+
+    let files = [
+        json!(["../../outside/secret.txt"]),
+        json!(["notes.txt", "../../outside/secret.txt"]),
+        json!(["src/../../../outside/secret.txt"]),
+        json!([secret]),
+        json!(["../../outside/missing.txt"]),
+        // Below a served directory, and not of this project.
+        json!(["../other.txt"]),
+    ];
+    for tool in ["plan", "concat"] {
+        for files in &files {
+            let result = client.call(tool, json!({"root": "project", "files": files}));
+            result.failed("outside_project");
+            assert!(!result.0.to_string().contains("not for the agent"));
+        }
+    }
+    // A directory is no file.
+    let result = client.call("concat", json!({"root": "project", "files": ["src"]}));
+    result.failed("not_a_file");
+}
+
+/// Links are where a project could reach beyond itself. None of them does: a root
+/// that is a link out of the served directories is refused, a linked directory is
+/// not entered, and a file that is a link to something outside is neither read nor
+/// searched, named or not. The report says which links were left aside.
+#[cfg(unix)]
+#[test]
+fn no_link_leads_out_of_the_served_directories() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let (root, outside) = (fixture.project(), fixture.outside());
+    symlink(&outside, fixture.served().join("way-out")).unwrap();
+    symlink(&outside, root.join("linked-dir")).unwrap();
+    symlink(outside.join("secret.txt"), root.join("pointer.txt")).unwrap();
+    symlink("../../../outside/secret.txt", root.join("src/relative.txt")).unwrap();
+    symlink(root.join("pointer.txt"), root.join("hop.txt")).unwrap();
+    symlink("notes.txt", root.join("inside.txt")).unwrap();
+    let mut client = fixture.client();
+    let leaks = |result: &ToolResult| result.0.to_string().contains("not for the agent");
+
+    // A root that is a link out, and what lies behind it.
+    for root in ["way-out", "project/linked-dir", "way-out/missing"] {
+        let result = client.call("concat", json!({"root": root}));
+        result.failed("outside_project");
+        assert!(!leaks(&result));
+    }
+
+    // The project as a whole: the links that lead out are named and not read.
+    let result = client.call("concat", json!({"root": "project"}));
+    let (texts, summary) = result.succeeded();
+    assert!(!leaks(&result));
+    assert_eq!(
+        files_where(summary, |file| {
+            file["skipped"]["reason"] == "link_out_of_project"
+        }),
+        ["hop.txt", "linked-dir", "pointer.txt", "src/relative.txt"]
+    );
+    for name in ["pointer.txt", "relative.txt", "hop.txt", "linked-dir"] {
+        assert!(!texts[0].contains(name), "{name}");
+    }
+    // A link that stays inside is a file of the project.
+    assert!(embedded(summary).contains(&"inside.txt"));
+    assert!(texts[0].contains("inside.txt\n===FILE-START===\nmain points\n"));
+    let expected = facade(&root).run().unwrap();
+    assert_eq!(texts, [expected.document.as_str()]);
+
+    // Nothing is found in what such a link leads to: a search is no way to read it.
+    for tool in ["plan", "concat"] {
+        let result = client.call(
+            tool,
+            json!({"root": "project", "content_contains": "not for the agent"}),
+        );
+        let (_, found) = result.succeeded();
+        assert_eq!(found["files"], json!([]));
+        assert!(!leaks(&result));
+    }
+
+    // Named, such a link fails the call, and so does a file behind a linked
+    // directory, whether it is there or not.
+    for file in [
+        "pointer.txt",
+        "src/relative.txt",
+        "hop.txt",
+        "linked-dir/secret.txt",
+        "linked-dir/missing.txt",
+        "linked-dir",
+    ] {
+        for tool in ["plan", "concat"] {
+            let result = client.call(tool, json!({"root": "project", "files": [file]}));
+            result.failed("outside_project");
+            assert!(!leaks(&result), "{file}");
+        }
+    }
+    let result = client.call(
+        "concat",
+        json!({"root": "project", "files": ["inside.txt"], "tree": false}),
+    );
+    assert_eq!(embedded(result.succeeded().1), ["inside.txt"]);
+}
+
+// --- limits ----------------------------------------------------------------------
+
+/// A document beyond the limit of the server is not returned, in part or whole:
+/// the call fails, and says what to do.
+#[test]
+fn a_document_beyond_the_limit_is_refused() {
+    let fixture = Fixture::new();
+    let root = fixture.project();
+    // A file that makes the document larger than the list of its files.
+    fs::write(root.join("long.txt"), "a line of many\n".repeat(1000)).unwrap();
+    let size = facade(&root).run().unwrap().document.len() as u64;
+
+    let limit = (size - 1).to_string();
+    let (mut client, initialized) =
+        Client::start_with(&[&fixture.served()], &["--max-output", &limit]);
+    let instructions = initialized["instructions"].as_str().unwrap();
+    assert!(
+        instructions.contains(&format!("{limit} bytes")),
+        "{instructions}"
+    );
+
+    let result = client.call("concat", json!({"root": "project"}));
+    let (error, hint) = result.failed("output_too_large");
+    assert_eq!(error["limit"], size - 1);
+    assert_eq!(error["path"], Value::Null);
+    let hint = hint.unwrap();
+    assert!(
+        hint.contains("`plan`") && hint.contains("estimated_bytes"),
+        "{hint}"
+    );
+    assert!(!result.0.to_string().contains("main points"));
+
+    // The plan fits, and warns.
+    let result = client.call("plan", json!({"root": "project"}));
+    let (texts, plan) = result.succeeded();
+    assert!(plan["estimated_bytes"].as_u64().unwrap() >= size);
+    assert!(
+        texts[0].contains("6 files selected") && texts[0].contains("narrow the selection"),
+        "{}",
+        texts[0]
+    );
+    // A selection that fits is returned.
+    let result = client.call("concat", json!({"root": "project", "extensions": ["rs"]}));
+    assert_eq!(
+        embedded(result.succeeded().1),
+        ["src/lib.rs", "src/main.rs"]
+    );
+
+    // A caller may ask for less than the server allows, not for more.
+    let result = client.call(
+        "concat",
+        json!({"root": "project", "extensions": ["rs"], "max_output_bytes": 10}),
+    );
+    assert_eq!(result.failed("output_too_large").0["limit"], 10);
+    let result = client.call(
+        "concat",
+        json!({"root": "project", "max_output_bytes": size * 2}),
+    );
+    assert_eq!(result.failed("output_too_large").0["limit"], size - 1);
+    client.close();
+
+    // With room for exactly the document, it is returned.
+    let limit = size.to_string();
+    let (mut client, _) = Client::start_with(&[&fixture.served()], &["--max-output", &limit]);
+    let result = client.call("concat", json!({"root": "project"}));
+    assert_eq!(result.succeeded().1["bytes"], size);
+    client.close();
+
+    // The list of a plan is as much to read as a document: beyond the limit it is
+    // refused the same way.
+    let (mut client, _) = Client::start_with(&[&fixture.served()], &["--max-output", "200"]);
+    let result = client.call("plan", json!({"root": "project"}));
+    assert_eq!(result.failed("output_too_large").0["limit"], 200);
+    let result = client.call("plan", json!({"root": "project", "files": ["notes.txt"]}));
+    result.failed("output_too_large");
+    client.close();
+}
+
+// --- what is no call of a tool, and what a tool cannot read -----------------------
+
+/// A request that is no call of a tool of this server is an error of the protocol.
+/// Arguments a tool cannot read fail the call, with a result a model can read and
+/// correct itself by.
+#[test]
+fn invalid_requests_and_invalid_arguments_are_told_apart() {
+    let fixture = Fixture::new();
+    let mut client = fixture.client();
+
+    // The protocol answers what is not a call of a tool that is there: a tool
+    // nobody knows, a call that is none, a method that is none. Which of its
+    // codes it answers a malformed call with is the protocol layer's to say.
+    let invalid_params = -32602;
+    let method_not_found = -32601;
+    let id = client.send(
+        "tools/call",
+        json!({"name": "delete_everything", "arguments": {}}),
+    );
+    let answer = client.answer(id);
+    assert_eq!(answer["error"]["code"], invalid_params, "{answer}");
+    for (method, params) in [
+        ("tools/call", json!({"arguments": {}})),
+        (
+            "tools/call",
+            json!({"name": "plan", "arguments": "all of it"}),
+        ),
+        ("files/delete", json!({})),
+    ] {
+        let id = client.send(method, params);
+        let answer = client.answer(id);
+        let code = answer["error"]["code"].as_i64();
+        assert!(
+            answer.get("result").is_none()
+                && [Some(invalid_params), Some(method_not_found)].contains(&code),
+            "{answer}"
+        );
+    }
+    // What is no message at all is passed over.
+    client.write_line("this is not JSON");
+    client.request("ping", json!({}));
+
+    // The tool answers what it cannot read as arguments.
+    let unreadable = [
+        (
+            "plan",
+            json!({"ignore_patterns": ["*.log"]}),
+            "unknown field `ignore_patterns`",
+        ),
+        ("plan", json!({"include": "src/"}), "invalid type"),
+        ("plan", json!({"format": "pdf"}), "unknown format `pdf`"),
+        (
+            "plan",
+            json!({"count_tokens": true}),
+            "unknown field `count_tokens`",
+        ),
+        ("concat", json!({"max_output_bytes": -1}), "invalid value"),
+        ("concat", json!({"tree": "yes"}), "invalid type"),
+        ("count_tokens", json!({}), "missing field `text`"),
+        ("count_tokens", json!({"text": 7}), "invalid type"),
+    ];
+    for (tool, arguments, reason) in unreadable {
+        let result = client.call(tool, arguments.clone());
+        let (error, hint) = result.failed("usage");
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("Invalid arguments: ") && message.contains(reason),
+            "{arguments}: {message}"
+        );
+        assert_eq!(hint, None);
+    }
+    // A pattern that is no glob is one the core refuses, in its words.
+    let result = client.call("plan", json!({"root": "project", "ignore": ["a["]}));
+    let (error, _) = result.failed("invalid_pattern");
+    assert_eq!(error["pattern"], "a[");
+
+    // The server is still there.
+    let result = client.call("plan", json!({"root": "project"}));
+    assert_eq!(result.succeeded().1["counts"]["selected"], 5);
+    let ended = client.close();
+    assert!(ended.status.success());
+    assert_eq!(ended.stderr, "");
+}
+
+// --- progress and cancellation ----------------------------------------------------
+
+/// A project of `files` files of `lines` lines each.
+fn large_project(directory: &Path, files: usize, lines: usize) -> PathBuf {
+    let root = directory.join("big");
+    fs::create_dir(&root).unwrap();
+    let content = "a line of text that takes its time\n".repeat(lines);
+    for file in 0..files {
+        fs::write(root.join(format!("file{file:04}.txt")), &content).unwrap();
+    }
+    root
+}
+
+/// A client that asks for it is told how far a run is, before it is told the
+/// result: with the token of its request, and with a number that only grows.
+#[test]
+fn progress_is_reported_to_a_client_that_asks_for_it() {
+    let fixture = Fixture::new();
+    large_project(&fixture.served(), 300, 10);
+    let mut client = fixture.client();
+
+    let id = client.send(
+        "tools/call",
+        json!({
+            "name": "concat",
+            "arguments": {"root": "big", "tree": false},
+            "_meta": {"progressToken": "run-1"},
+        }),
+    );
+    let answer = client.answer(id);
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+
+    let progress: Vec<&Value> = client
+        .notifications
+        .iter()
+        .map(|notification| {
+            assert_eq!(notification["method"], "notifications/progress");
+            assert_eq!(notification["params"]["progressToken"], "run-1");
+            &notification["params"]
+        })
+        .collect();
+    assert!(!progress.is_empty(), "the first report of a run is sent");
+    let steps: Vec<f64> = progress
+        .iter()
+        .map(|params| params["progress"].as_f64().unwrap())
+        .collect();
+    assert!(steps.windows(2).all(|pair| pair[0] < pair[1]), "{steps:?}");
+    for params in &progress {
+        assert!(params["message"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()));
+        if let Some(total) = params["total"].as_f64() {
+            assert!(params["progress"].as_f64().unwrap() <= total, "{params}");
+        }
+    }
+
+    // Nobody asked: nothing is reported.
+    client.notifications.clear();
+    let result = client.call("concat", json!({"root": "big", "tree": false}));
+    result.succeeded();
+    assert!(
+        client.notifications.is_empty(),
+        "{:?}",
+        client.notifications
+    );
+    let ended = client.close();
+    assert!(ended.unread.is_empty(), "{:?}", ended.unread);
+}
+
+/// A request that the client cancels ends the run of the core: the server says so
+/// (on standard error), answers the request with nothing, and goes on serving.
+///
+/// The cancellation follows the request at once, so it is there before the run has
+/// come anywhere near its end: the scan of the project alone takes longer than
+/// reading the next message does.
+#[test]
+fn a_cancelled_request_ends_its_run_and_gets_no_answer() {
+    let fixture = Fixture::new();
+    large_project(&fixture.served(), 400, 2000);
+    let (mut client, _) = Client::start_with(&[&fixture.served()], &["--max-output", "1G"]);
+
+    let id = client.send(
+        "tools/call",
+        json!({"name": "concat", "arguments": {"root": "big", "count_tokens": true}}),
+    );
+    client.notify(
+        "notifications/cancelled",
+        json!({"requestId": id, "reason": "the user changed their mind"}),
+    );
+
+    // The server goes on serving, and answers what it is asked next.
+    let result = client.call("plan", json!({"root": "project"}));
+    assert_eq!(result.succeeded().1["counts"]["selected"], 5);
+    client.request("ping", json!({}));
+
+    let ended = client.close();
+    assert!(ended.status.success(), "{}", ended.stderr);
+    assert_eq!(
+        ended.stderr,
+        format!("cfc-mcp: concat (request {id}) was cancelled\n")
+    );
+    // No answer to the request that was cancelled, then or later.
+    assert!(client_never_heard_of(id, &ended.unread));
+}
+
+/// `true` if none of `messages` answers the request `id`.
+fn client_never_heard_of(id: u64, messages: &[Value]) -> bool {
+    messages
+        .iter()
+        .all(|message| message.get("id") != Some(&json!(id)))
+}
+
+/// The same for a run that is in the middle of its document when the cancellation
+/// arrives. The run is held there by a file that does not answer: a FIFO, which is
+/// read once somebody writes to it. The client cancels the request, and when the
+/// server has taken note, lets the read go on: the run ends as cancelled, although
+/// there were files left to read.
+#[cfg(unix)]
+#[test]
+fn a_run_that_is_cancelled_in_the_middle_reads_no_further() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let fixture = Fixture::new();
+    let root = fixture.served().join("held");
+    fs::create_dir(&root).unwrap();
+    for number in 0..5 {
+        fs::write(root.join(format!("a{number}.txt")), "before\n").unwrap();
+    }
+    let fifo = root.join("m-held.txt");
+    let path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `path` is a string that ends with a NUL byte, and lives longer than
+    // the call.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
+    for number in 0..200 {
+        fs::write(root.join(format!("z{number:03}.txt")), "after\n").unwrap();
+    }
+    let mut client = fixture.client();
+
+    let id = client.send(
+        "tools/call",
+        json!({
+            "name": "concat",
+            "arguments": {"root": "held", "tree": false},
+            "_meta": {"progressToken": 7},
+        }),
+    );
+    // The run has begun its document when it reports its first file, and it does
+    // not get past the file that is held.
+    let first = client
+        .messages
+        .recv_timeout(PATIENCE)
+        .expect("the first file is reported");
+    assert_eq!(first["method"], "notifications/progress", "{first}");
+
+    client.notify("notifications/cancelled", json!({"requestId": id}));
+    // Messages are read in their order: when this one is answered, the
+    // cancellation has been taken note of. A moment for the run to be told.
+    client.request("ping", json!({}));
+    std::thread::sleep(Duration::from_millis(300));
+    // Somebody writes to the file (nothing), and the read that was held ends. (The
+    // file is opened without waiting for its reader, who is there: the run.)
+    let writer = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&fifo)
+        .expect("the run is reading the file that holds it");
+    drop(writer);
+
+    let ended = client.close();
+    assert!(ended.status.success(), "{}", ended.stderr);
+    assert_eq!(
+        ended.stderr,
+        format!("cfc-mcp: concat (request {id}) was cancelled\n")
+    );
+    assert!(client_never_heard_of(id, &ended.unread));
+}
+
+/// A client that goes away takes the server with it, also while a tool runs:
+/// nothing keeps running for nobody.
+#[test]
+fn the_server_ends_with_its_connection() {
+    let fixture = Fixture::new();
+    large_project(&fixture.served(), 400, 2000);
+    let (mut client, _) = Client::start_with(&[&fixture.served()], &["--max-output", "1G"]);
+    client.send(
+        "tools/call",
+        json!({"name": "concat", "arguments": {"root": "big", "count_tokens": true}}),
+    );
+
+    let ended = client.close();
+    assert!(ended.status.success(), "{}", ended.stderr);
+}
+
+// --- the process -----------------------------------------------------------------
+
+/// What the server says for itself goes to standard error, or, where it was asked
+/// a question on the command line, is the answer to it. Nothing of that is ever a
+/// message of the protocol.
+#[test]
+fn the_command_line_is_answered_without_serving() {
+    let run = |arguments: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_cfc-mcp"))
+            .args(arguments)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+
+    let (code, stdout, stderr) = run(&["--version"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(stdout, format!("cfc-mcp {}\n", env!("CARGO_PKG_VERSION")));
+    assert_eq!(stderr, "");
+    let (code, stdout, _) = run(&["--help"]);
+    assert_eq!(code, Some(0));
+    assert!(stdout.contains("--root <DIR>") && stdout.contains("--max-output <SIZE>"));
+
+    // A root that cannot be served, and a command line that is none: said on
+    // standard error, before anything is served.
+    let (code, stdout, stderr) = run(&["--root", "no/such/directory"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.starts_with("cfc-mcp: cannot serve the root no/such/directory: "),
+        "{stderr}"
+    );
+    let (code, stdout, stderr) = run(&["--max-output", "plenty"]);
+    assert_eq!(code, Some(2));
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("--max-output"), "{stderr}");
+
+    // A client that goes before it has said anything: the server ends, and says
+    // why on standard error.
+    let (code, stdout, stderr) = run(&[]);
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.starts_with("cfc-mcp: the connection could not be set up: "),
+        "{stderr}"
+    );
+}

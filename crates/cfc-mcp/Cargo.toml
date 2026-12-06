@@ -1,0 +1,44 @@
+[package]
+name = "cfc-mcp"
+description = "cfc-mcp, the MCP server of the Context File Concatenator: lets an AI agent plan and generate the document of a project and count tokens, over stdio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+publish = false
+
+[[bin]]
+name = "cfc-mcp"
+path = "src/main.rs"
+
+# The server holds no logic of the core: it reads the arguments of a tool call,
+# hands them to the facade of cfc-core and answers with what comes back (see
+# docs/mcp.md). It awaits the facade (the feature `tokio` of the core), and it
+# answers in the words of `cfc`: the JSON, the kinds of failure and the options of a
+# run are those of the library cfc_cli.
+[dependencies]
+cfc-core = { workspace = true, features = ["tokio"] }
+cfc-cli.workspace = true
+# The protocol: the server side, the macros that make tools of methods, and
+# standard input and output as the transport.
+rmcp = { workspace = true, features = ["server", "macros", "transport-io"] }
+# The runtime the protocol runs on. The work of the core runs on its blocking pool.
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "io-std"] }
+clap = { workspace = true, features = ["derive"] }
+serde.workspace = true
+serde_json.workspace = true
+dunce.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+tempfile.workspace = true
+# Reads an input to its end, in the tests of the connection.
+tokio = { workspace = true, features = ["io-util"] }
+
+# Makes the FIFO that holds a run in the test of a cancellation.
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true

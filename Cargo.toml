@@ -1,9 +1,9 @@
 [workspace]
 # The root package is the application; the crates below are what it is built from.
-members = [".", "crates/cfc-core", "crates/cfc-cli", "crates/cfc-test-support"]
+members = [".", "crates/cfc-core", "crates/cfc-cli", "crates/cfc-mcp", "crates/cfc-test-support"]
 # What a plain `cargo build`, `cargo test` or `cargo clippy` in the root works on: the
-# application, its core and the command line tool.
-default-members = [".", "crates/cfc-core", "crates/cfc-cli"]
+# application, its core, the command line tool and the MCP server.
+default-members = [".", "crates/cfc-core", "crates/cfc-cli", "crates/cfc-mcp"]
 resolver = "2"
 
 # What all packages of the workspace share. The bundle metadata of the application
@@ -23,6 +23,7 @@ homepage = "https://github.com/src-dbgr/context-file-concat"
 # what it uses (`<name>.workspace = true`) and the features it needs of it.
 [workspace.dependencies]
 cfc-core = { path = "crates/cfc-core" }
+cfc-cli = { path = "crates/cfc-cli" }
 cfc-test-support = { path = "crates/cfc-test-support" }
 
 # Web-View Architecture
@@ -58,6 +59,19 @@ open = "5.3"
 # The command line tool (crates/cfc-cli): its arguments, and Ctrl-C as a cancellation.
 clap = "4.5"
 ctrlc = "3.5"
+
+# The MCP server (crates/cfc-mcp): the protocol (the official Rust SDK, with the
+# features the server names: none of its defaults, which bring chrono and base64
+# along), and paths that Windows resolves without the `\\?\` in front where they
+# can do without it.
+# Cargo.lock holds three packages below their newest release, each for a reason:
+# tokio-util at 0.7.19 (0.7.20 needs Tokio 1.51, and Tokio stays where the
+# application has it), uuid at 1.26 (1.27 needs Rust 1.89, see `rust-version`) and
+# hybrid-array at 0.4.10 (0.4.11 needs a newer typenum than the application has).
+# `cargo update` moves them: move them back (`cargo update <name> --precise ...`)
+# or move what holds them.
+rmcp = { version = "3.12", default-features = false }
+dunce = "1.0"
 
 # Tests
 insta = { version = "1.43", features = ["redactions", "filters"] }

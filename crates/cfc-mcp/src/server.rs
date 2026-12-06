@@ -1,0 +1,364 @@
+//! The tools: a tool call in, the facade of the core in the middle, a result out.
+//!
+//! A tool holds no logic of the core. It reads its arguments ([`crate::params`]),
+//! lets the paths among them pass the roots ([`crate::roots`]), awaits the run of
+//! the facade those describe, and answers with what `cfc` would write for the same
+//! run ([`crate::reply`]). All tools read; none writes anything anywhere.
+
+use crate::connection::Closed;
+use crate::params::{self, ConcatParams, CountTokensParams, PlanParams};
+use crate::progress::{self, Update, Updates};
+use crate::reply::{self, Structured};
+use crate::roots::AllowedRoots;
+use crate::run;
+use cfc_cli::error::CliError;
+use cfc_cli::json::{ConcatOutput, PlanOutput, TokensOutput, TOKEN_ENCODING};
+use cfc_cli::summary;
+use cfc_core::token_counter::count_tokens_async;
+use cfc_core::{CancellationToken, Concat, CoreError};
+use rmcp::model::{
+    CallToolResult, Implementation, JsonObject, ProgressNotificationParam, ProgressToken,
+    ServerCapabilities, ServerConfig,
+};
+use rmcp::service::RequestContext;
+use rmcp::{tool, tool_handler, tool_router, ErrorData, RoleServer, ServerHandler};
+use std::future::Future;
+use std::sync::Arc;
+
+/// The server: the directories it serves and the most a tool answers with.
+#[derive(Debug, Clone)]
+pub struct Server {
+    roots: Arc<AllowedRoots>,
+    /// The most a document, or the JSON of a plan, may weigh, in bytes.
+    max_output: u64,
+    /// Tells when the client is gone.
+    closed: Closed,
+}
+
+impl Server {
+    /// A server that reads below `roots` and answers with at most `max_output`
+    /// bytes of document, for the client `closed` tells the leaving of.
+    pub fn new(roots: AllowedRoots, max_output: u64, closed: Closed) -> Self {
+        Self {
+            roots: Arc::new(roots),
+            max_output,
+            closed,
+        }
+    }
+
+    /// The call of the tool `name` that came with `context`.
+    fn call(&self, name: &'static str, context: RequestContext<RoleServer>) -> Call {
+        Call {
+            name,
+            context,
+            closed: self.closed.clone(),
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    /// The directories the server serves, as a sentence names them.
+    fn roots_in_words(&self) -> String {
+        let roots: Vec<String> = self
+            .roots
+            .paths()
+            .map(|root| root.display().to_string())
+            .collect();
+        roots.join(" or ")
+    }
+
+    /// The result of a tool that failed with `error`.
+    fn failure(&self, error: impl Into<CliError>) -> Result<CallToolResult, ErrorData> {
+        let error = error.into();
+        reply::failure(&error, reply::hint(error.kind, &self.roots_in_words()))
+    }
+}
+
+/// What a tool call brings along beside its arguments: how it is cancelled, and
+/// where the progress of its run goes.
+struct Call {
+    /// What the tool is called: for the diagnostics.
+    name: &'static str,
+    context: RequestContext<RoleServer>,
+    /// Tells when the client is gone.
+    closed: Closed,
+    /// Cancels the work of the core this call has started. Cancelled when the
+    /// client cancels the request or goes away ([`run::until_done`]).
+    cancel: CancellationToken,
+}
+
+impl Call {
+    /// `concat` with the progress of its run reported, if the client asked for
+    /// that (a `progressToken` in its request), and the updates that are to be sent
+    /// while the run is awaited.
+    fn watched(&self, concat: Concat<'static>) -> (Concat<'static>, Option<Watched>) {
+        match self.context.meta.get_progress_token() {
+            Some(token) => {
+                let (report, updates) = progress::throttled(progress::INTERVAL);
+                (concat.on_progress(report), Some(Watched { token, updates }))
+            }
+            None => (concat, None),
+        }
+    }
+
+    /// Awaits `work`, a piece of work of the core that is cancelled through the
+    /// token of this call, until it is done or the client does not want it any
+    /// more, and sends the updates of `watched` to the client meanwhile.
+    async fn until_done<T>(
+        &self,
+        work: impl Future<Output = Result<T, CoreError>>,
+        watched: Option<Watched>,
+    ) -> Result<T, CoreError> {
+        let (token, updates) = match watched {
+            Some(watched) => (Some(watched.token), Some(watched.updates)),
+            None => (None, None),
+        };
+        let send = |update: Update| self.notify(token.clone(), update);
+        // Nobody wants the work any more: the client has cancelled the request
+        // (`notifications/cancelled`), or it has closed the connection.
+        let cancelled = async {
+            tokio::select! {
+                () = self.context.ct.cancelled() => {}
+                () = self.closed.clone().closed() => {}
+            }
+        };
+        let outcome = run::until_done(work, cancelled, &self.cancel, updates, send).await;
+        if matches!(outcome, Err(CoreError::Cancelled)) {
+            eprintln!(
+                "cfc-mcp: {} (request {}) was cancelled",
+                self.name, self.context.id
+            );
+        }
+        outcome
+    }
+
+    /// Sends `update` to the client as the progress of the request that carried
+    /// `token`. A notification that cannot be sent is missed by nobody: the client
+    /// is gone, and the run ends for that reason.
+    async fn notify(&self, token: Option<ProgressToken>, update: Update) {
+        let Some(token) = token else {
+            return;
+        };
+        let mut notification = ProgressNotificationParam::new(token, update.progress);
+        notification.total = update.total;
+        notification.message = Some(update.message);
+        let _ = self.context.peer.notify_progress(notification).await;
+    }
+}
+
+/// The progress of a run a client wants to be told about.
+struct Watched {
+    /// What the client calls the request.
+    token: ProgressToken,
+    updates: Updates,
+}
+
+/// A text that is counted on another thread and handed back afterwards without
+/// having been copied.
+#[derive(Clone)]
+struct SharedText(Arc<String>);
+
+impl AsRef<str> for SharedText {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl SharedText {
+    /// The text. Whoever else held it has let go of it when its count has ended.
+    fn into_string(self) -> String {
+        Arc::try_unwrap(self.0).unwrap_or_else(|shared| String::clone(&shared))
+    }
+}
+
+#[tool_router]
+impl Server {
+    /// `plan`: what a run would embed, without generating it.
+    #[tool(
+        name = "plan",
+        input_schema = params::schema::<PlanParams>(),
+        description = "Lists what a `concat` call with the same arguments would do, without \
+            generating the document: every file of the project directory that passes the filters \
+            (path, size, whether it would be in the document, and if not why: binary, too_large, \
+            link_out_of_project), and the size the document would have (`estimated_bytes`). \
+            Respects .gitignore. Reads no file content unless `content_contains` is set. Call \
+            this first: check `estimated_bytes` against the output limit of the server, and \
+            narrow the selection (include, extensions, ignore, files) until the document is as \
+            small as you need it. Read-only.",
+        annotations(
+            title = "Plan a document",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn plan(
+        &self,
+        arguments: JsonObject,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let call = self.call("plan", context);
+        let params: PlanParams = match params::read(arguments) {
+            Ok(params) => params,
+            Err(error) => return self.failure(error),
+        };
+        let options = match params.run_options(&self.roots) {
+            Ok(options) => options,
+            Err(error) => return self.failure(error),
+        };
+        let (run, watched) = call.watched(options.to_concat(&call.cancel));
+        let plan = match call.until_done(run.plan_async(), watched).await {
+            Ok(plan) => plan,
+            Err(error) => return self.failure(error),
+        };
+        let files = match plan.expected_files() {
+            Ok(files) => files,
+            Err(error) => return self.failure(error),
+        };
+
+        let output = PlanOutput::new(&plan, &files);
+        let structured = Structured::of(&output)?;
+        // The list of a large project is as much to read as a document.
+        if structured.len() > self.max_output {
+            return self.failure(CoreError::OutputTooLarge {
+                limit: self.max_output,
+            });
+        }
+        let mut text = summary::of_plan(&plan);
+        if plan.estimated_size() > self.max_output {
+            text += &format!(
+                ". That is more than the {} bytes this server returns as a document: narrow \
+                 the selection before calling `concat`",
+                self.max_output
+            );
+        }
+        reply::success(text, structured)
+    }
+
+    /// `concat`: the document.
+    #[tool(
+        name = "concat",
+        input_schema = params::schema::<ConcatParams>(),
+        description = "Concatenates the text files of a project directory into one document for \
+            a language model and returns it: the directory tree of the project, then every \
+            selected file under its path. The second text block of the result is a JSON summary \
+            of the run: the files in the document, the files left out and why, its size, and its \
+            token count if `count_tokens` is set. Respects .gitignore, leaves out binary files. \
+            Fails with the error kind `output_too_large` if the document would be larger than \
+            the output limit of the server (or `max_output_bytes`): call `plan` with the same \
+            arguments first to see the size and to narrow the selection. Read-only: the document \
+            is returned, nothing is written to disk.",
+        annotations(
+            title = "Concatenate files into a document",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn concat(
+        &self,
+        arguments: JsonObject,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let call = self.call("concat", context);
+        let params: ConcatParams = match params::read(arguments) {
+            Ok(params) => params,
+            Err(error) => return self.failure(error),
+        };
+        let mut options = match params.run_options(&self.roots) {
+            Ok(options) => options,
+            Err(error) => return self.failure(error),
+        };
+        // The caller may ask for less than the server returns, never for more.
+        let limit = params
+            .max_output_bytes
+            .map_or(self.max_output, |bytes| bytes.min(self.max_output));
+        options.max_output = Some(limit);
+
+        let (run, watched) = call.watched(options.to_concat(&call.cancel));
+        let output = match call.until_done(run.run_async(), watched).await {
+            Ok(output) => output,
+            Err(error) => return self.failure(error),
+        };
+        let (mut document, report) = (output.document, output.report);
+        let tokens = if params.count_tokens {
+            let text = SharedText(Arc::new(document));
+            let count = count_tokens_async(text.clone(), call.cancel.clone());
+            let counted = call.until_done(count, None).await;
+            document = text.into_string();
+            match counted {
+                Ok(tokens) => Some(tokens),
+                Err(error) => return self.failure(error),
+            }
+        } else {
+            None
+        };
+
+        // The summary of the run, without the document it is the summary of.
+        let summary = ConcatOutput::new(&report, tokens);
+        reply::success(document, Structured::of(&summary)?)
+    }
+
+    /// `count_tokens`: the tokens of a text.
+    #[tool(
+        name = "count_tokens",
+        input_schema = params::schema::<CountTokensParams>(),
+        description = "Counts the tokens of a text in the cl100k_base encoding (the tokenizer of \
+            GPT-4 and GPT-3.5; for other models the count is an estimate). To count the tokens \
+            of a document of `concat`, set `count_tokens` there instead of passing the document \
+            here. Read-only.",
+        annotations(
+            title = "Count tokens",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn count_tokens(
+        &self,
+        arguments: JsonObject,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let call = self.call("count_tokens", context);
+        let params: CountTokensParams = match params::read(arguments) {
+            Ok(params) => params,
+            Err(error) => return self.failure(error),
+        };
+        let bytes = params.text.len() as u64;
+        let count = count_tokens_async(params.text, call.cancel.clone());
+        let tokens = match call.until_done(count, None).await {
+            Ok(tokens) => tokens,
+            Err(error) => return self.failure(error),
+        };
+        let output = TokensOutput::new(None, bytes, tokens);
+        reply::success(
+            format!("{tokens} tokens ({TOKEN_ENCODING}), {bytes} bytes"),
+            Structured::of(&output)?,
+        )
+    }
+}
+
+#[tool_handler]
+impl ServerHandler for Server {
+    fn get_info(&self) -> ServerConfig {
+        let instructions = format!(
+            "cfc (Context File Concatenator) turns the files of a project directory into one \
+             document for a language model. Call `plan` first to see which files a document \
+             would hold and how large it would be, narrow the selection with its filters, then \
+             call `concat` with the same arguments to get the document. `count_tokens` counts \
+             the tokens of any text. The tools only read: nothing is written or changed. \
+             This server reads only what lies inside {roots}; a relative `root` is relative to \
+             the first of them. A document may be at most {limit} bytes.",
+            roots = self.roots_in_words(),
+            limit = self.max_output
+        );
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(
+                Implementation::new("cfc-mcp", env!("CARGO_PKG_VERSION"))
+                    .with_title("Context File Concatenator"),
+            )
+            .with_instructions(instructions)
+    }
+}
