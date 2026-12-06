@@ -722,6 +722,28 @@ impl ConcatPlan<'_> {
         &self.left_out
     }
 
+    /// What the [`Report`] of a run is expected to list, before a file has been
+    /// read: every file that passes the filters, sorted by path. The files of
+    /// [`files`](Self::files) are named as being in the document with their content
+    /// (whether a file can be read shows when it is read: the report of the run
+    /// says so then), those of [`left_out`](Self::left_out) with their reason. Each
+    /// has the path the document shows for it.
+    pub fn expected_files(&self) -> Result<Vec<ReportedFile>, CoreError> {
+        let request = &self.request;
+        let mut files = self.left_out.clone();
+        files.reserve(request.selected_files.len());
+        for path in &request.selected_files {
+            files.push(ReportedFile {
+                display_path: display_path(path, &request.root_path, request.use_relative_paths)?,
+                path: path.clone(),
+                in_document: true,
+                skipped: None,
+            });
+        }
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(files)
+    }
+
     /// What the document will weigh, in bytes: an estimate from the sizes the scan
     /// has recorded, a few bytes per file on the high side for files that have not
     /// changed since (see [`FileHandler::estimate_output_size`]). No file has been
@@ -933,6 +955,26 @@ mod tests {
 
     fn embedded(root: &Path, report: &Report) -> Vec<String> {
         names(root, report.embedded().map(|file| &file.path))
+    }
+
+    /// A plan names the files as the report of its run does, where every selected
+    /// file can be read.
+    #[test]
+    fn a_plan_expects_the_files_its_run_reports() {
+        let (_dir, root) = project();
+        for relative_paths in [true, false] {
+            let plan = concat(&root).relative_paths(relative_paths).plan().unwrap();
+            let expected = plan.expected_files().unwrap();
+            assert_eq!(
+                expected.iter().filter(|file| file.in_document).count(),
+                plan.files().len()
+            );
+            assert!(expected
+                .iter()
+                .any(|file| file.skipped == Some(SkipReason::Binary)));
+            let report = plan.write_to(io::sink()).unwrap();
+            assert_eq!(expected, report.files);
+        }
     }
 
     /// The facade adds nothing of its own: its document is the one the building
