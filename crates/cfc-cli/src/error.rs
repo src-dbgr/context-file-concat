@@ -30,11 +30,13 @@ pub mod exit_code {
 /// schema: one may be added, none is renamed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
-    /// The command line is invalid.
+    /// The command line is invalid; for a front end without one, the arguments
+    /// it was called with are.
     Usage,
     /// A pattern is not a valid glob.
     InvalidPattern,
-    /// A file named with `--file` is not one of the project.
+    /// A file named with `--file` is not one of the project; for a front end
+    /// that reads only where it is allowed to, a path is not one it may read.
     OutsideProject,
     /// A path named with `--file` is a directory.
     NotAFile,

@@ -1087,13 +1087,23 @@ fn a_run_that_is_cancelled_in_the_middle_reads_no_further() {
     // cancellation has been taken note of. A moment for the run to be told.
     client.request("ping", json!({}));
     std::thread::sleep(Duration::from_millis(300));
-    // Somebody writes to the file (nothing), and the read that was held ends. (The
-    // file is opened without waiting for its reader, who is there: the run.)
-    let writer = fs::OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(&fifo)
-        .expect("the run is reading the file that holds it");
+    // Somebody writes to the file (nothing), and the read that was held ends. The
+    // file is opened without waiting for a reader, so that a run that never got to
+    // it fails the test instead of holding it for good.
+    let waiting_since = std::time::Instant::now();
+    let writer = loop {
+        let opened = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo);
+        match opened {
+            Ok(writer) => break writer,
+            Err(error) if waiting_since.elapsed() > PATIENCE => {
+                panic!("the run is not reading the file that holds it: {error}")
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
     drop(writer);
 
     let ended = client.close();

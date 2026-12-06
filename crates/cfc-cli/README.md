@@ -35,6 +35,6 @@ cargo build --release --locked -p cfc-cli      # target/release/cfc
 
 ## How it is built
 
-`cfc` holds no logic of its own: it reads the arguments (`src/cli.rs`), hands them to the facade of the core (`cfc_core::Concat`, [`crates/cfc-core`](../cfc-core/README.md)) and writes what comes back (`src/commands.rs`, `src/diagnostics.rs`, `src/output.rs`). The types of its JSON and the mapping of failures to kinds and exit codes are the library of this crate (`cfc_cli::json`, `cfc_cli::error`), for another front end of the core to answer in the same words. The desktop application is another caller of the same core, so a document of the tool is the document of the application for the same selection.
+`cfc` holds no logic of its own: it reads the arguments (`src/cli.rs`), hands them to the facade of the core (`cfc_core::Concat`, [`crates/cfc-core`](../cfc-core/README.md)) and writes what comes back (`src/commands.rs`, `src/diagnostics.rs`, `src/output.rs`). The types of its JSON, the mapping of failures to kinds and exit codes and the options of a run are the library of this crate (`cfc_cli::json`, `cfc_cli::error`, `cfc_cli::options`), for another front end of the core to answer in the same words: the MCP server [`cfc-mcp`](../cfc-mcp/README.md), which comes in the same archive, is one. The desktop application is another caller of the same core, so a document of the tool is the document of the application for the same selection.
 
 MIT licensed.
