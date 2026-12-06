@@ -44,9 +44,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # The asset names are documented in README.md ("Installation").
-      - name: Derive the asset name from the tag
-        run: echo "BUNDLE_NAME=context-file-concat-${GITHUB_REF_NAME#v}-${{ matrix.name }}.${{ matrix.ext }}" >> "$GITHUB_ENV"
+      # The asset names are documented in README.md ("Installation", "Command line").
+      # The application is named by the platform, the command line tool by the target
+      # triple, as tools that fetch a binary expect it.
+      - name: Derive the asset names from the tag
+        run: |
+          echo "BUNDLE_NAME=context-file-concat-${GITHUB_REF_NAME#v}-${{ matrix.name }}.${{ matrix.ext }}" >> "$GITHUB_ENV"
+          echo "CLI_NAME=cfc-${GITHUB_REF_NAME#v}-${{ matrix.target }}" >> "$GITHUB_ENV"
 
       - uses: ./.github/actions/linux-deps
       - uses: ./.github/actions/setup-ui
@@ -63,6 +67,34 @@ jobs:
 
       - name: Build binary
         run: cargo build --locked --release --target ${{ matrix.target }}
+
+      # The command line tool, an asset of its own beside the application: the
+      # binary with its README, the licence, and the licence of the vocabulary of the
+      # token count, which the binary embeds. (The build above has built it already,
+      # as a default member of the workspace; this states what is packed.)
+      - name: Build cfc
+        run: cargo build --locked --release --target ${{ matrix.target }} -p cfc-cli
+
+      - name: Create the cfc archive
+        run: |
+          mkdir "$CLI_NAME"
+          cp "target/${{ matrix.target }}/release/cfc${{ runner.os == 'Windows' && '.exe' || '' }}" "$CLI_NAME/"
+          cp crates/cfc-cli/README.md LICENSE crates/cfc-core/src/token_counter/cl100k_base.vocab.LICENSE "$CLI_NAME/"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            7z a "$CLI_NAME.zip" "$CLI_NAME"
+            echo "CLI_ARCHIVE=$CLI_NAME.zip" >> "$GITHUB_ENV"
+          else
+            tar -czf "$CLI_NAME.tar.gz" "$CLI_NAME"
+            echo "CLI_ARCHIVE=$CLI_NAME.tar.gz" >> "$GITHUB_ENV"
+          fi
+
+      # Only where the binary runs on the machine that built it (not the Intel build
+      # on an Apple Silicon runner, unless Rosetta is there).
+      - name: Check that the packed cfc runs
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: |
+          "$CLI_NAME/cfc" --version
+          "$CLI_NAME/cfc" plan crates/cfc-cli --json
 
       - name: Create macOS app bundle and DMG
         if: runner.os == 'macOS'
@@ -85,16 +117,19 @@ jobs:
           cd target/${{ matrix.target }}/release
           7z a "../../../$BUNDLE_NAME" context-file-concat.exe
 
-      - name: Hand the asset to the release job
+      - name: Hand the assets to the release job
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
-          path: ${{ env.BUNDLE_NAME }}
+          path: |
+            ${{ env.BUNDLE_NAME }}
+            ${{ env.CLI_ARCHIVE }}
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
 
-  # Publishes only when every platform built: one release with all four assets.
+  # Publishes only when every platform built: one release with the application and
+  # the command line tool for each of the four.
   release:
     name: Publish GitHub release
     needs: build
@@ -127,6 +162,8 @@ jobs:
             - **macOS**: Download the `.dmg` file below
             - **Windows**: Download the `.zip` file below
             - **Linux**: Download the `.tar.gz` file below
+
+            The files that start with `context-file-concat-` are the application. The files that start with `cfc-` are the command line tool for the same platforms (see [docs/cli.md](https://github.com/src-dbgr/context-file-concat/blob/main/docs/cli.md)).
 
             ### ✨ What's New
             See [CHANGELOG.md](https://github.com/src-dbgr/context-file-concat/blob/main/CHANGELOG.md) for details.
