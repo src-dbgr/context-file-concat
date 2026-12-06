@@ -11,9 +11,11 @@ homepage.workspace = true
 readme = "README.md"
 publish = false
 
-# The machine interface as a library: the types of the JSON and the mapping of the
-# core's errors to kinds and exit codes, for other front ends of the core (an MCP
-# server) to answer in the same words.
+# What the front ends of the core share, as a library: the types of the JSON, the
+# mapping of the core's errors to kinds and exit codes, and the options of a run,
+# for the MCP server (crates/cfc-mcp) to answer in the same words as the tool. The
+# library uses neither clap nor ctrlc, which are dependencies of the binary; Cargo
+# has one list of them for both.
 [lib]
 name = "cfc_cli"
 path = "src/lib.rs"
