@@ -8,8 +8,15 @@
 //! the result (see `pieces`). The count is cancellable: the cancellation token is
 //! asked before every piece and many times within one, so a count nobody waits
 //! for any more ends within milliseconds instead of running through the whole text.
+//!
+//! A text that is never in memory as a whole (a document that is streamed into a
+//! file) is counted while it is written: [`TokenCountingWriter`], which cuts the text
+//! by the same rule and so counts the same.
 
 mod cl100k;
+mod writer;
+
+pub use writer::TokenCountingWriter;
 
 use crate::CancellationToken;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

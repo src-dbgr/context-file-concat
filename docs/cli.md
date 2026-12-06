@@ -1,0 +1,415 @@
+# The command line tool `cfc`
+
+`cfc` is the Context File Concatenator without its window: it concatenates the files of a project into one document for a language model, tells beforehand what such a run would do, and counts tokens. It is made for three kinds of callers:
+
+- **people** at a shell: the document on standard output or in a file, a summary on standard error;
+- **scripts and CI**: exit codes that tell the failures apart, output that pipes;
+- **tools** that run it as a process (an editor plugin, an MCP server): `--json` puts everything a caller wants to know into one JSON object with a versioned schema.
+
+The tool holds no logic of its own. It reads its arguments, hands them to the facade of the core (`cfc_core::Concat`, see [`crates/cfc-core`](../crates/cfc-core/README.md)) and writes what comes back; which files are taken, how they are decoded and what a document looks like is decided by the core, for the tool exactly as for the desktop application.
+
+- [Commands](#commands)
+- [Streams](#streams)
+- [Exit codes](#exit-codes)
+- [The JSON output](#the-json-output) and its [stability](#stability)
+- [Progress](#progress)
+- [The output file](#the-output-file)
+- [Signals and a closed pipe](#signals-and-a-closed-pipe)
+- [For tools that run `cfc`](#for-tools-that-run-cfc)
+
+## Commands
+
+```text
+cfc [concat] <ROOT> [OPTIONS]     generate the document
+cfc plan     <ROOT> [OPTIONS]     what a run would embed and how large it would be
+cfc tokens   [FILE]               the tokens of a file or of standard input
+cfc version                       the version, and with --json what this cfc can do
+```
+
+`cfc <ROOT>` is `cfc concat <ROOT>`: a command line whose first argument (after `--json`, `--quiet` and `--progress`, which every command takes in any place) is not the name of a command is one of `concat`. A project in a directory called `plan`, `tokens` or `version` is `cfc ./plan` or `cfc concat plan`.
+
+`cfc --help`, `cfc <command> --help` and `cfc --version` say the rest.
+
+### `cfc concat`
+
+Scans `ROOT` the way git sees it (`.gitignore`, `.ignore`, `.git/info/exclude` and the global gitignore are respected), selects every text file that passes the filters and writes the document: a header, the directory tree of the project, and the files in the order of their paths.
+
+```sh
+cfc path/to/project > project.txt                 # plain text, to standard output
+cfc path/to/project -o project.md -f markdown     # Markdown, into a file
+cfc . --ext rs --ext toml --ignore 'tests/' --tokens -o context.txt
+cfc . --grep TODO --no-tree --no-header | pbcopy
+```
+
+Where the document goes:
+
+| Option               | The document                                                                                         |
+| -------------------- | ---------------------------------------------------------------------------------------------------- |
+| (none), `-o -`       | standard output                                                                                      |
+| `-o, --output FILE`  | the file, which is replaced only by a complete document (see [The output file](#the-output-file))      |
+| `--json`             | nowhere, unless `-o FILE` or `--include-document` is given; standard output carries the JSON         |
+| `--include-document` | the field `document` of the JSON (needs `--json`, excludes `-o`)                                     |
+
+What it is made of (shared with `cfc plan`, so that a plan is the plan of exactly that run):
+
+| Option                   | Meaning                                                                                                        |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------- |
+| `-f, --format FORMAT`    | `plain` (default; the layout of the desktop application), `markdown` or `xml`                                   |
+| `--ignore PATTERN`       | ignore what the pattern matches (gitignore syntax), on top of the ignore files: not embedded, not in the tree   |
+| `--no-ignore-files`      | do not respect `.gitignore` and `.ignore` files                                                                 |
+| `--include PATTERN`      | embed only files the patterns match (gitignore syntax, read as "take"); the tree still shows the project        |
+| `--file PATH`            | embed only this file, a path of the project relative to `ROOT` (or absolute, below it); taken as named even if the scan does not list it |
+| `--files-from FILE`      | embed only the files `FILE` names, one path per line (`-`: standard input); with `-0`, `--null` the paths end with a NUL byte instead. Adds to `--file` |
+| `--ext EXTENSION`        | embed only files with this extension (`rs` or `.rs`)                                                            |
+| `--name TEXT`            | embed only files whose name contains the text                                                                   |
+| `--grep TEXT`            | embed only files whose content contains the text                                                                |
+| `--case-sensitive`       | `--name` and `--grep` tell upper case from lower case                                                           |
+| `--max-file-size SIZE`   | leave out files larger than this (default: 20 MiB)                                                              |
+| `--binary-markers`       | give binary files a block with a marker instead of leaving them out                                             |
+| `--no-tree`              | no directory tree                                                                                               |
+| `--tree-ignore PATTERN`  | hide what the pattern matches from the tree, and from the tree only                                             |
+| `--prune-empty-dirs`     | leave directories without files out of the tree                                                                 |
+| `--absolute`             | head the files by their full paths instead of paths that begin with the name of the project                    |
+| `--no-header`            | no header: nothing in the document depends on the time                                                          |
+| `--timestamp TEXT`       | the time the header names (default: now, in UTC); with it a document is reproducible                            |
+| `--max-output SIZE`      | give up if the document would be larger (exit code 3)                                                           |
+| `--tokens`               | count the tokens of the document (`cl100k_base`); `concat` only                                                 |
+
+`--ignore`, `--include`, `--file`, `--ext` and `--tree-ignore` may be given several times. A `SIZE` is a number of bytes, optionally followed by `K`, `M` or `G` (powers of 1024: `--max-output 4M`).
+
+A list of `--files-from` is for a selection that does not fit on a command line. A line is a path as `--file` takes it and is taken as it is, blanks included; a line end may be `\n` or `\r\n`, empty lines are passed over. With `--null` only a NUL byte ends a path, so a name may hold a line end. The `relative_path` of the JSON is such a path. A list that names no file selects no file (which is not the same as no list).
+
+A pattern that is not a valid glob, a `--file` outside the project or behind a directory that is a symbolic link, and a `--file` that names a directory are refused before a file is read (exit code 2).
+
+The document is streamed: it is written while it is generated and never held in memory as a whole, also with `--tokens` (the tokens are counted while the document passes; the count is exactly the one of `cfc tokens` for the finished file). Only `--include-document` builds it in memory, as the JSON has to carry it.
+
+An output file inside the project is not embedded: `cfc . -o context.txt` leaves `context.txt` out of the document and out of the tree, so the document does not hold the document of the run before. The same goes for a link that is given as the output file (the link and the file it leads to), and for the temporary files beside the output file, those of this run and those another run left there or is writing. If there was a document or a link to leave out, the run says so (a line on standard error, `warnings` in the JSON). Only the file of this run is left out: a document that an earlier run wrote under another name is a file of the project like any other, unless a pattern ignores it.
+
+### `cfc plan`
+
+A dry run: scans and selects as `concat` does with the same options and stops there. Nothing is generated and no file is read for it: the sizes are those of the scan, which looks at the beginning of a file to tell text from binary and at nothing else. Only `--grep` reads the files, as it has to.
+
+```sh
+cfc plan . --ext rs               # the files of the document, one per line
+cfc plan . --json | jq .estimated_bytes
+```
+
+Without `--json` the files the document would have a block for go to standard output, one per line, as the document would name them; what is left out and why, and the summary with the estimated size, go to standard error.
+
+The estimate is made from the sizes of the files and is slightly on the high side (a few bytes per file) for files that have not changed since. Whether a file can be read shows when it is read: a plan lists a selected file as embedded, the run reports what became of it.
+
+### `cfc tokens`
+
+Counts the tokens (`cl100k_base`, special tokens included) of a file, or of standard input without an argument or with `-`. The text has to be UTF-8. Standard output is the number alone:
+
+```sh
+cfc tokens project.txt
+git diff | cfc tokens
+```
+
+The text is counted while it is read, on several threads, and never held as a whole.
+
+### `cfc version`
+
+`cfc version` prints `cfc <version>`, as `cfc --version` does. With `--json` it tells what this `cfc` can do, for a tool to ask before it relies on it: the version of the JSON schema, the commands, the formats, the encodings of the token count, and the names of the abilities that were added after the first version of the interface ([below](#version)).
+
+## Streams
+
+|                  | standard output                                  | standard error                                   |
+| ---------------- | ------------------------------------------------ | ------------------------------------------------ |
+| `concat`         | the document (unless `-o FILE`)                  | one line of summary; `-q` leaves it out          |
+| `plan`           | the files of the document, one per line          | what is left out, and the summary; `-q`          |
+| `tokens`         | the number                                       | nothing                                          |
+| any, `--json`    | one JSON object on one line, followed by a line feed | nothing                                      |
+| any, `--progress` | as without it                                   | one JSON object per line and nothing else ([Progress](#progress)) |
+| a failure        | nothing more (with `--json`: the error object)   | `cfc: <message>` (with `--json`: nothing; with `--progress`: an `error` event) |
+
+Standard output never carries anything but the result, so it can be piped; the texts on standard error are for people and may change. A command line that cannot be parsed is answered with the usage on standard error, or, if `--json` is among its arguments, with an error object on standard output like every other failure.
+
+Standard error has one audience at a time: a person (lines that begin with `cfc:`; `-q` leaves out all of them but a failure and the notice of an interrupt), a tool that follows the run (`--progress`: events only), or nobody (`--json` without `--progress`).
+
+## Exit codes
+
+| Code | Meaning                                                                                              | `error.kind` with `--json`                          |
+| ---- | ---------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| 0    | success (also `--help` and `--version`)                                                              | -                                                   |
+| 1    | the run failed: something could not be read or written, a text to count is not UTF-8                 | `io`, `write`, `invalid_utf8`, `internal`           |
+| 2    | the arguments are invalid, or name what cannot be: a pattern that is no glob, a `--file` that is not a file of the project | `usage`, `invalid_pattern`, `outside_project`, `not_a_file` |
+| 3    | the document would be larger than `--max-output`                                                     | `output_too_large`                                  |
+| 130  | interrupted (Ctrl-C) or told to end (SIGTERM, SIGHUP)                                                | `cancelled`                                         |
+| 141  | whoever read standard output closed it before the output was complete (`cfc . \| head`)              | - (nobody is there to read it)                      |
+
+130 is the code for every signal that ends a run, also for SIGTERM (where a shell would report 143 for a process the signal killed): the run was not killed, it was cancelled and has tidied up, which is one outcome whatever asked for it. 141 is what a shell reports for a process that a closed pipe ended; `cfc` ends that way on purpose and without a message, since the reader that left is the one who would have read it. Under `set -o pipefail` a pipeline like `cfc . | head -1` therefore fails with 141, as it does for `cat` and every other well-behaved filter.
+
+A file of the project that cannot be read does not fail a run: the document holds a marker in its place, and the report names it (`skipped.reason`: `unreadable`).
+
+## The JSON output
+
+With `--json` a command writes exactly one JSON object to standard output, on one line, whether it succeeds or fails; the exit code is the one of the table above. An object with the field `error` is a failure, any other a result. Every object has `schema_version` (now `1`).
+
+### `concat`
+
+```sh
+cfc path/to/project --json --tokens -o context.txt
+```
+
+```json
+{
+  "schema_version": 1,
+  "command": "concat",
+  "root": "/home/me/path/to/project",
+  "format": "plain",
+  "output": "/home/me/context.txt",
+  "bytes": 684,
+  "tokens": { "encoding": "cl100k_base", "count": 204 },
+  "counts": { "embedded": 5, "skipped": 1 },
+  "files": [
+    {
+      "path": "/home/me/path/to/project/docs/guide.md",
+      "relative_path": "docs/guide.md",
+      "display_path": "project/docs/guide.md",
+      "size": 18,
+      "in_document": true,
+      "skipped": null
+    },
+    {
+      "path": "/home/me/path/to/project/logo.png",
+      "relative_path": "logo.png",
+      "display_path": "project/logo.png",
+      "size": 7,
+      "in_document": false,
+      "skipped": { "reason": "binary" }
+    }
+  ],
+  "warnings": [],
+  "document": null
+}
+```
+
+| Field             | Type             | Meaning                                                                                                    |
+| ----------------- | ---------------- | ---------------------------------------------------------------------------------------------------------- |
+| `schema_version`  | number           | the version of this schema                                                                                 |
+| `command`         | string           | `concat`                                                                                                   |
+| `root`            | string           | the project root, absolute, under the name it was given (a link is not resolved)                           |
+| `format`          | string           | `plain`, `markdown` or `xml`                                                                               |
+| `output`          | string or `null` | the file the document was written to, absolute; `null` without `-o FILE`                                   |
+| `bytes`           | number           | the size of the document in bytes                                                                          |
+| `tokens`          | object or `null` | `{ "encoding": "cl100k_base", "count": <number> }`; `null` without `--tokens`                              |
+| `counts.embedded` | number           | files whose content is in the document                                                                     |
+| `counts.skipped`  | number           | files whose content is not: left out, or in the document with a marker                                     |
+| `files`           | array            | every file that passed the filters, sorted by path                                                         |
+| `warnings`        | array            | what the run did that its caller may not expect; empty if nothing                                          |
+| `document`        | string or `null` | the document; `null` without `--include-document`                                                          |
+
+A file:
+
+| Field          | Type             | Meaning                                                                                                             |
+| -------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `path`         | string or `null` | the path of the file, absolute, with the separators of the platform; `null` if it is not valid Unicode and so cannot be written into JSON unchanged |
+| `relative_path` | string or `null` | the path from `ROOT`, with `/` between its names on every platform: what `--file` and `--files-from` take; `null` if it is not valid Unicode |
+| `display_path` | string           | the path the document shows for the file; always text (what is not valid Unicode in it is replaced by U+FFFD)       |
+| `size`         | number or `null` | the size of the file on disk in bytes, as the scan found it (not what the document holds of it); `null` if it is not known: a `--file` that is not there |
+| `in_document`  | boolean          | `true` if the document has a block for the file: with its content, or with a marker if `skipped` is not `null`      |
+| `skipped`      | object or `null` | why the content of the file is not in the document; `null` if it is                                                 |
+
+`skipped.reason` is one of:
+
+| `reason`     | Further fields                         | Meaning                                                                                  |
+| ------------ | -------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `binary`     | -                                      | the file is binary; left out unless `--binary-markers`                                   |
+| `too_large`  | `size`: the size of the file in bytes  | larger than `--max-file-size`; left out, or a marker if it was named with `--file`       |
+| `unreadable` | `message`: what the system said        | it could not be read (deleted since the scan, access denied, a `--file` that is not there) |
+| `directory`  | -                                      | the entry is a symbolic link to a directory: a scan lists such a link and does not follow it, so it has no content. No block and no marker in the document (`in_document`: `false`) |
+
+A warning is `{ "kind": ..., "message": ..., "path": ... }`: `kind` for a program, `message` for a person, `path` the file it is about or `null`. The one kind so far:
+
+| `kind`              | When                                                                                                         |
+| ------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `output_in_project` | the file of `-o` is a file of the project and was left out of the document (`path`: the file, as it was named) |
+
+Without `-o FILE` and `--include-document` the document is written nowhere. The run is a complete one all the same (every file is read): `bytes`, `tokens` and `files` are those of the document, which makes it the exact answer to "how large would it be, and how many tokens".
+
+### `plan`
+
+```sh
+cfc plan path/to/project --json
+```
+
+```json
+{
+  "schema_version": 1,
+  "command": "plan",
+  "root": "/home/me/path/to/project",
+  "format": "plain",
+  "estimated_bytes": 740,
+  "total_bytes": 75,
+  "counts": { "selected": 5, "left_out": 1 },
+  "files": [
+    {
+      "path": "/home/me/path/to/project/docs/guide.md",
+      "relative_path": "docs/guide.md",
+      "display_path": "project/docs/guide.md",
+      "size": 18,
+      "in_document": true,
+      "skipped": null
+    }
+  ]
+}
+```
+
+`root`, `format` and `files` are those of `concat`. `estimated_bytes` is what the document would weigh, `total_bytes` the sum of the `size` of the selected files: what the selection weighs before it is laid out. `counts.selected` is the number of selected entries (`in_document`: `true`), `counts.left_out` the number of files that pass the filters and would be left out, with their reason. A selected file has `skipped`: `null`, as nothing has been read; what it turns out to be when it is read (unreadable, a link to a directory), the run says. The entries are the same in both: `files` of a plan and `files` of the run with the same arguments list the same paths, and the `total` of the progress is `counts.selected`.
+
+### `tokens`
+
+```sh
+cfc tokens context.txt --json
+```
+
+```json
+{
+  "schema_version": 1,
+  "command": "tokens",
+  "input": "context.txt",
+  "bytes": 684,
+  "tokens": { "encoding": "cl100k_base", "count": 204 }
+}
+```
+
+`input` is the file as it was named, `null` for standard input; `bytes` the size of the text.
+
+### `version`
+
+```sh
+cfc version --json
+```
+
+```json
+{
+  "schema_version": 1,
+  "command": "version",
+  "version": "0.6.0",
+  "commands": ["concat", "plan", "tokens", "version"],
+  "formats": ["plain", "markdown", "xml"],
+  "token_encodings": ["cl100k_base"],
+  "features": ["files_from", "progress", "include_document"]
+}
+```
+
+`schema_version` is the schema this `cfc` writes. `features` names what it can do beyond the first version of this interface: `files_from` (`--files-from`, `relative_path`, `size`, `total_bytes`), `progress` (`--progress`), `include_document` (`--include-document`). A name is added with the ability and stays. A `cfc` from before the command existed takes `version` for a project and fails: it has none of them.
+
+### Errors
+
+```sh
+cfc path/to/project --json --file ../elsewhere.txt     # exit code 2
+```
+
+```json
+{
+  "schema_version": 1,
+  "error": {
+    "kind": "outside_project",
+    "message": "Outside the project: /home/me/path/to/project/../elsewhere.txt",
+    "path": "/home/me/path/to/project/../elsewhere.txt"
+  }
+}
+```
+
+| Field           | Type             | Meaning                                                                                 |
+| --------------- | ---------------- | --------------------------------------------------------------------------------------- |
+| `error.kind`    | string           | what went wrong, for a program to act on (see the table of [exit codes](#exit-codes))   |
+| `error.message` | string           | the same for a person, one sentence; the wording may change                             |
+| `error.path`    | string or `null` | the path the failure is about, absolute (as it was named, links are not resolved); `null` if it is about none or the path is not valid Unicode |
+| `error.pattern` | string           | only for `invalid_pattern`: the pattern as it was written                               |
+| `error.limit`   | number           | only for `output_too_large`: the limit in bytes                                         |
+
+| `kind`             | Exit code | When                                                                             |
+| ------------------ | --------- | -------------------------------------------------------------------------------- |
+| `usage`            | 2         | the command line is invalid                                                      |
+| `invalid_pattern`  | 2         | a pattern of `--ignore`, `--include` or `--tree-ignore` is not a valid glob      |
+| `outside_project`  | 2         | a `--file` is not below `ROOT`, or lies behind a directory that is a symbolic link |
+| `not_a_file`       | 2         | a `--file` names a directory                                                     |
+| `output_too_large` | 3         | the document would exceed `--max-output`                                         |
+| `cancelled`        | 130       | the run was interrupted                                                          |
+| `io`               | 1         | something could not be read: `ROOT` is no directory, the file of `tokens` is missing |
+| `write`            | 1         | the output file or standard output could not be written                          |
+| `invalid_utf8`     | 1         | the text of `tokens` is not UTF-8, or a path of `--files-from` is not valid Unicode where paths are (Windows) |
+| `internal`         | 1         | a failure inside the tool                                                        |
+
+### Stability
+
+`schema_version` stands for a promise. As long as it is `1`:
+
+- no field described here is removed or renamed, and none changes its type or its meaning;
+- fields may be **added**, to any object: a reader ignores fields it does not know;
+- values may be **added** to the enumerations (`error.kind`, `skipped.reason`, `warnings[].kind`, `format`, `tokens.encoding`, `command`, `features`, the `event` of a progress line): a reader treats a value it does not know as "something else" (an unknown `error.kind` is a failure, an unknown `skipped.reason` a file without content, an unknown event is passed over);
+- the exit codes keep their meaning, and a new `error.kind` gets one of them;
+- the options and commands described here keep their names and meanings; options may be added.
+
+A change that breaks one of these raises `schema_version`. Not covered: the texts for people (`error.message`, everything on standard error, the listing of `plan` without `--json`) and the layout of the document itself, which is the core's (`plain` is the layout of the desktop application; the formats are specified in the documentation of `cfc_core::Format`).
+
+Added since the first version of the schema, all of it within version 1: `relative_path` and `size` of a file, `warnings`, `total_bytes` of a plan, the command `version`, `--files-from`, `--progress`, the exit code 141, the `skipped.reason` `directory`.
+
+The schema is the tool's own (`crates/cfc-cli/src/json.rs`), not the serialized form of the core's types, so the core can change without the readers of this JSON noticing. The types of the schema and the mapping of failures to kinds and exit codes are a library (`cfc_cli::json`, `cfc_cli::error`), so that another front end of the core, such as an MCP server, answers in the same words. The tests parse the output of the binary and compare one object per command with a committed snapshot (`crates/cfc-cli/tests/`).
+
+## Progress
+
+With `--progress`, `concat` and `plan` report what they are doing on standard error, as one JSON object per line (NDJSON), and write nothing else there: no summary, no text for people. It goes with `--json` (the result on standard output, the progress on standard error) and without it; it excludes `-q`. `tokens` and `version` report no progress.
+
+```sh
+cfc path/to/project --progress --json -o context.txt
+```
+
+```json
+{"event":"scan","entries":1280,"path":"/home/me/path/to/project/src/app"}
+{"event":"file","index":1,"total":5,"display_path":"project/.gitignore","bytes":262,"skipped":null}
+{"event":"file","index":2,"total":5,"display_path":"project/docs/guide.md","bytes":339,"skipped":null}
+```
+
+| `event`      | Fields                                                              | When                                                                                             |
+| ------------ | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `scan`       | `entries`: files and directories visited so far; `path`: the entry the scan is at | while the project is scanned, from time to time (not per entry; a small project may report none) |
+| `file`       | `index` (from 1) of `total` selected files; `display_path`; `bytes`: the size of the document so far; `skipped`: the reason (`skipped.reason`) if the document does not hold the content of the file, else `null` | once for every selected file, in the order of the document, when its block has been appended (or, for `directory`, passed over): `index` reaches `total` (`concat` only) |
+| `warning`    | `kind`, `message`, `path`: a warning as in `warnings`               | when the run does something its caller may not expect                                            |
+| `cancelling` | -                                                                   | the run was told to end (a signal) and is ending                                                 |
+| `error`      | `kind`, `message`, `path` (and `pattern`, `limit`): the fields of `error` | the command has failed; the last line. With `--json` the error object on standard output says the same |
+
+A run that succeeds ends without a closing event: the end of the stream and the exit code say so, and the result is on standard output. Progress is written as it happens, a line at a time; a reader that does not keep up slows the run down, it does not lose events. The events belong to the schema ([Stability](#stability)): fields and events may be added. A command line that cannot be parsed is answered as without `--progress`.
+
+## The output file
+
+`cfc concat -o FILE` writes the document to a temporary file beside `FILE` (`.<name>.<pid>.<n>.tmp`) and renames it to `FILE` when the document is complete and on disk. So `FILE` only ever holds a complete document: after a failure, a document beyond `--max-output` or a signal the temporary file is removed, and a document of an earlier run is still there, untouched.
+
+- **Checked first.** Whether `FILE` can be written (its directory exists and takes a new file, it is no directory) is found out before the project is scanned.
+- **Links.** A symbolic link at `FILE` is followed, also one that leads to a file that does not exist yet: the file behind it is written, the link stays.
+- **Permissions.** If `FILE` exists, the temporary file is created for its owner alone and given the permissions of `FILE` before a byte of the document is written, so at no time can anybody read the new document who could not read the old one. A new `FILE` gets the permissions any new file gets (the umask). On Windows, where the permissions of a file are its read-only attribute, that is taken over when the document is complete.
+- **What is no file.** A `FILE` that exists and is no regular file (`/dev/null`, a named pipe) is written to directly.
+- **In the project.** A `FILE` below `ROOT`, a link that names it and the temporary files beside it are left out of the document (see [`cfc concat`](#cfc-concat)).
+
+`FILE` is replaced, not rewritten: afterwards the name stands for a new file. What follows from that:
+
+- **A read-only `FILE` is replaced** on Unix where its directory allows it (replacing a file needs the right to write the directory, not the file), and the new file is read-only as well. On Windows the system may refuse to replace a read-only file; the run then fails with `write` and leaves the file as it was.
+- **A `FILE` that is open elsewhere.** On Unix it is replaced, and whoever has the old file open keeps reading the old document. On Windows the system may refuse to replace a file that another program holds open (an editor, a viewer): the run fails with `write`, the document of the earlier run stays, the temporary file is removed.
+- **Owner and group** of the new file are those of the user who runs `cfc` (and the group new files get in that directory), not those of the file it replaces.
+- **Hard links** to the old file keep the old document: the other names are not updated.
+- **Extended attributes and ACLs** of the old file are not carried over; what the directory hands down applies.
+- **The directory needs room** for both documents for a moment, and has to allow creating a file.
+- **A long name.** The name of the temporary file takes at most 200 bytes of the name of `FILE`, so a name at the limit of the file system can be written.
+- **After a kill.** A run that is killed outright (SIGKILL, a power cut) leaves its temporary file behind. It is hidden, never mistaken for the document, and safe to delete once no run is writing. A later run with the same `-o FILE` knows it by its name (`.<name>.<pid>.<n>.tmp`, exactly) and does not embed it; it does not delete it either, as it may belong to a run that is still at work. To a run that writes elsewhere it is a file of the project.
+
+## Signals and a closed pipe
+
+The signals that ask a process to end do not kill `concat` or `plan`: they cancel the run. That is Ctrl-C (SIGINT), SIGTERM (what `kill` sends, and what a tool sends that stops its child, such as `Process.destroy()` on the JVM) and SIGHUP (the terminal went away); on Windows Ctrl-C and Ctrl-Break. The scan, the content search, the generation and the token count stop at their next step, the temporary file is removed, and the command ends with exit code 130 and the error `cancelled`. A document that was going to standard output ends after a complete file block.
+
+A second signal ends the process at once, for a run that cannot reach its next step (its output is a pipe nobody reads); a temporary file may stay behind then. `cfc tokens` and `cfc version` have nothing to tidy up and are ended by a signal like any other process.
+
+A reader that closes standard output before the output is complete (`cfc . | head -1`) ends the command quietly: no message, exit code 141, for every command and also where the output is JSON. Only standard output is treated this way: an output file that cannot be written (also a named pipe whose reader left) is the failure `write`.
+
+## For tools that run `cfc`
+
+- Always pass `--json`, and read standard output to its end: one object. Decide by the exit code and by the presence of `error`; show `error.message` to the user, act on `error.kind`.
+- Pass the same options to `plan` and to `concat`: a plan is then the plan of that run. `plan` is cheap (it is a scan; no file is read without `--grep`), so it can answer "what would this selection weigh" while the user is still choosing.
+- To get the document, let `cfc` write it to a file (`-o`, atomically) and read `output` from the JSON, or ask for it in the JSON (`--include-document`) if it is small enough to be held twice. To learn only its size and token count, pass neither.
+- To cancel, send SIGTERM or SIGINT (on Windows Ctrl-Break) and wait for the process: it ends with 130 and leaves no partial file. Killing it outright (SIGKILL, `destroyForcibly`) may leave a temporary file beside the output file.
+- Ask `cfc version --json` once, and rely on what `features` names. Hand over a long selection with `--files-from -` (the `relative_path` of a plan is what it takes), and follow a long run with `--progress`.
+- Pass `--timestamp` or `--no-header` where the document is compared or cached: everything else in it follows from the project.
+- Paths in the JSON are absolute and have the separators of the platform. A file whose `path` is `null` has a name that is not valid Unicode; `display_path` still tells the user which one it is.

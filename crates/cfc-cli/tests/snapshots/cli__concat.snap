@@ -1,0 +1,74 @@
+---
+source: crates/cfc-cli/tests/cli.rs
+expression: "portable(&result, dir.path())"
+---
+{
+  "bytes": 684,
+  "command": "concat",
+  "counts": {
+    "embedded": 5,
+    "skipped": 1
+  },
+  "document": null,
+  "files": [
+    {
+      "display_path": "project/.gitignore",
+      "in_document": true,
+      "path": "[TMP]/project/.gitignore",
+      "relative_path": ".gitignore",
+      "size": 8,
+      "skipped": null
+    },
+    {
+      "display_path": "project/docs/guide.md",
+      "in_document": true,
+      "path": "[TMP]/project/docs/guide.md",
+      "relative_path": "docs/guide.md",
+      "size": 18,
+      "skipped": null
+    },
+    {
+      "display_path": "project/logo.png",
+      "in_document": false,
+      "path": "[TMP]/project/logo.png",
+      "relative_path": "logo.png",
+      "size": 7,
+      "skipped": {
+        "reason": "binary"
+      }
+    },
+    {
+      "display_path": "project/notes.txt",
+      "in_document": true,
+      "path": "[TMP]/project/notes.txt",
+      "relative_path": "notes.txt",
+      "size": 12,
+      "skipped": null
+    },
+    {
+      "display_path": "project/src/lib.rs",
+      "in_document": true,
+      "path": "[TMP]/project/src/lib.rs",
+      "relative_path": "src/lib.rs",
+      "size": 16,
+      "skipped": null
+    },
+    {
+      "display_path": "project/src/main.rs",
+      "in_document": true,
+      "path": "[TMP]/project/src/main.rs",
+      "relative_path": "src/main.rs",
+      "size": 21,
+      "skipped": null
+    }
+  ],
+  "format": "plain",
+  "output": "[TMP]/out.txt",
+  "root": "[TMP]/project",
+  "schema_version": 1,
+  "tokens": {
+    "count": "[TOKENS]",
+    "encoding": "cl100k_base"
+  },
+  "warnings": []
+}

@@ -44,9 +44,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # The asset names are documented in README.md ("Installation").
-      - name: Derive the asset name from the tag
-        run: echo "BUNDLE_NAME=context-file-concat-${GITHUB_REF_NAME#v}-${{ matrix.name }}.${{ matrix.ext }}" >> "$GITHUB_ENV"
+      # The asset names are documented in README.md ("Installation", "Command line").
+      # The application is named by the platform, the command line tool by the target
+      # triple, as tools that fetch a binary expect it.
+      - name: Derive the asset names from the tag
+        run: |
+          echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          echo "BUNDLE_NAME=context-file-concat-${GITHUB_REF_NAME#v}-${{ matrix.name }}.${{ matrix.ext }}" >> "$GITHUB_ENV"
 
       - uses: ./.github/actions/linux-deps
       - uses: ./.github/actions/setup-ui
@@ -63,6 +67,40 @@ jobs:
 
       - name: Build binary
         run: cargo build --locked --release --target ${{ matrix.target }}
+
+      # The command line tool, an asset of its own beside the application
+      # (scripts/package-cfc.sh says what is in it). It is built by itself, `-p
+      # cfc-cli`: built together with the application (as the step above does, cfc
+      # being a default member of the workspace) the core would carry the features
+      # the application switches on, which the tool does not use.
+      - name: Build cfc
+        run: cargo build --locked --release --target ${{ matrix.target }} -p cfc-cli
+
+      - name: Create the cfc archive
+        run: scripts/package-cfc.sh "${{ matrix.target }}" "$VERSION"
+
+      # Only where the binary runs on the machine that built it (not the Intel build
+      # on an Apple Silicon runner, unless Rosetta is there).
+      - name: Check that the packed cfc runs
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: |
+          "cfc-$VERSION-${{ matrix.target }}/cfc" version --json
+          "cfc-$VERSION-${{ matrix.target }}/cfc" plan crates/cfc-cli --json
+
+      # For Linux also linked statically against musl: one file that runs on any
+      # distribution, whatever its glibc (the build above needs the glibc of the
+      # runner or a newer one). Only the tool: the application needs GTK and WebKit,
+      # which are not linked statically. Nothing but the Rust target is installed
+      # for it; no dependency of the tool compiles C. CI builds it the same way
+      # (ci.yml, "Release build"), so a release is not the first to try.
+      - name: Build and pack cfc for Linux (musl, static)
+        if: runner.os == 'Linux'
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --locked --release --target x86_64-unknown-linux-musl -p cfc-cli
+          scripts/package-cfc.sh x86_64-unknown-linux-musl "$VERSION"
+          "cfc-$VERSION-x86_64-unknown-linux-musl/cfc" version --json
+          "cfc-$VERSION-x86_64-unknown-linux-musl/cfc" plan crates/cfc-cli --json
 
       - name: Create macOS app bundle and DMG
         if: runner.os == 'macOS'
@@ -85,16 +123,21 @@ jobs:
           cd target/${{ matrix.target }}/release
           7z a "../../../$BUNDLE_NAME" context-file-concat.exe
 
-      - name: Hand the asset to the release job
+      - name: Hand the assets to the release job
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
-          path: ${{ env.BUNDLE_NAME }}
+          path: |
+            ${{ env.BUNDLE_NAME }}
+            cfc-*.tar.gz
+            cfc-*.zip
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
 
-  # Publishes only when every platform built: one release with all four assets.
+  # Publishes only when every platform built: one release with the application and
+  # the command line tool for each of the four (the tool for Linux twice: glibc and
+  # musl), and the checksums of all of them.
   release:
     name: Publish GitHub release
     needs: build
@@ -110,6 +153,14 @@ jobs:
 
       - name: Get version from tag
         run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
+      # One file with the SHA-256 of every asset, in the format `sha256sum -c` and
+      # `shasum -a 256 -c` read.
+      - name: Write the checksums
+        working-directory: assets
+        run: |
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Create release and upload assets
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
@@ -127,6 +178,10 @@ jobs:
             - **macOS**: Download the `.dmg` file below
             - **Windows**: Download the `.zip` file below
             - **Linux**: Download the `.tar.gz` file below
+
+            The files that start with `context-file-concat-` are the application. The files that start with `cfc-` are the command line tool for the same platforms (see [docs/cli.md](https://github.com/src-dbgr/context-file-concat/blob/main/docs/cli.md)); for Linux, `x86_64-unknown-linux-musl` is linked statically and runs on any distribution.
+
+            `SHA256SUMS` lists the SHA-256 of every file: `sha256sum -c SHA256SUMS --ignore-missing` (macOS: `shasum -a 256 -c SHA256SUMS --ignore-missing`).
 
             ### ✨ What's New
             See [CHANGELOG.md](https://github.com/src-dbgr/context-file-concat/blob/main/CHANGELOG.md) for details.
