@@ -30,6 +30,8 @@ This project uses various Rust crates, all of which are licensed under permissiv
 - **wry & tao**: Cross-platform webview and windowing (MIT/Apache-2.0)
 - **tokio**: Async runtime (MIT)
 - **serde**: Serialization framework (MIT/Apache-2.0)
+- **clap**: Command line argument parser of `cfc` (MIT/Apache-2.0)
+- **ctrlc**: Ctrl-C handling of `cfc` (MIT/Apache-2.0)
 - **walkdir**: Directory traversal (MIT/Apache-2.0)
 
 ### Complete Dependency List

@@ -1,5 +1,68 @@
 use super::*;
 
+/// The core says that a path is outside the project and leaves open what it was
+/// meant to be; the application asked for a directory, and its user keeps reading
+/// exactly what was shown before the core's text became neutral.
+#[test]
+fn a_path_outside_the_project_is_reported_in_the_words_of_the_application() {
+    let outside = CoreError::OutsideProject {
+        path: PathBuf::from("/p/../etc"),
+    };
+    assert_eq!(outside.to_string(), "Outside the project: /p/../etc");
+    assert_eq!(
+        core_error_message(&outside),
+        "Not a directory of the project: /p/../etc"
+    );
+    assert_eq!(
+        generation_error_message(&outside),
+        "Not a directory of the project: /p/../etc"
+    );
+    // Every other text is the one of the core.
+    let io = CoreError::Io {
+        path: PathBuf::from("/p/a.txt"),
+        message: "denied".to_string(),
+    };
+    assert_eq!(core_error_message(&io), io.to_string());
+    assert_eq!(
+        core_error_message(&CoreError::Cancelled),
+        "Operation was cancelled by the user"
+    );
+}
+
+/// The same through the events: the status of a scan and the error of a lazy load.
+#[tokio::test]
+async fn a_lazy_load_outside_the_project_shows_the_text_of_the_application() {
+    let mut harness = TestHarness::new();
+    let scanner = MockScanner::new();
+    let path_to_load = harness.root_path.join("lazy");
+    *scanner.shallow_result.lock().unwrap() = Err(CoreError::OutsideProject {
+        path: path_to_load.clone(),
+    });
+    let token = harness.state.lock().begin_lazy_load();
+
+    lazy_load_task(
+        ScanRequest::directory_level(&harness.root_path, &path_to_load).unwrap(),
+        harness.proxy.clone(),
+        harness.state.clone(),
+        scanner,
+        MockFileSearcher::default(),
+        token,
+    )
+    .await;
+
+    let events = harness.drain_events();
+    match &events[0] {
+        UserEvent::ShowError(message) => assert_eq!(
+            message,
+            &format!(
+                "Failed to load directory {0}: Not a directory of the project: {0}",
+                path_to_load.display()
+            )
+        ),
+        _ => panic!("Expected a ShowError event."),
+    }
+}
+
 #[tokio::test]
 async fn lazy_load_task_handles_scan_error() {
     // Arrange

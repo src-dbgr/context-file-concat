@@ -1,0 +1,14 @@
+---
+source: crates/cfc-cli/tests/cli.rs
+expression: "portable(&run.json(), dir.path())"
+---
+{
+  "bytes": 12,
+  "command": "tokens",
+  "input": "[TMP]/text.txt",
+  "schema_version": 1,
+  "tokens": {
+    "count": 3,
+    "encoding": "cl100k_base"
+  }
+}
