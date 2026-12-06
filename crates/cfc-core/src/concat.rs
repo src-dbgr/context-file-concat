@@ -28,7 +28,27 @@ pub enum Progress<'a> {
     Appended {
         /// The file.
         file: AppendedFile<'a>,
-        /// How many files the document holds now, this one included.
+        /// How many of the selected files have been dealt with, this one included.
+        /// With [`PassedOver`](Self::PassedOver) it reaches `selected`.
+        appended: usize,
+        /// How many files were selected for the document.
+        selected: usize,
+    },
+    /// A selected entry has no block in the document: it turned out to be a
+    /// directory (a link to one, which a scan lists like a file and does not
+    /// follow). Reported in the place of the entry, so that every selected entry is
+    /// accounted for once, by this or by [`Appended`](Self::Appended).
+    PassedOver {
+        /// The entry.
+        path: &'a Path,
+        /// The path the document would show for it.
+        display_path: &'a str,
+        /// Why it has no block: [`SkipReason::Directory`].
+        reason: &'a SkipReason,
+        /// The size of the document when the block before this entry was
+        /// appended, in bytes (0 before the first block).
+        bytes_written: u64,
+        /// How many of the selected files have been dealt with, this one included.
         appended: usize,
         /// How many files were selected for the document.
         selected: usize,
@@ -241,6 +261,8 @@ impl<'a> Concat<'a> {
     /// A path is relative to the root or absolute. It is compared with the files of
     /// the project as it is written and as the file system resolves it, so a file is
     /// recognized also where the root or the path is spelled through a link. A path
+    /// that is itself a link to a file stands for both, the link and the file it
+    /// leads to (each of them would bring the same content into the document). A path
     /// that is not a file of the project excludes nothing; a directory is not
     /// excluded this way ([`ignore`](Self::ignore) does that).
     /// [`ConcatPlan::excluded`] tells which files of the project were left aside.
@@ -739,18 +761,25 @@ fn paths_of_the_project(root: &Path, file: &Path) -> Vec<PathBuf> {
             paths.push(path);
         }
     }
-    // The file itself need not exist (yet): its directory does.
-    let resolved = written.canonicalize().ok().or_else(|| {
+    // As the file system resolves it: the entry in its directory (the file itself
+    // need not exist yet, its directory does), and, if the entry is a link, the
+    // file the link leads to.
+    let in_its_directory = || {
         let directory = written.parent()?.canonicalize().ok()?;
         Some(directory.join(written.file_name()?))
-    });
-    let below_the_root = resolved.and_then(|resolved| {
-        let below = resolved.strip_prefix(root.canonicalize().ok()?).ok()?;
-        (!below.as_os_str().is_empty()).then(|| root.join(below))
-    });
-    if let Some(path) = below_the_root {
-        if !paths.contains(&path) {
-            paths.push(path);
+    };
+    let canonical_root = root.canonicalize().ok();
+    for resolved in [in_its_directory(), written.canonicalize().ok()] {
+        let below_the_root = resolved
+            .zip(canonical_root.as_ref())
+            .and_then(|(resolved, root)| {
+                let below = resolved.strip_prefix(root).ok()?;
+                (!below.as_os_str().is_empty()).then(|| below.to_path_buf())
+            });
+        if let Some(path) = below_the_root.map(|below| root.join(below)) {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
         }
     }
     paths
@@ -930,12 +959,64 @@ impl ConcatPlan<'_> {
             mut on_progress,
         } = self;
         let (root, format) = (request.root_path.clone(), request.format);
-        let selected = request.selected_files.len();
+        let relative_paths = request.use_relative_paths;
+        // The selection, to account for each of its entries: the generation reports
+        // the files it appends and passes over a directory without a word.
+        let selection = request.selected_files.clone();
+        let selected = selection.len();
         files.reserve(selected);
+        // How many entries of the selection have been dealt with, and what the
+        // document weighed after the last block.
         let mut appended = 0;
+        let mut bytes_written = 0;
+        // The entries the generation did not report, up to `until`: directories.
+        let pass_over = |appended: &mut usize,
+                         bytes_written: u64,
+                         until: usize,
+                         files: &mut Vec<ReportedFile>,
+                         on_progress: &mut Option<ProgressCallback<'_>>| {
+            while *appended < until {
+                let path = &selection[*appended];
+                let size = selected_sizes.get(*appended).copied().flatten();
+                *appended += 1;
+                // A path of the selection is one below the root, so it can be shown.
+                let display_path = display_path(path, &root, relative_paths)
+                    .unwrap_or_else(|_| path.display().to_string());
+                if let Some(on_progress) = on_progress.as_mut() {
+                    on_progress(Progress::PassedOver {
+                        path,
+                        display_path: &display_path,
+                        reason: &SkipReason::Directory,
+                        bytes_written,
+                        appended: *appended,
+                        selected,
+                    });
+                }
+                files.push(ReportedFile {
+                    path: path.clone(),
+                    display_path,
+                    size,
+                    in_document: false,
+                    skipped: Some(SkipReason::Directory),
+                });
+            }
+        };
 
         let (output, bytes) = generate(request, &cancellation, &mut |file| {
-            // The generation reports the files of the selection, in its order.
+            // The generation reports in the order of the selection: what lies
+            // before this file and was not reported has no block.
+            let position = selection[appended..]
+                .iter()
+                .position(|path| path == file.path)
+                .map_or(appended, |ahead| appended + ahead);
+            pass_over(
+                &mut appended,
+                bytes_written,
+                position,
+                &mut files,
+                &mut on_progress,
+            );
+            bytes_written = file.bytes_written;
             let size = selected_sizes.get(appended).copied().flatten();
             appended += 1;
             files.push(ReportedFile {
@@ -953,6 +1034,14 @@ impl ConcatPlan<'_> {
                 });
             }
         })?;
+        // And what lies behind the last file.
+        pass_over(
+            &mut appended,
+            bytes_written,
+            selected,
+            &mut files,
+            &mut on_progress,
+        );
 
         // One list, in the order of the document.
         files.sort_by(|a, b| a.path.cmp(&b.path));
@@ -1012,6 +1101,8 @@ impl Report {
 
     /// The files whose content the document does not hold, each with the reason
     /// (`skipped`) and whether the document has a marker for it (`in_document`).
+    /// A selected entry that turned out to be a directory (a link to one) is among
+    /// them, with [`SkipReason::Directory`] and no block in the document.
     pub fn skipped(&self) -> impl Iterator<Item = &ReportedFile> {
         self.files.iter().filter(|file| file.skipped.is_some())
     }
@@ -2314,5 +2405,107 @@ mod tests {
             .skipped()
             .find(|file| file.path.ends_with("guide.md"));
         assert_eq!(guide.unwrap().size, Some(18));
+    }
+
+    /// A link to a directory is listed by a scan like a file and has no content: the
+    /// document passes over it. The plan, the report and the progress of a run
+    /// account for it all the same, so that all three speak of the same entries.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_directory_is_accounted_for_by_plan_report_and_progress() {
+        let (dir, root) = project();
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("inside.txt"), "not of the project\n").unwrap();
+        // In the middle of the selection, and at its end.
+        std::os::unix::fs::symlink(&elsewhere, root.join("linked")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("zz-linked")).unwrap();
+
+        let mut events = Vec::new();
+        let plan = concat(&root)
+            .on_progress(|progress| match progress {
+                Progress::Appended {
+                    file,
+                    appended,
+                    selected,
+                } => events.push((file.path.to_path_buf(), true, appended, selected)),
+                Progress::PassedOver {
+                    path,
+                    reason,
+                    appended,
+                    selected,
+                    ..
+                } => {
+                    assert_eq!(reason, &SkipReason::Directory);
+                    events.push((path.to_path_buf(), false, appended, selected));
+                }
+                _ => {}
+            })
+            .plan()
+            .unwrap();
+        let planned = plan.expected_files().unwrap();
+        let selected = plan.files().to_vec();
+        assert_eq!(selected.len(), 7);
+        let output = plan.run().unwrap();
+
+        // The report lists what the plan listed, and says what became of the links.
+        let report = &output.report;
+        let paths = |files: &[ReportedFile]| -> Vec<PathBuf> {
+            files.iter().map(|file| file.path.clone()).collect()
+        };
+        assert_eq!(paths(&report.files), paths(&planned));
+        let passed_over: Vec<&ReportedFile> = report
+            .files
+            .iter()
+            .filter(|file| file.skipped == Some(SkipReason::Directory))
+            .collect();
+        assert_eq!(
+            names(&root, passed_over.iter().map(|file| &file.path)),
+            ["linked", "zz-linked"]
+        );
+        assert!(passed_over.iter().all(|file| !file.in_document));
+        assert_eq!(passed_over[0].display_path, "project/linked");
+        assert_eq!(report.embedded().count(), 5);
+        // Every file keeps its own size, also behind a link.
+        let size_of = |name: &str| {
+            let file = report.files.iter().find(|file| file.path.ends_with(name));
+            file.unwrap().size
+        };
+        assert_eq!(size_of("notes.txt"), Some(12));
+        assert_eq!(size_of("src/main.rs"), Some(21));
+
+        // The progress speaks of every selected entry once, in their order, and
+        // gets to the end.
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.0.clone())
+                .collect::<Vec<_>>(),
+            selected
+        );
+        assert_eq!(
+            events.iter().map(|event| event.2).collect::<Vec<_>>(),
+            (1..=7).collect::<Vec<_>>()
+        );
+        assert!(events.iter().all(|event| event.3 == 7));
+        assert_eq!(events.iter().filter(|event| !event.1).count(), 2);
+
+        // The document is the one of the building blocks, which pass over the
+        // links: nothing of what lies behind them, and no block for them.
+        let cancel = CancellationToken::new();
+        let listing = DirectoryScanner::new(HashSet::new())
+            .scan(&ScanRequest::project(&root, None), &cancel, |_| {})
+            .unwrap();
+        let by_hand = FileHandler::generate(
+            GenerationRequest::new(&root, select_files(&listing.items, |item| !item.is_binary))
+                .with_tree(listing.items, HashSet::new())
+                .with_header(Header::Timestamp(THEN.to_string())),
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(output.document, by_hand);
+        assert!(!output.document.contains("not of the project"));
+        assert!(!output.document.contains("project/linked\n==="));
     }
 }
