@@ -2965,7 +2965,9 @@ mod tests {
     #[test]
     fn a_run_emptied_by_an_ignore_file_above_the_project_names_the_file() {
         let (_dir, home, notes) = notes_below_a_repository_that_ignores_everything();
-        let ignore_files = [home.canonicalize().unwrap().join(".gitignore")];
+        // Named as the project was named: the temporary directory is not spelled
+        // the way the file system resolves it on every system (`/var` on macOS).
+        let ignore_files = [home.join(".gitignore")];
 
         let plan = concat(&notes).plan().unwrap();
         assert!(plan.files().is_empty() && plan.left_out().is_empty());
