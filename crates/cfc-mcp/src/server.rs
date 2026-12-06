@@ -16,6 +16,7 @@ use cfc_cli::json::{ConcatOutput, PlanOutput, TokensOutput, TOKEN_ENCODING};
 use cfc_cli::summary;
 use cfc_core::token_counter::count_tokens_async;
 use cfc_core::{CancellationToken, Concat, CoreError};
+use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::model::{
     CallToolResult, Implementation, JsonObject, ProgressNotificationParam, ProgressToken,
     ServerCapabilities, ServerConfig,
@@ -25,14 +26,17 @@ use rmcp::{tool, tool_handler, tool_router, ErrorData, RoleServer, ServerHandler
 use std::future::Future;
 use std::sync::Arc;
 
-/// The server: the directories it serves and the most a tool answers with.
-#[derive(Debug, Clone)]
+/// The server: the directories it serves, the most a tool answers with, and its
+/// tools.
+#[derive(Debug)]
 pub struct Server {
-    roots: Arc<AllowedRoots>,
+    roots: AllowedRoots,
     /// The most a document, or the JSON of a plan, may weigh, in bytes.
     max_output: u64,
     /// Tells when the client is gone.
     closed: Closed,
+    /// The tools, as a client lists and calls them: made once, with their schemas.
+    tools: ToolRouter<Self>,
 }
 
 impl Server {
@@ -40,9 +44,10 @@ impl Server {
     /// bytes of document, for the client `closed` tells the leaving of.
     pub fn new(roots: AllowedRoots, max_output: u64, closed: Closed) -> Self {
         Self {
-            roots: Arc::new(roots),
+            roots,
             max_output,
             closed,
+            tools: Self::tool_router(),
         }
     }
 
@@ -340,7 +345,7 @@ impl Server {
     }
 }
 
-#[tool_handler]
+#[tool_handler(router = self.tools)]
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         let instructions = format!(
