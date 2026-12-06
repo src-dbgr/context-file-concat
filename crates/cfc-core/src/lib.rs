@@ -91,7 +91,7 @@
 //! | Generate  | [`FileHandler`], [`GenerationRequest`], [`Format`], [`Header`], [`AppendedFile`], [`SkipReason`], [`TreeGenerator`] |
 //! | Count     | [`token_counter`] (`cl100k_base`)                                     |
 //! | Text or binary | [`file_detection`], the one rule all of the above apply          |
-//! | Paths     | [`resolve_path`]: where a path leads, also when nothing is there       |
+//! | Paths     | [`Boundary`]: whether a path lies inside a set of directories, decided without looking outside of them |
 //!
 //! Scan a project, select its text files, build the document:
 //!
@@ -177,8 +177,10 @@
 
 #![warn(missing_docs)]
 
+mod boundary;
 mod cancellation;
 mod concat;
+mod confinement;
 mod error;
 pub mod file_detection;
 mod file_handler;
@@ -186,7 +188,6 @@ mod format;
 mod header;
 mod ignore_rules;
 mod read_ahead;
-mod resolve;
 mod scanner;
 mod search;
 pub mod token_counter;
@@ -225,6 +226,7 @@ pub struct FileItem {
 
 // The public vocabulary of the core. The modules behind it are private, so that
 // callers do not depend on its file layout and every item has one path.
+pub use boundary::{Boundary, Place};
 pub use cancellation::CancellationToken;
 pub use concat::{Concat, ConcatPlan, Concatenation, Progress, Report, ReportedFile};
 pub use error::CoreError;
@@ -232,7 +234,6 @@ pub use file_handler::{AppendedFile, FileHandler, GenerationRequest, SkipReason}
 pub use format::{Format, UnknownFormat};
 pub use header::Header;
 pub use ignore_rules::IgnoreRules;
-pub use resolve::resolve_path;
 pub use scanner::{DirectoryScanner, ScanListing, ScanProgress, ScanRequest, ScanSummary};
 pub use search::{
     is_blank, select_files, ContentSearch, ContentSearchRequest, FileNameMatcher, SearchEngine,

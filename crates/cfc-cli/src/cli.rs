@@ -558,7 +558,7 @@ mod tests {
                 format: Format::Xml,
                 ignore: vec!["*.log".to_string()],
                 ignore_files: false,
-                links_out_of_project: true,
+                keep_to_project: false,
                 include: vec!["src/".to_string()],
                 files: Some(vec![PathBuf::from("a.txt"), PathBuf::from("b.txt")]),
                 extensions: vec!["rs".to_string()],

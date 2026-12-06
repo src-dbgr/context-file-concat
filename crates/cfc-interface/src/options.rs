@@ -23,9 +23,10 @@ pub struct RunOptions {
     pub ignore: Vec<String>,
     /// Whether `.gitignore` and `.ignore` files are respected.
     pub ignore_files: bool,
-    /// Whether a file that is a link is read when the link leads out of the
-    /// project ([`Concat::links_out_of_project`]).
-    pub links_out_of_project: bool,
+    /// Whether the run keeps to its project: reads no link that leads out of it,
+    /// nothing that is no file, and no ignore rules from outside
+    /// ([`Concat::keep_to_project`]).
+    pub keep_to_project: bool,
     /// Patterns (gitignore syntax) a file has to match to be embedded. None: every
     /// file is a candidate.
     pub include: Vec<String>,
@@ -71,7 +72,7 @@ impl RunOptions {
             format: Format::default(),
             ignore: Vec::new(),
             ignore_files: true,
-            links_out_of_project: true,
+            keep_to_project: false,
             include: Vec::new(),
             files: None,
             extensions: Vec::new(),
@@ -94,7 +95,7 @@ impl RunOptions {
         let mut concat = Concat::new(&self.root)
             .ignore(&self.ignore)
             .ignore_files(self.ignore_files)
-            .links_out_of_project(self.links_out_of_project)
+            .keep_to_project(self.keep_to_project)
             .include(&self.include)
             .extensions(&self.extensions)
             .name_contains(self.name_contains.clone().unwrap_or_default())
@@ -257,14 +258,14 @@ mod tests {
         let (dir, root) = project();
         fs::write(dir.path().join("secret.txt"), "not of this project\n").unwrap();
         std::os::unix::fs::symlink(dir.path().join("secret.txt"), root.join("out.txt")).unwrap();
-        let document = |links_out_of_project: bool| {
+        let document = |keep_to_project: bool| {
             let options = RunOptions {
-                links_out_of_project,
+                keep_to_project,
                 ..RunOptions::new(&root)
             };
             options.to_concat(&never()).run().unwrap().document
         };
-        assert!(document(true).contains("not of this project"));
-        assert!(!document(false).contains("not of this project"));
+        assert!(document(false).contains("not of this project"));
+        assert!(!document(true).contains("not of this project"));
     }
 }
