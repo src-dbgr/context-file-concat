@@ -4,7 +4,7 @@
 //! laid out; every option becomes the option of [`RunOptions`] that it names, and
 //! those become a run of the facade.
 
-use cfc_core::{Format, Header};
+use cfc_core::{Format, Header, TreeScope};
 use cfc_interface::options::RunOptions;
 use cfc_interface::size::parse_size;
 use clap::{Args, CommandFactory, Parser, Subcommand};
@@ -263,6 +263,19 @@ pub struct ProjectArgs {
     #[arg(long, help_heading = "Document")]
     pub no_tree: bool,
 
+    /// What the directory tree shows: project (every entry of the project,
+    /// whatever is selected) or selection (the files of the document and the
+    /// directories that lead to them)
+    #[arg(
+        long,
+        value_name = "SCOPE",
+        default_value_t,
+        value_parser = parse_tree_scope,
+        conflicts_with = "no_tree",
+        help_heading = "Document"
+    )]
+    pub tree: TreeScope,
+
     /// Hide what the pattern matches from the tree, and from the tree only
     #[arg(long, value_name = "PATTERN", help_heading = "Document")]
     pub tree_ignore: Vec<String>,
@@ -334,6 +347,7 @@ impl ProjectArgs {
             max_file_size: self.max_file_size,
             binary_markers: self.binary_markers,
             tree: !self.no_tree,
+            tree_scope: self.tree,
             tree_ignore: self.tree_ignore.clone(),
             prune_empty_dirs: self.prune_empty_dirs,
             relative_paths: !self.absolute,
@@ -347,6 +361,12 @@ impl ProjectArgs {
 /// A format by the names the core knows.
 fn parse_format(text: &str) -> Result<Format, String> {
     text.parse::<Format>()
+        .map_err(|unknown| unknown.to_string())
+}
+
+/// What a tree shows, by the names the core knows.
+fn parse_tree_scope(text: &str) -> Result<TreeScope, String> {
+    text.parse::<TreeScope>()
         .map_err(|unknown| unknown.to_string())
 }
 
@@ -582,6 +602,17 @@ mod tests {
             project(&["p", "--no-header"]).run_options(None).header,
             Header::None
         );
+        // What the tree shows: the project, unless the selection is asked for. A
+        // tree cannot be asked for and left out.
+        assert_eq!(
+            project(&["p"]).run_options(None).tree_scope,
+            TreeScope::Project
+        );
+        let selection = project(&["p", "--tree", "selection"]).run_options(None);
+        assert!(selection.tree && selection.tree_scope == TreeScope::Selection);
+        assert!(project(&["p", "--tree=project"]).run_options(None).tree);
+        assert!(parse(&["p", "--tree", "selection", "--no-tree"]).is_err());
+        assert!(parse(&["p", "--tree", "files"]).is_err());
         // A list that names no file is a list.
         assert_eq!(
             project(&["p"]).run_options(Some(Vec::new())).files,

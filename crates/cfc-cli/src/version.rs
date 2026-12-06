@@ -28,13 +28,14 @@ pub struct VersionOutput {
 }
 
 /// The abilities [`VersionOutput::features`] names: `--files-from`, `--progress`,
-/// `--include-document`, and directories where files are named (`--file`,
-/// `--files-from`).
-pub const FEATURES: [&str; 4] = [
+/// `--include-document`, directories where files are named (`--file`,
+/// `--files-from`), and a tree of the selection (`--tree selection`).
+pub const FEATURES: [&str; 5] = [
     "files_from",
     "progress",
     "include_document",
     "directories_in_files",
+    "tree_selection",
 ];
 
 impl VersionOutput {
@@ -73,7 +74,8 @@ mod tests {
                     "files_from",
                     "progress",
                     "include_document",
-                    "directories_in_files"
+                    "directories_in_files",
+                    "tree_selection"
                 ],
             })
         );

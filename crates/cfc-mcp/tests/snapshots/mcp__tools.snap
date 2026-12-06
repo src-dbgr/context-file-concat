@@ -111,7 +111,7 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
         },
         "tree": {
           "default": true,
-          "description": "Whether the document begins with the directory tree of the project (of all of it, not only of the selected files).",
+          "description": "Whether the document begins with a directory tree.",
           "type": "boolean"
         },
         "tree_ignore": {
@@ -121,6 +121,15 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
             "type": "string"
           },
           "type": "array"
+        },
+        "tree_scope": {
+          "default": "project",
+          "description": "What the directory tree shows: `project` (the default: every entry of the project, whatever is selected, so the tree is as large as the project) or `selection` (only the files of the document and the directories that lead to them). Ask for `selection` when you name a few files of a large project.",
+          "enum": [
+            "project",
+            "selection"
+          ],
+          "type": "string"
         },
         "use_ignore_files": {
           "default": true,
@@ -498,7 +507,7 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
         },
         "tree": {
           "default": true,
-          "description": "Whether the document begins with the directory tree of the project (of all of it, not only of the selected files).",
+          "description": "Whether the document begins with a directory tree.",
           "type": "boolean"
         },
         "tree_ignore": {
@@ -508,6 +517,15 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
             "type": "string"
           },
           "type": "array"
+        },
+        "tree_scope": {
+          "default": "project",
+          "description": "What the directory tree shows: `project` (the default: every entry of the project, whatever is selected, so the tree is as large as the project) or `selection` (only the files of the document and the directories that lead to them). Ask for `selection` when you name a few files of a large project.",
+          "enum": [
+            "project",
+            "selection"
+          ],
+          "type": "string"
         },
         "use_ignore_files": {
           "default": true,

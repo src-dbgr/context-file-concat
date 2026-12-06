@@ -7,7 +7,7 @@
 //! of the core returns for the same options.
 
 use cfc_core::token_counter::count_tokens;
-use cfc_core::{CancellationToken, Concat, Format, Header};
+use cfc_core::{CancellationToken, Concat, Format, Header, TreeScope};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
@@ -396,6 +396,45 @@ fn a_repository_is_scanned_the_way_git_sees_it() {
         .succeeded()
         .json();
     assert_eq!(embedded(&backend, &named), [".env"]);
+}
+
+/// `--tree selection` is the tree of the facade for the selection: the files of
+/// the document and what leads to them. Without it the tree is that of the project.
+#[test]
+fn the_tree_shows_the_selection_on_request() {
+    let (_dir, root) = project();
+    let selected = ["--file", "src/main.rs", "--file", "docs"];
+    let facade = || facade(&root).only_files(["src/main.rs", "docs"]);
+
+    let run = cfc(at(
+        &root,
+        &[&selected[..], &["--tree", "selection"]].concat(),
+    ));
+    let expected = facade().tree_scope(TreeScope::Selection).run().unwrap();
+    assert_eq!(run.succeeded().stdout(), expected.document);
+    assert!(run.stdout().contains("└── 📄 main.rs\n"));
+    assert!(!run.stdout().contains("notes.txt") && !run.stdout().contains("lib.rs"));
+
+    for project_tree in [&[][..], &["--tree", "project"], &["--tree=project"]] {
+        let run = cfc(at(&root, &[&selected[..], project_tree].concat()));
+        assert_eq!(run.succeeded().stdout(), facade().run().unwrap().document);
+        assert!(run.stdout().contains("📄 notes.txt\n"));
+    }
+
+    // A plan estimates the document of its run.
+    let mut arguments = vec!["plan".into()];
+    arguments.extend(at(
+        &root,
+        &[&selected[..], &["--tree", "selection", "--json"]].concat(),
+    ));
+    let plan = cfc(arguments).succeeded().json();
+    let estimate = plan["estimated_bytes"].as_u64().unwrap();
+    assert!(estimate >= expected.report.bytes && estimate < expected.report.bytes + 200);
+
+    let run = cfc(at(&root, &["--tree", "selection", "--no-tree"]));
+    assert_eq!(run.code, Some(2));
+    let run = cfc(at(&root, &["--tree", "files", "--json"]));
+    run.json_error(2, "usage");
 }
 
 /// `--file` and `--files-from` take directories: each stands for the files the

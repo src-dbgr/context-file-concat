@@ -2,7 +2,113 @@
 
 use crate::{FileItem, IgnoreRules};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+/// What the directory tree of a document shows
+/// ([`Concat::tree_scope`](crate::Concat::tree_scope)).
+///
+/// More scopes may follow: match with a wildcard arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum TreeScope {
+    /// The project: every entry the scan lists, whatever is selected. The tree
+    /// tells a reader what else there is.
+    #[default]
+    Project,
+    /// The selection: the files the document has a block for, and the directories
+    /// that lead to them. The tree is a table of contents, and as small as the
+    /// selection.
+    Selection,
+}
+
+impl TreeScope {
+    /// Every scope, in the order of their declaration.
+    pub const ALL: &'static [TreeScope] = &[TreeScope::Project, TreeScope::Selection];
+
+    /// The name of the scope: `project` or `selection`. It is what [`FromStr`]
+    /// reads.
+    pub fn name(self) -> &'static str {
+        match self {
+            TreeScope::Project => "project",
+            TreeScope::Selection => "selection",
+        }
+    }
+}
+
+impl fmt::Display for TreeScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// A text that names no [`TreeScope`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownTreeScope(String);
+
+impl fmt::Display for UnknownTreeScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "unknown tree scope `{}`, expected one of:", self.0)?;
+        for scope in TreeScope::ALL {
+            write!(f, " {scope}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for UnknownTreeScope {}
+
+/// Reads a scope from its [name](TreeScope::name), in any ASCII case.
+impl FromStr for TreeScope {
+    type Err = UnknownTreeScope;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        TreeScope::ALL
+            .iter()
+            .copied()
+            .find(|scope| text.eq_ignore_ascii_case(scope.name()))
+            .ok_or_else(|| UnknownTreeScope(text.to_string()))
+    }
+}
+
+/// The items a tree of a selection is drawn from ([`TreeScope::Selection`]):
+/// `selected`, paths of the project at `root`, each as a file, and every directory
+/// that leads from the root to one of them, once.
+///
+/// A selection is made of files, wherever they come from: the scan may not have
+/// listed a file that was named, nor the directories it lies in. So the
+/// directories are those the paths spell out, not those of a listing.
+pub(crate) fn items_of_selection(root: &Path, selected: &[PathBuf]) -> Vec<FileItem> {
+    let mut directories: HashSet<&Path> = HashSet::new();
+    let mut items = Vec::with_capacity(selected.len());
+    let depth_of = |path: &Path| {
+        path.strip_prefix(root)
+            .map_or(0, |below| below.components().count())
+    };
+    let item = |path: &Path, is_directory: bool| FileItem {
+        path: path.to_path_buf(),
+        is_directory,
+        depth: depth_of(path),
+        parent: path.parent().map(Path::to_path_buf),
+        ..Default::default()
+    };
+    for file in selected {
+        let leading = file
+            .ancestors()
+            .skip(1)
+            .take_while(|directory| *directory != root && directory.starts_with(root));
+        for directory in leading {
+            // What leads to a directory that is known is known.
+            if !directories.insert(directory) {
+                break;
+            }
+            items.push(item(directory, true));
+        }
+        items.push(item(file, false));
+    }
+    items
+}
 
 /// A utility struct for generating an ASCII directory tree.
 ///
@@ -106,6 +212,66 @@ mod tests {
             depth: path.split('/').count(),
             parent: Path::new(path).parent().map(|p| p.to_path_buf()),
         }
+    }
+
+    #[test]
+    fn a_scope_is_read_by_its_name() {
+        for scope in TreeScope::ALL {
+            assert_eq!(scope.name().parse(), Ok(*scope));
+            assert_eq!(scope.name().to_uppercase().parse(), Ok(*scope));
+            assert_eq!(scope.to_string(), scope.name());
+        }
+        assert_eq!(TreeScope::default(), TreeScope::Project);
+        let unknown = "files".parse::<TreeScope>().unwrap_err();
+        assert_eq!(
+            unknown.to_string(),
+            "unknown tree scope `files`, expected one of: project selection"
+        );
+    }
+
+    /// Every directory that leads to a selected file is an item, once, with the
+    /// depth and the parent a scan would give it; what lies outside the root has
+    /// no place in its tree.
+    #[test]
+    fn the_items_of_a_selection_are_its_files_and_what_leads_to_them() {
+        let root = Path::new("/project");
+        let selected = [
+            PathBuf::from("/project/src/app/main.rs"),
+            PathBuf::from("/project/src/app/view/list.rs"),
+            PathBuf::from("/project/src/lib.rs"),
+            PathBuf::from("/project/README.md"),
+        ];
+        let items = items_of_selection(root, &selected);
+        let mut listed: Vec<(&str, bool, usize, &str)> = items
+            .iter()
+            .map(|item| {
+                (
+                    item.path.to_str().unwrap(),
+                    item.is_directory,
+                    item.depth,
+                    item.parent.as_deref().unwrap().to_str().unwrap(),
+                )
+            })
+            .collect();
+        listed.sort();
+        assert_eq!(
+            listed,
+            [
+                ("/project/README.md", false, 1, "/project"),
+                ("/project/src", true, 1, "/project"),
+                ("/project/src/app", true, 2, "/project/src"),
+                ("/project/src/app/main.rs", false, 3, "/project/src/app"),
+                ("/project/src/app/view", true, 3, "/project/src/app"),
+                (
+                    "/project/src/app/view/list.rs",
+                    false,
+                    4,
+                    "/project/src/app/view"
+                ),
+                ("/project/src/lib.rs", false, 2, "/project/src"),
+            ]
+        );
+        assert!(items_of_selection(root, &[]).is_empty());
     }
 
     #[test]

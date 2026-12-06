@@ -10,10 +10,12 @@ use crate::boundary::Boundary;
 use crate::confinement::{Entry, Project};
 use crate::file_handler::display_path;
 use crate::scanner::{linked_directory_above, path_below};
+use crate::tree_generator::items_of_selection;
 use crate::{
     is_blank, select_files, AppendedFile, CancellationToken, ContentSearch, CoreError,
     DirectoryScanner, FileHandler, FileItem, FileNameMatcher, Format, GenerationRequest, Header,
-    IgnoreRules, ScanProgress, ScanRequest, SearchEngine, SkipReason, DEFAULT_MAX_FILE_SIZE,
+    IgnoreRules, ScanProgress, ScanRequest, SearchEngine, SkipReason, TreeScope,
+    DEFAULT_MAX_FILE_SIZE,
 };
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -97,8 +99,9 @@ type ProgressCallback<'a> = Box<dyn FnMut(Progress<'_>) + Send + 'a>;
 ///    [`content_contains`](Self::content_contains)); without filters, every file.
 ///    Binary files are not embedded.
 /// 3. **Generate** the document: a header, the directory tree of the project (of all
-///    of it, not only of the selected files), and the selected files, sorted by
-///    path.
+///    of it, not only of the selected files, unless
+///    [`tree_scope`](Self::tree_scope) says otherwise), and the selected files,
+///    sorted by path.
 ///
 /// [`run`](Self::run) returns the document as a `String`, with a [`Report`];
 /// [`write_to`](Self::write_to) streams it into a writer instead and returns the
@@ -125,6 +128,7 @@ pub struct Concat<'a> {
     case_sensitive: bool,
     binary_markers: bool,
     tree: bool,
+    tree_scope: TreeScope,
     tree_ignore_patterns: HashSet<String>,
     prune_empty_directories: bool,
     relative_paths: bool,
@@ -164,6 +168,7 @@ impl<'a> Concat<'a> {
             case_sensitive: false,
             binary_markers: false,
             tree: true,
+            tree_scope: TreeScope::default(),
             tree_ignore_patterns: HashSet::new(),
             prune_empty_directories: false,
             relative_paths: true,
@@ -287,7 +292,8 @@ impl<'a> Concat<'a> {
     /// line, a blank one, a name no file has) take nothing, so nothing is embedded.
     ///
     /// Unlike [`ignore`](Self::ignore) this does not touch the scan: the directory
-    /// tree still shows the whole project.
+    /// tree still shows the whole project (unless it is to show the selection,
+    /// [`tree_scope`](Self::tree_scope)).
     pub fn include<P: Into<String>>(mut self, patterns: impl IntoIterator<Item = P>) -> Self {
         self.include_patterns
             .extend(patterns.into_iter().map(Into::into));
@@ -411,10 +417,27 @@ impl<'a> Concat<'a> {
         self
     }
 
-    /// Whether the document starts with the directory tree of the project.
-    /// Default: `true`.
+    /// Whether the document starts with a directory tree. Default: `true`. What
+    /// the tree shows is [`tree_scope`](Self::tree_scope).
     pub fn tree(mut self, tree: bool) -> Self {
         self.tree = tree;
+        self
+    }
+
+    /// What the directory tree shows, if the document has one
+    /// ([`tree`](Self::tree)). Default: [`TreeScope::Project`], every entry the
+    /// scan lists, whatever is selected: the tree tells a reader what else there
+    /// is, and is as large as the project.
+    ///
+    /// With [`TreeScope::Selection`] it shows the files the document has a block
+    /// for and the directories that lead to them, and nothing else: a table of
+    /// contents, as small as the selection, whatever narrowed the selection down
+    /// (a list of files, a pattern, an extension, a search). A file without content
+    /// that has a block (a marker) is in it; one that is left out of the document
+    /// is not. [`tree_ignore`](Self::tree_ignore) hides from it as from the other,
+    /// and there is no directory without a file in it to prune.
+    pub fn tree_scope(mut self, scope: TreeScope) -> Self {
+        self.tree_scope = scope;
         self
     }
 
@@ -520,6 +543,7 @@ impl<'a> Concat<'a> {
             case_sensitive,
             binary_markers,
             tree,
+            tree_scope,
             tree_ignore_patterns,
             prune_empty_directories,
             relative_paths,
@@ -778,18 +802,26 @@ impl<'a> Concat<'a> {
                 .collect::<Vec<Option<u64>>>()
         };
 
+        // What the tree is drawn from, if it is not the listing of the scan.
+        let tree_of_the_selection = (tree && tree_scope == TreeScope::Selection)
+            .then(|| items_of_selection(&root, &selected_files));
+
         // The size of the document, from the sizes the scan has recorded.
         let expected_output_size = FileHandler::estimate_output_size(
             items
                 .iter()
                 .filter(|item| is_selected(item))
                 .chain(named_and_selected),
-            tree.then_some(items.as_slice()),
+            match &tree_of_the_selection {
+                Some(selection) => Some(selection.as_slice()),
+                None => tree.then_some(items.as_slice()),
+            },
             max_file_size,
             format,
         );
 
-        // 3. What is to be generated. The tree shows the project, not the selection.
+        // 3. What is to be generated. The tree shows the project, unless it is to
+        //    show the selection.
         let mut request = GenerationRequest::new(&root, selected_files)
             .with_relative_paths(relative_paths)
             .with_max_file_size(max_file_size)
@@ -798,10 +830,13 @@ impl<'a> Concat<'a> {
             .with_format(format)
             .with_header(header);
         if tree {
-            if prune_empty_directories {
-                SearchEngine::retain_directories_with_files(&mut items);
-            }
-            request = request.with_tree(items, tree_ignore_patterns);
+            let tree_items = tree_of_the_selection.unwrap_or_else(|| {
+                if prune_empty_directories {
+                    SearchEngine::retain_directories_with_files(&mut items);
+                }
+                items
+            });
+            request = request.with_tree(tree_items, tree_ignore_patterns);
         }
 
         Ok(ConcatPlan {
@@ -2801,6 +2836,135 @@ mod tests {
             ),
             [".git (ignored)"]
         );
+    }
+
+    /// The tree of a plain document.
+    fn tree_of(document: &str) -> &str {
+        let (_, rest) = document.split_once("=====================\n").unwrap();
+        rest.split_once("=====================\n").unwrap().0
+    }
+
+    /// The tree of the selection shows the files the document has a block for and
+    /// the directories that lead to them, whatever made the selection.
+    #[test]
+    fn the_tree_of_the_selection_is_as_small_as_the_selection() {
+        let (_dir, root) = nested_project();
+        let selection = |concat: Concat<'static>| {
+            let output = concat
+                .tree_scope(TreeScope::Selection)
+                .max_file_size(50)
+                .run()
+                .unwrap();
+            tree_of(&output.document).to_string()
+        };
+
+        // One file of a project: one line per level.
+        assert_eq!(
+            selection(concat(&root).only_files(["src/app/view/list.rs"])),
+            "project/\n\
+             └── 📁 src\n    \
+                 └── 📁 app\n        \
+                     └── 📁 view\n            \
+                         └── 📄 list.rs\n"
+        );
+        // Files and directories that were named, with the layout of every tree:
+        // directories first, then by name.
+        assert_eq!(
+            selection(concat(&root).only_files(["src/app", "README.md", "src/lib.rs"])),
+            "project/\n\
+             ├── 📁 src\n\
+             │   ├── 📁 app\n\
+             │   │   ├── 📁 view\n\
+             │   │   │   └── 📄 list.rs\n\
+             │   │   └── 📄 main.rs\n\
+             │   └── 📄 lib.rs\n\
+             └── 📄 README.md\n"
+        );
+        // A selection by a filter, not by names.
+        assert_eq!(
+            selection(concat(&root).extension("md")),
+            "project/\n\
+             ├── 📁 docs\n\
+             │   └── 📄 guide.md\n\
+             └── 📄 README.md\n"
+        );
+        // What has a block is in the tree, also where the scan has listed neither
+        // the file nor its directories, and where the block holds a marker.
+        assert_eq!(
+            selection(concat(&root).only_files(["target/build/out.rs", "src/big.txt"])),
+            "project/\n\
+             ├── 📁 src\n\
+             │   └── 📄 big.txt\n\
+             └── 📁 target\n    \
+                 └── 📁 build\n        \
+                     └── 📄 out.rs\n"
+        );
+        let view = |markers: bool| {
+            selection(
+                concat(&root)
+                    .only_files(["src/app/view"])
+                    .binary_markers(markers),
+            )
+        };
+        assert!(view(true).contains("icon.png") && !view(false).contains("icon.png"));
+        // Nothing selected: the root alone.
+        assert_eq!(selection(concat(&root).extension("nothing")), "project/\n");
+        // The patterns of the tree hide from it as from the other.
+        assert_eq!(
+            selection(
+                concat(&root)
+                    .only_files(["src/app", "README.md"])
+                    .tree_ignore(["view/", "*.md"])
+            ),
+            "project/\n\
+             └── 📁 src\n    \
+                 └── 📁 app\n        \
+                     └── 📄 main.rs\n"
+        );
+    }
+
+    /// The scope says what a tree shows, not whether there is one; the default is
+    /// the project, whatever is selected; and the estimate of a plan is made of
+    /// the tree the document will have.
+    #[test]
+    fn the_scope_of_the_tree_is_the_project_unless_it_is_asked_for_the_selection() {
+        let (_dir, root) = nested_project();
+        let of_the_project = concat(&root).run().unwrap();
+        let one_file = || concat(&root).only_files(["src/lib.rs"]);
+
+        let by_default = one_file().run().unwrap();
+        assert_eq!(
+            tree_of(&by_default.document),
+            tree_of(&of_the_project.document)
+        );
+        let named = one_file().tree_scope(TreeScope::Project).run().unwrap();
+        assert_eq!(named.document, by_default.document);
+
+        let without = one_file()
+            .tree(false)
+            .tree_scope(TreeScope::Selection)
+            .run()
+            .unwrap();
+        assert_eq!(
+            without.document,
+            one_file().tree(false).run().unwrap().document
+        );
+        assert!(!without.document.contains("DIRECTORY TREE"));
+
+        for format in Format::ALL {
+            let plan = |scope| one_file().format(*format).tree_scope(scope).plan().unwrap();
+            let (project, selection) = (plan(TreeScope::Project), plan(TreeScope::Selection));
+            assert!(selection.estimated_size() < project.estimated_size());
+            let estimate = selection.estimated_size();
+            let output = selection.run().unwrap();
+            assert!(output.document.contains("lib.rs"));
+            assert!(!output.document.contains("guide.md"));
+            assert!(
+                estimate >= output.report.bytes && estimate < output.report.bytes + 200,
+                "{format}: {estimate} for {}",
+                output.report.bytes
+            );
+        }
     }
 
     /// A directory without a file, and one that is not there (which nobody can

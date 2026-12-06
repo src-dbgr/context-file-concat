@@ -61,7 +61,7 @@ What it is made of (shared with `cfc plan`, so that a plan is the plan of exactl
 | `-f, --format FORMAT`    | `plain` (default; the layout of the desktop application), `markdown` or `xml`                                   |
 | `--ignore PATTERN`       | ignore what the pattern matches (gitignore syntax), on top of the ignore files: not embedded, not in the tree   |
 | `--no-ignore-files`      | do not respect `.gitignore` and `.ignore` files: build directories and the like are listed (`.git` is not, see above) |
-| `--include PATTERN`      | embed only files the patterns match (gitignore syntax, read as "take"); the tree still shows the project        |
+| `--include PATTERN`      | embed only files the patterns match (gitignore syntax, read as "take"); the tree still shows the project (unless `--tree selection`) |
 | `--file PATH`            | embed only this file, or the files below this directory: a path of the project relative to `ROOT` (or absolute, below it). A file is taken as named even if the scan does not list it; a directory stands for the files the scan lists below it ([below](#naming-files-and-directories)) |
 | `--files-from FILE`      | embed only the files and directories `FILE` names, one path per line (`-`: standard input); with `-0`, `--null` the paths end with a NUL byte instead. Adds to `--file` |
 | `--ext EXTENSION`        | embed only files with this extension (`rs` or `.rs`)                                                            |
@@ -71,6 +71,7 @@ What it is made of (shared with `cfc plan`, so that a plan is the plan of exactl
 | `--max-file-size SIZE`   | leave out files larger than this (default: 20 MiB)                                                              |
 | `--binary-markers`       | give binary files a block with a marker instead of leaving them out                                             |
 | `--no-tree`              | no directory tree                                                                                               |
+| `--tree SCOPE`           | what the directory tree shows: `project` (default; every entry of the project, whatever is selected) or `selection` (the files of the document and the directories that lead to them) |
 | `--tree-ignore PATTERN`  | hide what the pattern matches from the tree, and from the tree only                                             |
 | `--prune-empty-dirs`     | leave directories without files out of the tree                                                                 |
 | `--absolute`             | head the files by their full paths instead of paths that begin with the name of the project                    |
@@ -93,6 +94,24 @@ A pattern that is not a valid glob and a `--file` outside the project or behind 
 - **A directory** stands for the files the scan lists below it, at any depth: `cfc . --file src` embeds what `cfc .` embeds of `src`. The ignore files and patterns apply in it as everywhere (whoever names `src` does not mean `src/target`), and what is too large or binary below it is left out and reported as ever. A trailing separator is allowed (`src/`); `.` is the whole project.
 - **A directory the scan does not list** stands for no file: one that an ignore file or a pattern hides (`--file node_modules`), one inside such a directory, and `.git`. It is not walked because it was named (a hidden directory usually holds what nobody wants in a document), and the run does not fail for it either: it is in `files` with `in_document`: `false` and `skipped.reason`: `ignored`, and `cfc plan` says `left out (ignored)`. To embed what lies in it, name its files, run `cfc` on the directory itself (`cfc node_modules/some-package`), or switch off what hides it (`--no-ignore-files`).
 - A path that is not there is taken for a file that is not there (`unreadable`), whatever it was meant to be. A symbolic link to a directory is not followed, named or not (`directory`).
+
+#### The directory tree
+
+By default the tree shows the project: every entry the scan lists, whatever the filters select. It tells a reader of the document what else there is, and it is as large as the project, also when one file is embedded. `--tree selection` (`cfc version --json`: `tree_selection`) makes it a table of contents instead: the files the document has a block for and the directories that lead to them, and nothing else, whatever narrowed the selection down (`--file`, `--include`, `--ext`, `--name`, `--grep`).
+
+```text
+$ cfc . --file src/app/view/list.rs --tree selection --no-header
+# DIRECTORY TREE
+=====================
+project/
+└── 📁 src
+    └── 📁 app
+        └── 📁 view
+            └── 📄 list.rs
+=====================
+```
+
+`--tree-ignore` hides from either tree; `--prune-empty-dirs` has nothing to prune in the tree of a selection; `--no-tree` leaves the tree out and cannot be combined with `--tree`.
 
 The document is streamed: it is written while it is generated and never held in memory as a whole, also with `--tokens` (the tokens are counted while the document passes; the count is exactly the one of `cfc tokens` for the finished file). Only `--include-document` builds it in memory, as the JSON has to carry it.
 
@@ -307,11 +326,11 @@ cfc version --json
   "commands": ["concat", "plan", "tokens", "version"],
   "formats": ["plain", "markdown", "xml"],
   "token_encodings": ["cl100k_base"],
-  "features": ["files_from", "progress", "include_document", "directories_in_files"]
+  "features": ["files_from", "progress", "include_document", "directories_in_files", "tree_selection"]
 }
 ```
 
-`schema_version` is the schema this `cfc` writes. `features` names what it can do beyond the first version of this interface: `files_from` (`--files-from`, `relative_path`, `size`, `total_bytes`), `progress` (`--progress`), `include_document` (`--include-document`), `directories_in_files` (`--file` and `--files-from` take directories; `skipped.reason` `ignored`). A name is added with the ability and stays. A `cfc` from before the command existed takes `version` for a project and fails: it has none of them.
+`schema_version` is the schema this `cfc` writes. `features` names what it can do beyond the first version of this interface: `files_from` (`--files-from`, `relative_path`, `size`, `total_bytes`), `progress` (`--progress`), `include_document` (`--include-document`), `directories_in_files` (`--file` and `--files-from` take directories; `skipped.reason` `ignored`), `tree_selection` (`--tree selection`). A name is added with the ability and stays. A `cfc` from before the command existed takes `version` for a project and fails: it has none of them.
 
 ### Errors
 

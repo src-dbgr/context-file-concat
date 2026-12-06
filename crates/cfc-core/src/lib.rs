@@ -240,4 +240,4 @@ pub use scanner::{DirectoryScanner, ScanListing, ScanProgress, ScanRequest, Scan
 pub use search::{
     is_blank, select_files, ContentSearch, ContentSearchRequest, FileNameMatcher, SearchEngine,
 };
-pub use tree_generator::TreeGenerator;
+pub use tree_generator::{TreeGenerator, TreeScope, UnknownTreeScope};
