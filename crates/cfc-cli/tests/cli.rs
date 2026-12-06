@@ -398,6 +398,67 @@ fn a_repository_is_scanned_the_way_git_sees_it() {
     assert_eq!(embedded(&backend, &named), [".env"]);
 }
 
+/// A directory below a repository whose ignore file hides everything gives an
+/// empty document, as git has it, and the run says which file did that: on
+/// standard error, in `warnings`, and as an event.
+#[test]
+fn an_ignore_file_above_the_project_that_hides_everything_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap().join("home");
+    let notes = home.join("dev/notes");
+    fs::create_dir_all(&notes).unwrap();
+    fs::create_dir_all(home.join(".git")).unwrap();
+    fs::write(home.join(".gitignore"), "*\n").unwrap();
+    fs::write(notes.join("a.md"), "# a\n").unwrap();
+    let ignore_file = home.join(".gitignore");
+    let expected = json!([{
+        "kind": "ignored_from_above",
+        "message": format!(
+            "Every entry of the project is hidden by an ignore file above it, which git \
+             applies to a directory of its repository: {}. Without the ignore files the \
+             entries are listed.",
+            ignore_file.display()
+        ),
+        "path": ignore_file,
+    }]);
+
+    for command in ["plan", "concat"] {
+        let arguments = |more: &[&str]| {
+            let mut arguments = vec![command.into()];
+            arguments.extend(at(&notes, more));
+            arguments
+        };
+        let result = cfc(arguments(&["--json"])).succeeded().json();
+        assert_eq!(result["warnings"], expected, "{command}");
+        assert_eq!(result["files"], json!([]));
+
+        let run = cfc(arguments(&[]));
+        run.succeeded();
+        let warning = format!("cfc: {}\n", expected[0]["message"].as_str().unwrap());
+        assert!(run.stderr.contains(&warning), "{}", run.stderr);
+        let quiet = cfc(arguments(&["-q"]));
+        assert_eq!(quiet.succeeded().stderr, "");
+
+        let followed = cfc(arguments(&["--json", "--progress"]));
+        let warnings: Vec<Value> = events_of(&followed.stderr)
+            .into_iter()
+            .filter(|event| event["event"] == "warning")
+            .collect();
+        assert_eq!(warnings.len(), 1, "{}", followed.stderr);
+        assert_eq!(warnings[0]["kind"], "ignored_from_above");
+
+        // Nothing to warn about without the ignore files, or for a file by name.
+        for more in [
+            &["--json", "--no-ignore-files"][..],
+            &["--json", "--file", "a.md"],
+        ] {
+            let result = cfc(arguments(more)).succeeded().json();
+            assert_eq!(result["warnings"], json!([]), "{more:?}");
+            assert_eq!(embedded(&notes, &result), ["a.md"]);
+        }
+    }
+}
+
 /// Whoever runs `cfc` names what they want: a file of `.git` that is named is
 /// embedded. (The MCP server, whose caller is a program, does not read it.)
 #[test]

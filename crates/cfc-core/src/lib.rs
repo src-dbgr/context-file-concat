@@ -235,6 +235,7 @@ pub use error::CoreError;
 pub use file_handler::{AppendedFile, FileHandler, GenerationRequest, SkipReason};
 pub use format::{Format, UnknownFormat};
 pub use header::Header;
+pub use ignore_files::HiddenFromAbove;
 pub use ignore_rules::IgnoreRules;
 pub use scanner::{DirectoryScanner, ScanListing, ScanProgress, ScanRequest, ScanSummary};
 pub use search::{

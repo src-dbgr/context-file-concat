@@ -25,7 +25,7 @@ use crate::confinement::{regular_file_within, Project};
 use crate::vcs;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::Match;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -41,6 +41,22 @@ pub(crate) struct IgnoreFiles {
     inside: Inside,
     above: Above,
     directories: Mutex<HashMap<PathBuf, Arc<Rules>>>,
+    /// How many entries each ignore file above the project has hidden so far.
+    hidden_from_above: Mutex<BTreeMap<PathBuf, usize>>,
+}
+
+/// An ignore file above a project that has hidden entries of it in a scan
+/// ([`ScanListing::hidden_from_above`](crate::ScanListing::hidden_from_above)).
+/// More fields may follow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HiddenFromAbove {
+    /// The ignore file: a `.gitignore` or `.ignore` of a directory above the
+    /// project, or the `.git/info/exclude` of its repository.
+    pub ignore_file: PathBuf,
+    /// How many entries of the project it hid. A directory counts once, whatever
+    /// lies in it: a scan does not enter it.
+    pub entries: usize,
 }
 
 /// Who reads the ignore files inside a project, and so who decides by them.
@@ -93,7 +109,24 @@ impl IgnoreFiles {
             inside,
             above,
             directories: Mutex::new(HashMap::new()),
+            hidden_from_above: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// The ignore files above the project that have hidden entries so far, by
+    /// their paths, each with the number of entries it hid.
+    pub(crate) fn hidden_from_above(&self) -> Vec<HiddenFromAbove> {
+        let hidden = self
+            .hidden_from_above
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        hidden
+            .iter()
+            .map(|(ignore_file, entries)| HiddenFromAbove {
+                ignore_file: ignore_file.clone(),
+                entries: *entries,
+            })
+            .collect()
     }
 
     /// `true` if the ignore files hide the entry at `path`, a path below the root.
@@ -122,12 +155,28 @@ impl IgnoreFiles {
             }
             level = rules.above.as_ref();
         }
-        by_ignore
+        // The first that says anything decides. If that is a file above the
+        // project and it hides the entry, the file is noted: its rule is one
+        // nobody sees who looks at the project.
+        let inside = |decided: Match<()>| decided.map(|()| None);
+        let decided = inside(by_ignore)
             .or(above.by_ignore)
-            .or(by_gitignore)
+            .or(inside(by_gitignore))
             .or(above.by_gitignore)
-            .or(above.by_exclude)
-            .is_ignore()
+            .or(above.by_exclude);
+        if let Match::Ignore(Some(ignore_file)) = decided {
+            let mut hidden = self
+                .hidden_from_above
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match hidden.get_mut(ignore_file) {
+                Some(entries) => *entries += 1,
+                None => {
+                    hidden.insert(ignore_file.to_path_buf(), 1);
+                }
+            }
+        }
+        decided.is_ignore()
     }
 
     /// The rules of `directory`, a directory of the project.
@@ -223,14 +272,15 @@ struct Level {
     gitignore: Gitignore,
 }
 
-/// What the rules above a project say about one of its entries.
-struct Verdict {
-    by_ignore: Match<()>,
-    by_gitignore: Match<()>,
-    by_exclude: Match<()>,
+/// What the rules above a project say about one of its entries: for each kind of
+/// file whether one of them decides, and which (the file a rule was read from).
+struct Verdict<'a> {
+    by_ignore: Match<Option<&'a Path>>,
+    by_gitignore: Match<Option<&'a Path>>,
+    by_exclude: Match<Option<&'a Path>>,
 }
 
-impl Verdict {
+impl Verdict<'_> {
     /// `true` if one of the files hides the entry, unless a file that decides
     /// before it says otherwise.
     fn hides(&self) -> bool {
@@ -353,7 +403,7 @@ impl Above {
 
     /// What the rules say about the entry at `path`, a path below `root`, the
     /// project as the scan names it.
-    fn matched(&self, root: &Path, path: &Path, is_dir: bool) -> Verdict {
+    fn matched(&self, root: &Path, path: &Path, is_dir: bool) -> Verdict<'_> {
         let mut verdict = Verdict {
             by_ignore: Match::None,
             by_gitignore: Match::None,
@@ -369,13 +419,16 @@ impl Above {
         let path = self.resolved_root.join(below);
         for level in &self.levels {
             if verdict.by_ignore.is_none() {
-                verdict.by_ignore = level.ignore.matched(&path, is_dir).map(|_| ());
+                verdict.by_ignore = level.ignore.matched(&path, is_dir).map(|rule| rule.from());
             }
             if verdict.by_gitignore.is_none() {
-                verdict.by_gitignore = level.gitignore.matched(&path, is_dir).map(|_| ());
+                verdict.by_gitignore = level
+                    .gitignore
+                    .matched(&path, is_dir)
+                    .map(|rule| rule.from());
             }
         }
-        verdict.by_exclude = self.exclude.matched(&path, is_dir).map(|_| ());
+        verdict.by_exclude = self.exclude.matched(&path, is_dir).map(|rule| rule.from());
         verdict
     }
 }
@@ -698,6 +751,57 @@ mod tests {
         write(&repo, "rules/shared", "other.txt\n");
         symlink("rules/shared", repo.join(".gitignore")).unwrap();
         assert_eq!(listed(&kept_within(&repo), &project, &project), ["hunter2"]);
+    }
+
+    /// A scan says which ignore files above the project hid entries of it, and how
+    /// many: whoever reads the listing cannot see those rules in the project.
+    #[test]
+    fn a_scan_names_the_ignore_files_above_the_project_that_hid_entries() {
+        let (_dir, repo, backend) = repository();
+        let hidden = |scanner: DirectoryScanner, root: &Path| {
+            let listing = scanner
+                .scan(
+                    &ScanRequest::project(root, None),
+                    &CancellationToken::new(),
+                    |_| {},
+                )
+                .unwrap();
+            let hidden: Vec<(PathBuf, usize)> = listing
+                .hidden_from_above
+                .into_iter()
+                .map(|hidden| (hidden.ignore_file, hidden.entries))
+                .collect();
+            hidden
+        };
+        let resolved = repo.canonicalize().unwrap();
+        // `.env`, `server.pem`, `main.log`, `build`, `vendor`, `src/.env`,
+        // `src/deep/key.pem`, `src/deep/trace.log`, `src/generated/code.rs` by the
+        // `.gitignore` of the repository (`kept.log` and `keep.rs` are taken back
+        // inside the project, `notes.tmp` by the `.ignore` above), `draft.md` by
+        // its `.ignore`, `local` by that of `services`, one file by the exclude
+        // file.
+        assert_eq!(
+            hidden(scanner(), &backend),
+            [
+                (resolved.join(".git/info/exclude"), 1),
+                (resolved.join(".gitignore"), 9),
+                (resolved.join(".ignore"), 1),
+                (resolved.join("services/.gitignore"), 1),
+            ]
+        );
+        // What a scan may not read hides nothing, and the files of the project
+        // itself are not files above it.
+        assert_eq!(
+            hidden(kept_within(&repo), &backend),
+            [
+                (resolved.join(".gitignore"), 9),
+                (resolved.join(".ignore"), 1),
+                (resolved.join("services/.gitignore"), 1),
+            ]
+        );
+        assert_eq!(hidden(kept_within(&backend), &backend), []);
+        assert_eq!(hidden(scanner(), &repo), []);
+        assert_eq!(hidden(scanner().with_ignore_files(false), &backend), []);
     }
 
     /// The custom patterns of a scan are reported as active by the entries they

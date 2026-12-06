@@ -4,7 +4,7 @@ use crate::boundary::Boundary;
 use crate::cancellation::Cancellation;
 use crate::confinement::{Entry, Project};
 use crate::file_detection::is_text_file;
-use crate::ignore_files::IgnoreFiles;
+use crate::ignore_files::{HiddenFromAbove, IgnoreFiles};
 use crate::vcs;
 use crate::{CancellationToken, CoreError, FileItem, IgnoreRules, DEFAULT_MAX_FILE_SIZE};
 use std::collections::{BTreeMap, HashSet};
@@ -56,6 +56,12 @@ pub struct ScanListing {
     /// to. What they lead to has not been opened (`is_binary` is `false`, the size
     /// is that of the link).
     pub links_into_vcs_metadata: Vec<FileItem>,
+    /// The ignore files of the directories above the project that hid entries of
+    /// it ([`DirectoryScanner::with_ignore_files`]), sorted by path, each with the
+    /// number of entries it hid. Their rules are the ones nobody sees who looks at
+    /// the project: a caller can say where a listing that is smaller than
+    /// expected, or empty, comes from.
+    pub hidden_from_above: Vec<HiddenFromAbove>,
 }
 
 /// What a scan that delivers its items in batches has to say at its end
@@ -73,6 +79,8 @@ pub struct ScanSummary {
     pub special_files: Vec<FileItem>,
     /// See [`ScanListing::links_into_vcs_metadata`].
     pub links_into_vcs_metadata: Vec<FileItem>,
+    /// See [`ScanListing::hidden_from_above`].
+    pub hidden_from_above: Vec<HiddenFromAbove>,
 }
 
 const PROGRESS_UPDATE_THROTTLE: Duration = Duration::from_millis(100);
@@ -1049,6 +1057,7 @@ impl DirectoryScanner {
             links_out_of_project: summary.links_out_of_project,
             special_files: summary.special_files,
             links_into_vcs_metadata: summary.links_into_vcs_metadata,
+            hidden_from_above: summary.hidden_from_above,
         })
     }
 
@@ -1127,7 +1136,11 @@ impl DirectoryScanner {
                 project.clone(),
                 self.parent_ignore_files_within.as_ref(),
             )),
-        };
+        }
+        .map(Arc::new);
+        // The filter of the walk takes one of its own; this one tells afterwards
+        // what the files above the project have hidden.
+        let ignore_files_of_the_scan = ignore_files.clone();
 
         walker_builder
             .max_depth(request.max_depth_from_project_root())
@@ -1191,6 +1204,9 @@ impl DirectoryScanner {
             links_out_of_project: left_out.links_out_of_project,
             special_files: left_out.special_files,
             links_into_vcs_metadata: left_out.links_into_vcs_metadata,
+            hidden_from_above: ignore_files_of_the_scan
+                .map(|files| files.hidden_from_above())
+                .unwrap_or_default(),
         })
     }
 }

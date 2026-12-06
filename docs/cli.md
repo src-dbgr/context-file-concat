@@ -34,7 +34,7 @@ cfc version                       the version, and with --json what this cfc can
 
 Scans `ROOT` the way git sees it (`.gitignore`, `.ignore`, `.git/info/exclude` and the global gitignore are respected), selects every text file that passes the filters and writes the document: a header, the directory tree of the project, and the files in the order of their paths.
 
-"The way git sees it" holds for a `ROOT` below the root of its repository as well: git applies the ignore files of every directory from the root of a repository down, so the `.gitignore` and `.ignore` files of the directories above `ROOT`, and the `.git/info/exclude` of the repository, decide about the files of `ROOT` too. With `.env` and `*.pem` in `repo/.gitignore`, `cfc repo/backend` leaves `repo/backend/.env` out, as `cfc repo` does. The repository is the nearest directory above `ROOT` that has a `.git` entry (a directory, or the file of a worktree or a submodule); no ignore file above it is read, and a `ROOT` in no repository has no rules above it. These files decide about what lies in `ROOT`, not about `ROOT`: `cfc node_modules/some-package` scans the directory you name, also where the repository ignores it. `--no-ignore-files` switches them off with the others.
+"The way git sees it" holds for a `ROOT` below the root of its repository as well: git applies the ignore files of every directory from the root of a repository down, so the `.gitignore` and `.ignore` files of the directories above `ROOT`, and the `.git/info/exclude` of the repository, decide about the files of `ROOT` too. With `.env` and `*.pem` in `repo/.gitignore`, `cfc repo/backend` leaves `repo/backend/.env` out, as `cfc repo` does. The repository is the nearest directory above `ROOT` that has a `.git` entry (a directory, or the file of a worktree or a submodule); no ignore file above it is read, and a `ROOT` in no repository has no rules above it. These files decide about what lies in `ROOT`, not about `ROOT`: `cfc node_modules/some-package` scans the directory you name, also where the repository ignores it. `--no-ignore-files` switches them off with the others. Where the files above `ROOT` hide every entry of it, so that there is nothing to embed (a home directory that keeps its dotfiles in git, with `*` in its `.gitignore`, does that to every project below it), the run says which file it was: a line on standard error, and `ignored_from_above` in the `warnings` of the JSON.
 
 What a version control system keeps for itself is no part of a project and is never listed, not in the tree and not among the files: `.git` (the directory, or the file a worktree or a submodule has in its place), `.hg`, `.svn` and `.jj`, at any depth. That is no ignore rule: it holds with `--no-ignore-files` as well, and no pattern takes such an entry back. (`.git/config` names the remotes of a repository, with the credentials somebody wrote into their addresses.) A symbolic link that leads into such a directory (`notes.txt -> .git/config`) is the same content under another name: a scan does not list it either, and the result says so (`skipped.reason`: `vcs_metadata`). A file in there that is wanted all the same is named, by its own name or by that of a link to it: `--file .git/config`.
 
@@ -263,11 +263,12 @@ A file:
 | `vcs_metadata` | -                                    | the entry is a symbolic link that leads into what a version control system keeps for itself (`.git`, `.hg`, `.svn`, `.jj`), which no scan lists: the scan found the link and left it out (`cfc` embeds it only if `--file` names it). The MCP server, which keeps to its project, reports the same for an entry in there, or a link to one, that a call *names*: it does not read it (see [docs/mcp.md](./mcp.md#what-the-server-reads-the-security-model)), and `size` is `null` then. Nothing was opened; no block and no marker (`in_document`: `false`) |
 | `ignored`    | -                                      | the entry is a directory that was named with `--file` or `--files-from` and that the scan does not list: an ignore file or a pattern hides it or a directory above it, or it is `.git`. It stands for no file ([Naming files and directories](#naming-files-and-directories)). `size` is `null`; no block and no marker (`in_document`: `false`) |
 
-A warning is `{ "kind": ..., "message": ..., "path": ... }`: `kind` for a program, `message` for a person, `path` the file it is about or `null`. The one kind so far:
+A warning is `{ "kind": ..., "message": ..., "path": ... }`: `kind` for a program, `message` for a person, `path` the file it is about or `null`. Without `--json` a warning is a line on standard error (`-q` leaves it out), with `--progress` an event. The kinds so far:
 
 | `kind`              | When                                                                                                         |
 | ------------------- | ------------------------------------------------------------------------------------------------------------ |
 | `output_in_project` | the file of `-o` is a file of the project and was left out of the document (`path`: the file, as it was named) |
+| `ignored_from_above` | the run has nothing to embed because ignore files above `ROOT` hide every entry of it (`path`: the ignore file, absolute; one warning per file). Git applies the ignore files of a repository to every directory in it, so a `.gitignore` with `*` in a home directory that is a repository empties every project below it. Reported by `concat` and by `plan`; `--no-ignore-files` lists what they hide |
 
 Without `-o FILE` and `--include-document` the document is written nowhere. The run is a complete one all the same (every file is read): `bytes`, `tokens` and `files` are those of the document, which makes it the exact answer to "how large would it be, and how many tokens".
 
@@ -295,11 +296,12 @@ cfc plan path/to/project --json
       "in_document": true,
       "skipped": null
     }
-  ]
+  ],
+  "warnings": []
 }
 ```
 
-`root`, `format` and `files` are those of `concat`. `estimated_bytes` is what the document would weigh, `total_bytes` the sum of the `size` of the selected files: what the selection weighs before it is laid out. `counts.selected` is the number of selected entries (`in_document`: `true`), `counts.left_out` the number of files that pass the filters and would be left out, with their reason. A selected file has `skipped`: `null`, as nothing has been read; what it turns out to be when it is read (unreadable, a link to a directory), the run says. The entries are the same in both: `files` of a plan and `files` of the run with the same arguments list the same paths, and the `total` of the progress is `counts.selected`.
+`root`, `format`, `files` and `warnings` are those of `concat` (a plan warns about what its run would warn about, as far as a plan can know: `ignored_from_above`). `estimated_bytes` is what the document would weigh, `total_bytes` the sum of the `size` of the selected files: what the selection weighs before it is laid out. `counts.selected` is the number of selected entries (`in_document`: `true`), `counts.left_out` the number of files that pass the filters and would be left out, with their reason. A selected file has `skipped`: `null`, as nothing has been read; what it turns out to be when it is read (unreadable, a link to a directory), the run says. The entries are the same in both: `files` of a plan and `files` of the run with the same arguments list the same paths, and the `total` of the progress is `counts.selected`.
 
 ### `tokens`
 

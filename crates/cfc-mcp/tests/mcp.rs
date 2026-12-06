@@ -792,6 +792,25 @@ fn the_ignore_files_above_a_project_are_read_inside_the_served_directories() {
     assert_eq!(embedded(result.succeeded().1), [".env"]);
     client.close();
 
+    // An ignore file above the project that hides all of it is named: nothing in
+    // the project tells why the answer is empty.
+    fs::write(repo.join(".gitignore"), "*\n").unwrap();
+    let mut client = fixture.client();
+    for tool in ["plan", "concat"] {
+        let result = client.call(tool, json!({"root": "repo/backend"}));
+        let (_, summary) = result.succeeded();
+        assert_eq!(summary["files"], json!([]));
+        assert_eq!(summary["warnings"][0]["kind"], "ignored_from_above");
+        assert_eq!(
+            summary["warnings"][0]["path"],
+            json!(repo.join(".gitignore"))
+        );
+        let result = client.call(tool, json!({"root": "repo/backend", "files": ["app.rs"]}));
+        assert_eq!(result.succeeded().1["warnings"], json!([]));
+    }
+    client.close();
+    fs::write(repo.join(".gitignore"), ".env\n*.pem\n").unwrap();
+
     // Only the project is served: what lies above it is not read, whatever it
     // says and whether it is there.
     let mut client = Client::start(&[&backend]);

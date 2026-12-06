@@ -622,6 +622,28 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
             "reason"
           ],
           "type": "object"
+        },
+        "Warning": {
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "message",
+            "path"
+          ],
+          "type": "object"
         }
       },
       "properties": {
@@ -651,6 +673,12 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
         },
         "total_bytes": {
           "type": "integer"
+        },
+        "warnings": {
+          "items": {
+            "$ref": "#/$defs/Warning"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -661,7 +689,8 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
         "estimated_bytes",
         "total_bytes",
         "counts",
-        "files"
+        "files",
+        "warnings"
       ],
       "type": "object"
     },

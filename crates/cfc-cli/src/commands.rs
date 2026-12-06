@@ -94,7 +94,9 @@ pub fn concat(args: &ConcatArgs, context: &Context) -> Result<(), Failure> {
         }
         _ => Vec::new(),
     };
-    for warning in &warnings {
+    // What the plan itself warns about is in the result of the run already (it is
+    // in its report); it is said here as the other warnings are.
+    for warning in Warning::of_plan(&plan).iter().chain(&warnings) {
         context.diagnostics.warn(warning);
     }
 
@@ -276,6 +278,10 @@ pub fn plan(args: &PlanArgs, context: &Context) -> Result<(), Failure> {
     let plan = run_of(&args.project, context)?.plan()?;
     let files = plan.expected_files()?;
     if context.json {
+        // With `--progress` the warnings are events as well, as those of a run.
+        for warning in Warning::of_plan(&plan) {
+            context.diagnostics.warn(&warning);
+        }
         return write_json(&PlanOutput::new(&plan, &files));
     }
 
@@ -297,6 +303,9 @@ pub fn plan(args: &PlanArgs, context: &Context) -> Result<(), Failure> {
                 .map_or("left out", |reason| reason.name());
             format!("left out ({reason}): {}", file.display_path)
         });
+    }
+    for warning in Warning::of_plan(&plan) {
+        context.diagnostics.warn(&warning);
     }
     context.diagnostics.tell(|| summary::of_plan(&plan));
     Ok(())
