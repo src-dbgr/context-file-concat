@@ -3,6 +3,7 @@
 //!
 //! What the patterns mean is described at [`IgnoreRules`].
 
+use crate::CoreError;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::Match;
 use std::collections::{HashMap, HashSet};
@@ -44,13 +45,44 @@ pub struct IgnoreRules {
 }
 
 impl IgnoreRules {
-    /// Builds the rules from `patterns`, anchored at `project_root`.
+    /// Builds the rules from `patterns`, anchored at `project_root`. A pattern that
+    /// is not a valid glob is no rule (it is logged, and matches nothing); the others
+    /// stay in effect. This is for patterns that have been in use, as those of a
+    /// stored configuration; see [`try_new`](Self::try_new) for patterns somebody
+    /// has just written.
     pub fn new<P: AsRef<str>>(
         project_root: impl Into<PathBuf>,
         patterns: impl IntoIterator<Item = P>,
     ) -> Self {
-        let project_root = project_root.into();
+        let (rules, invalid) = Self::build(project_root.into(), patterns);
+        for InvalidGlob { pattern, .. } in invalid {
+            tracing::warn!("Ignoring invalid ignore pattern {pattern:?}");
+        }
+        rules
+    }
 
+    /// Builds the rules like [`new`](Self::new), but refuses a pattern that is not
+    /// a valid glob with [`CoreError::InvalidPattern`] (the first one in the order
+    /// of the patterns sorted), instead of leaving it without effect. Blank lines
+    /// and comments are no patterns, and no errors.
+    pub fn try_new<P: AsRef<str>>(
+        project_root: impl Into<PathBuf>,
+        patterns: impl IntoIterator<Item = P>,
+    ) -> Result<Self, CoreError> {
+        let (rules, invalid) = Self::build(project_root.into(), patterns);
+        match invalid.into_iter().next() {
+            None => Ok(rules),
+            Some(InvalidGlob { pattern, message }) => {
+                Err(CoreError::InvalidPattern { pattern, message })
+            }
+        }
+    }
+
+    /// The rules of the valid patterns, and the patterns that are no valid globs.
+    fn build<P: AsRef<str>>(
+        project_root: PathBuf,
+        patterns: impl IntoIterator<Item = P>,
+    ) -> (Self, Vec<InvalidGlob>) {
         // The order of the lines is what decides between contradicting patterns
         // (the last matching line wins). Negations go last so they take precedence;
         // sorting makes the remaining order independent of the caller's collection.
@@ -63,10 +95,14 @@ impl IgnoreRules {
 
         let mut builder = GitignoreBuilder::new(&project_root);
         let mut patterns_by_rule: HashMap<String, Vec<String>> = HashMap::new();
+        let mut invalid = Vec::new();
         for pattern in ordered {
             // An invalid glob is not a rule; the other patterns stay in effect.
-            if builder.add_line(None, &pattern).is_err() {
-                tracing::warn!("Ignoring invalid ignore pattern {pattern:?}");
+            if let Err(error) = builder.add_line(None, &pattern) {
+                invalid.push(InvalidGlob {
+                    pattern,
+                    message: error.to_string(),
+                });
                 continue;
             }
             patterns_by_rule
@@ -79,12 +115,13 @@ impl IgnoreRules {
             Gitignore::empty()
         });
 
-        Self {
+        let rules = Self {
             project_root,
             matcher,
             patterns_by_rule,
             matched_patterns: Mutex::new(HashSet::new()),
-        }
+        };
+        (rules, invalid)
     }
 
     /// `true` if there is no rule at all, so nothing is ever ignored.
@@ -162,6 +199,12 @@ impl IgnoreRules {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
+
+/// A pattern that is no valid glob, and what the matcher says about it.
+struct InvalidGlob {
+    pattern: String,
+    message: String,
 }
 
 fn is_negation(pattern: &str) -> bool {
@@ -387,5 +430,30 @@ mod tests {
         // The walk would never get here; asked anyway, the entry itself is not excluded.
         assert!(!rules.ignores_entry(&file("target/debug/app").0, false));
         assert!(rules.is_ignored(&file("target/debug/app").0, false));
+    }
+
+    #[test]
+    fn a_pattern_that_is_no_glob_is_refused_on_request_and_without_effect_otherwise() {
+        let root = Path::new("/project");
+        let file = root.join("a.log");
+
+        let error = IgnoreRules::try_new(root, ["*.log", "[a"]).unwrap_err();
+        assert!(
+            matches!(&error, CoreError::InvalidPattern { pattern, message }
+                if pattern == "[a" && !message.is_empty()),
+            "{error:?}"
+        );
+        assert!(error.to_string().starts_with("Invalid pattern `[a`: "));
+
+        // Lenient: the other patterns stay in effect.
+        let lenient = IgnoreRules::new(root, ["*.log", "[a"]);
+        assert!(lenient.is_ignored(&file, false));
+        assert!(IgnoreRules::new(root, ["[a"]).is_empty());
+
+        // What git does not read as a pattern is no error, and no rule.
+        let rules = IgnoreRules::try_new(root, ["# a comment", "", "   "]).unwrap();
+        assert!(rules.is_empty() && !rules.is_ignored(&file, false));
+        let rules = IgnoreRules::try_new(root, ["*.log", "!keep.log"]).unwrap();
+        assert!(rules.is_ignored(&file, false));
     }
 }

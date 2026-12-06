@@ -213,10 +213,8 @@ async fn real_searcher_applies_the_file_size_limit_of_the_request() {
     std::fs::write(&small, "needle").unwrap();
     std::fs::write(&large, "needle and hay").unwrap();
     let files = vec![file_item(&small, 1), file_item(&large, 1)];
-    let request = |max_file_size| ContentSearchRequest {
-        max_file_size,
-        ..ContentSearchRequest::new("needle", true)
-    };
+    let request =
+        |max_file_size| ContentSearchRequest::new("needle", true).with_max_file_size(max_file_size);
 
     let limited = RealFileSearcher.search(files.clone(), request(6)).await;
     let generous = RealFileSearcher.search(files, request(u64::MAX)).await;
@@ -232,7 +230,7 @@ async fn real_searcher_stops_for_a_cancelled_request() {
     let file = harness.root_path.join("a.txt");
     std::fs::write(&file, "needle").unwrap();
     let request = ContentSearchRequest::new("needle", true);
-    request.cancel_flag.store(true, Ordering::SeqCst);
+    request.cancellation.cancel();
 
     let result = RealFileSearcher
         .search(vec![file_item(&file, 1)], request)
@@ -283,7 +281,7 @@ async fn search_in_files_passes_the_request_to_the_searcher() {
     assert_eq!(request.query, " Needle ");
     assert!(request.case_sensitive);
     assert_eq!(request.max_file_size, 64 * 1024 * 1024);
-    assert!(!request.cancel_flag.load(Ordering::SeqCst));
+    assert!(!request.cancellation.is_cancelled());
 }
 
 struct UnexpectedSearch;
@@ -411,7 +409,7 @@ async fn superseded_content_search_stops_reading_files() {
         Some(HashSet::new())
     );
     // ... while the flag of the current search stays down.
-    assert!(!recorder.recorded().cancel_flag.load(Ordering::SeqCst));
+    assert!(!recorder.recorded().cancellation.is_cancelled());
 }
 
 /// Two overlapping searches: the one for the older query finishes last. Its matches

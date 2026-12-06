@@ -129,7 +129,7 @@ impl<S: Source> Entries<'_, S> {
                 return Ok(Some(entry));
             }
             if let Some(failure) = state.failure {
-                return Err(CoreError::WorkerFailed(failure.to_string()));
+                return Err(CoreError::worker_failed(failure.to_string()));
             }
             state = shared
                 .head_arrived
@@ -729,7 +729,7 @@ mod tests {
         });
 
         assert!(
-            matches!(&error, CoreError::WorkerFailed(reason) if reason.contains("panicked")),
+            matches!(&error, CoreError::WorkerFailed { message: reason } if reason.contains("panicked")),
             "{error:?}"
         );
         // What came before the missing entry came in order.
@@ -747,7 +747,7 @@ mod tests {
 
         let error = Entries { shared: &shared }.next().unwrap_err();
         assert!(
-            matches!(&error, CoreError::WorkerFailed(reason) if reason == "no thread could be started"),
+            matches!(&error, CoreError::WorkerFailed { message: reason } if reason == "no thread could be started"),
             "{error:?}"
         );
         assert_eq!(source.probes.load(Ordering::SeqCst), 0);

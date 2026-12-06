@@ -1,12 +1,10 @@
 //! Provides logic for filtering and searching lists of `FileItem`s.
 
 use crate::file_handler::decode_text;
-use crate::{FileItem, DEFAULT_MAX_FILE_SIZE};
+use crate::{CancellationToken, FileItem, DEFAULT_MAX_FILE_SIZE};
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 /// The single definition of a filter text that is *not set*: it is empty or consists
 /// of whitespace only.
@@ -153,6 +151,25 @@ impl FileNameMatcher {
     }
 }
 
+/// The files of `items` that `is_selected` accepts, in the order a document embeds
+/// them: sorted by path, so that the files of a directory stand together whatever
+/// order the scan listed them in. Directories are never among them.
+///
+/// This is the one definition of that order: the facade (`Concat`)
+/// and the desktop application both select with it.
+pub fn select_files(
+    items: &[FileItem],
+    mut is_selected: impl FnMut(&FileItem) -> bool,
+) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = items
+        .iter()
+        .filter(|item| !item.is_directory && is_selected(item))
+        .map(|item| item.path.clone())
+        .collect();
+    files.sort();
+    files
+}
+
 /// A utility struct for searching and filtering file lists.
 ///
 /// This struct is stateless and provides methods as associated functions.
@@ -252,8 +269,10 @@ impl SearchEngine {
 /// Describes one content search: what to look for and under which conditions.
 ///
 /// This is the complete input of a search besides the files themselves, so it can be
-/// handed through layers as one value.
+/// handed through layers as one value. It is made with [`ContentSearchRequest::new`];
+/// more fields may follow.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ContentSearchRequest {
     /// The text to look for. Used as it is, i.e. not trimmed. Whether a search takes
     /// place at all ([`is_blank`]) is up to the caller.
@@ -262,21 +281,33 @@ pub struct ContentSearchRequest {
     pub case_sensitive: bool,
     /// Files larger than this many bytes are not searched.
     pub max_file_size: u64,
-    /// Raised by whoever started the search once nobody waits for its result any more.
-    pub cancel_flag: Arc<AtomicBool>,
+    /// Cancelled by whoever started the search once nobody waits for its result any more.
+    pub cancellation: CancellationToken,
 }
 
 impl ContentSearchRequest {
     /// A request with the default size limit ([`DEFAULT_MAX_FILE_SIZE`]) and a
-    /// cancellation flag of its own, which nobody else holds: a search that is not
-    /// cancelled. Set the fields to change either.
+    /// cancellation token of its own, which nobody else holds: a search that is not
+    /// cancelled.
     pub fn new(query: impl Into<String>, case_sensitive: bool) -> Self {
         Self {
             query: query.into(),
             case_sensitive,
             max_file_size: DEFAULT_MAX_FILE_SIZE,
-            cancel_flag: Arc::new(AtomicBool::new(false)),
+            cancellation: CancellationToken::new(),
         }
+    }
+
+    /// Sets [`Self::max_file_size`].
+    pub fn with_max_file_size(mut self, max_file_size: u64) -> Self {
+        self.max_file_size = max_file_size;
+        self
+    }
+
+    /// Sets [`Self::cancellation`]: the search ends once `cancellation` is cancelled.
+    pub fn with_cancellation(mut self, cancellation: CancellationToken) -> Self {
+        self.cancellation = cancellation;
+        self
     }
 }
 
@@ -286,21 +317,21 @@ impl ContentSearchRequest {
 /// to any number of files. All methods perform blocking file I/O; async callers must
 /// run them on a blocking thread.
 ///
-/// A search can be told to stop through a [cancellation flag](Self::with_cancel_flag).
+/// A search can be told to stop through a [cancellation token](Self::with_cancellation).
 pub struct ContentSearch {
     /// The query, already lowercased if the search is case-insensitive.
     needle: String,
     case_sensitive: bool,
     max_file_size: u64,
-    /// Raised by whoever started the search once nobody waits for its result any more.
-    cancel_flag: Arc<AtomicBool>,
+    /// Cancelled by whoever started the search once nobody waits for its result any more.
+    cancellation: CancellationToken,
 }
 
 impl From<ContentSearchRequest> for ContentSearch {
     fn from(request: ContentSearchRequest) -> Self {
         Self::new(&request.query, request.case_sensitive)
             .with_max_file_size(request.max_file_size)
-            .with_cancel_flag(request.cancel_flag)
+            .with_cancellation(request.cancellation)
     }
 }
 
@@ -316,16 +347,16 @@ impl ContentSearch {
             needle,
             case_sensitive,
             max_file_size: DEFAULT_MAX_FILE_SIZE,
-            cancel_flag: Arc::new(AtomicBool::new(false)),
+            cancellation: CancellationToken::new(),
         }
     }
 
-    /// Makes the search stop as soon as `cancel_flag` is raised.
+    /// Makes the search stop as soon as `cancellation` is cancelled.
     ///
-    /// The flag is checked before every file, so a cancelled search finishes the files
+    /// The token is asked before every file, so a cancelled search finishes the files
     /// it is reading at that moment and does not open any further one.
-    pub fn with_cancel_flag(mut self, cancel_flag: Arc<AtomicBool>) -> Self {
-        self.cancel_flag = cancel_flag;
+    pub fn with_cancellation(mut self, cancellation: CancellationToken) -> Self {
+        self.cancellation = cancellation;
         self
     }
 
@@ -363,7 +394,7 @@ impl ContentSearch {
     }
 
     fn is_cancelled(&self) -> bool {
-        self.cancel_flag.load(Ordering::Relaxed)
+        self.cancellation.is_cancelled()
     }
 
     fn matches_file(&self, item: &FileItem) -> bool {
@@ -490,7 +521,7 @@ mod tests {
         let request = ContentSearchRequest::new("needle", true);
 
         assert_eq!(request.max_file_size, DEFAULT_MAX_FILE_SIZE);
-        assert!(!request.cancel_flag.load(Ordering::SeqCst));
+        assert!(!request.cancellation.is_cancelled());
     }
 
     /// A search built from a request takes over every part of it.
@@ -509,7 +540,7 @@ mod tests {
         let case_sensitive = ContentSearch::from(request(true)).matching_paths(&files);
         let case_insensitive = ContentSearch::from(request(false)).matching_paths(&files);
         let cancelled = request(false);
-        cancelled.cancel_flag.store(true, Ordering::SeqCst);
+        cancelled.cancellation.cancel();
         let cancelled = ContentSearch::from(cancelled).matching_paths(&files);
 
         assert_eq!(case_sensitive, HashSet::from([at_limit.path.clone()]));
@@ -616,10 +647,10 @@ mod tests {
             write_text_file(dir.path(), "a.txt", "needle"),
             write_text_file(dir.path(), "b.txt", "needle"),
         ];
-        let cancel_flag = Arc::new(AtomicBool::new(true));
+        let cancel = CancellationToken::cancelled();
 
         let result = ContentSearch::new("needle", true)
-            .with_cancel_flag(cancel_flag)
+            .with_cancellation(cancel)
             .matching_paths(&files);
 
         assert!(result.is_empty());
@@ -632,10 +663,10 @@ mod tests {
             write_text_file(dir.path(), "a.txt", "needle"),
             write_text_file(dir.path(), "b.txt", "nothing"),
         ];
-        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
 
         let result = ContentSearch::new("needle", true)
-            .with_cancel_flag(cancel_flag)
+            .with_cancellation(cancel)
             .matching_paths(&files);
 
         assert_eq!(result, HashSet::from([files[0].path.clone()]));
@@ -643,7 +674,7 @@ mod tests {
 
     #[test]
     fn test_cancelled_content_search_stops_between_files() {
-        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         let files: Vec<FileItem> = (0..200)
             .map(|i| FileItem {
@@ -651,8 +682,8 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let search = ContentSearch::new("needle", true).with_cancel_flag(cancel_flag.clone());
+        let cancel = CancellationToken::new();
+        let search = ContentSearch::new("needle", true).with_cancellation(cancel.clone());
         let files_looked_at = AtomicUsize::new(0);
 
         // One worker thread makes "between files" deterministic: the search is
@@ -664,7 +695,7 @@ mod tests {
         let result = pool.install(|| {
             search.matching_paths_by(&files, |_| {
                 if files_looked_at.fetch_add(1, Ordering::SeqCst) + 1 == 3 {
-                    cancel_flag.store(true, Ordering::SeqCst);
+                    cancel.cancel();
                 }
                 true
             })
@@ -888,5 +919,32 @@ mod tests {
             };
             assert_eq!(paths(&pruned), paths(&expected));
         }
+    }
+
+    #[test]
+    fn files_are_selected_in_the_order_of_their_paths() {
+        let item = |path: &str, is_directory: bool| FileItem {
+            path: PathBuf::from(path),
+            is_directory,
+            ..Default::default()
+        };
+        let items = [
+            item("/p/src/b.rs", false),
+            item("/p/src", true),
+            item("/p/a.txt", false),
+            item("/p/src/a.rs", false),
+            item("/p/z.txt", false),
+        ];
+
+        let all = select_files(&items, |_| true);
+        assert_eq!(
+            all,
+            ["/p/a.txt", "/p/src/a.rs", "/p/src/b.rs", "/p/z.txt"].map(PathBuf::from)
+        );
+        let some = select_files(&items, |item| {
+            item.path.extension().is_some_and(|e| e == "rs")
+        });
+        assert_eq!(some, ["/p/src/a.rs", "/p/src/b.rs"].map(PathBuf::from));
+        assert!(select_files(&items, |_| false).is_empty());
     }
 }

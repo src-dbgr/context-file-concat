@@ -1,113 +1,222 @@
 //! Handles file content operations like reading, previewing, and concatenation.
 //!
-//! Content generation is split into four concerns:
-//! - [`OutputDocument`] formats the output document (pure, no IO),
+//! Content generation is split into five concerns:
+//! - a renderer lays out the parts of the output document ([`crate::format`]: pure, no
+//!   IO, one per [`Format`]),
+//! - a [`Sink`] takes the parts: a `String`, or whatever implements [`io::Write`],
 //! - [`SelectedEntries`] reads and decodes the selected files (blocking IO),
 //! - [`read_ahead`] runs that on several threads, a bounded amount ahead of the
 //!   document, and hands the files out in the order of the selection,
-//! - [`FileHandler::generate`] orchestrates them and honours cancellation. What to
-//!   generate is described by a [`GenerationRequest`]; a [`GenerationObserver`] can
-//!   follow the progress.
+//! - [`FileHandler::generate`] and [`FileHandler::write`] orchestrate them and honour
+//!   cancellation and the size limit. What to generate is described by a
+//!   [`GenerationRequest`]; a callback can follow the progress ([`AppendedFile`]).
 //!
 //! How large a document will be can be told beforehand, without IO, from the sizes
 //! the scan has recorded: [`FileHandler::estimate_output_size`].
 
 use crate::cancellation::Cancellation;
 use crate::file_detection::{self, has_binary_extension};
+use crate::format::{Part, Summary};
 use crate::read_ahead::{read_ahead, Limits, Probed, Source};
-#[cfg(test)]
-use crate::DEFAULT_MAX_FILE_SIZE;
-use crate::{CoreError, FileItem, TreeGenerator};
+use crate::{
+    CancellationToken, CoreError, FileItem, Format, Header, TreeGenerator, DEFAULT_MAX_FILE_SIZE,
+};
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 
 /// Placeholder emitted instead of the content of binary / undecodable files.
 const BINARY_CONTENT_MARKER: &str = "[BINARY OR NON-UTF8 FILE - CONTENT SKIPPED]";
 
-/// What precedes the directory tree.
-const TREE_SECTION_START: &str = "# DIRECTORY TREE\n=====================\n";
-/// What follows the directory tree.
-const TREE_SECTION_END: &str = "=====================\n\n";
-/// What follows the display path of a file block, up to its body.
-const FILE_BLOCK_START: &str = "\n===FILE-START===\n";
-/// What follows the body of a file block.
-const FILE_BLOCK_END: &str = "---FILE-END-----\n\n";
-/// Room for the metadata header of a document (the date and the number of files).
-const HEADER_SIZE_ESTIMATE: u64 = 72;
+/// Room for the marker of a file that is too large
+/// (`[FILE TOO LARGE: <size> bytes - CONTENT SKIPPED]`), for the estimate.
+const TOO_LARGE_MARKER_SIZE_ESTIMATE: u64 = 64;
 
-/// Builds the concatenated output document.
+/// Why a document holds a marker instead of the content of a file.
 ///
-/// This type is concerned with formatting only; it performs no IO.
-struct OutputDocument {
-    buffer: String,
+/// More reasons may follow: match with a wildcard arm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(tag = "reason", rename_all = "snake_case")
+)]
+pub enum SkipReason {
+    /// The file is binary by the rule of the crate ([`file_detection`]).
+    Binary,
+    /// The file is larger than the size limit. (A scan does not list such files at
+    /// all, so this is a file that has grown since, or one that was selected by
+    /// other means.)
+    TooLarge {
+        /// The size of the file, in bytes.
+        size: u64,
+    },
+    /// The file could not be read: it has been deleted since the scan, or access to
+    /// it is denied.
+    Unreadable {
+        /// What the operating system said.
+        message: String,
+    },
 }
 
-impl OutputDocument {
-    /// Starts a document with the metadata header. `capacity` is the size the
-    /// finished document is expected to have, in bytes: the buffer is allocated once
-    /// instead of growing (and being copied) while the files are appended.
-    fn new(generated_at: impl std::fmt::Display, total_files: usize, capacity: usize) -> Self {
-        use std::fmt::Write;
-
-        let mut buffer = String::new();
-        // A hint only: without the memory for it the document grows as it goes.
-        let _ = buffer.try_reserve_exact(capacity);
-        // Writing into a `String` cannot fail.
-        let _ = write!(
-            buffer,
-            "# CFC Output - Generated: {generated_at}\n# Total files: {total_files}\n\n"
-        );
-        Self { buffer }
-    }
-
-    /// The size of the document so far, in bytes.
-    fn len(&self) -> usize {
-        self.buffer.len()
-    }
-
-    /// By how many bytes [`Self::push_tree`] makes the document grow.
-    fn tree_section_len(tree: &str) -> usize {
-        TREE_SECTION_START.len() + tree.len() + TREE_SECTION_END.len()
-    }
-
-    /// By how many bytes [`Self::push_file`] makes the document grow.
-    fn file_block_len(display_path: &str, body: &str) -> usize {
-        display_path.len()
-            + FILE_BLOCK_START.len()
-            + body.len()
-            + usize::from(!body.ends_with('\n'))
-            + FILE_BLOCK_END.len()
-    }
-
-    /// Appends the directory tree section.
-    fn push_tree(&mut self, tree: &str) {
-        self.buffer.push_str(TREE_SECTION_START);
-        self.buffer.push_str(tree);
-        self.buffer.push_str(TREE_SECTION_END);
-    }
-
-    /// Appends one file block consisting of its display path and body.
-    fn push_file(&mut self, display_path: &str, body: &str) {
-        self.buffer.push_str(display_path);
-        self.buffer.push_str(FILE_BLOCK_START);
-        self.buffer.push_str(body);
-        // Ensure the content block ends with a newline for consistent formatting.
-        if !body.ends_with('\n') {
-            self.buffer.push('\n');
+impl SkipReason {
+    /// The name of the reason: `binary`, `too_large` or `unreadable`. It is what the
+    /// format [`Xml`](Format::Xml) writes and what the feature `serde` writes.
+    pub fn name(&self) -> &'static str {
+        match self {
+            SkipReason::Binary => "binary",
+            SkipReason::TooLarge { .. } => "too_large",
+            SkipReason::Unreadable { .. } => "unreadable",
         }
-        self.buffer.push_str(FILE_BLOCK_END);
     }
 
-    fn finish(self) -> String {
-        self.buffer
+    /// What a document shows instead of the content, in the formats that have no
+    /// other way to say it.
+    fn marker(&self) -> String {
+        match self {
+            SkipReason::Binary => BINARY_CONTENT_MARKER.to_string(),
+            SkipReason::TooLarge { size } => {
+                format!("[FILE TOO LARGE: {size} bytes - CONTENT SKIPPED]")
+            }
+            SkipReason::Unreadable { message } => {
+                format!("[FILE UNREADABLE: {message} - CONTENT SKIPPED]")
+            }
+        }
+    }
+}
+
+/// What a document embeds for one file: its text, or a marker and the reason for it.
+struct Body {
+    text: String,
+    skipped: Option<SkipReason>,
+}
+
+impl Body {
+    fn text(text: String) -> Self {
+        Self {
+            text,
+            skipped: None,
+        }
+    }
+
+    fn skipped(reason: SkipReason) -> Self {
+        Self {
+            text: reason.marker(),
+            skipped: Some(reason),
+        }
+    }
+
+    /// The marker for a file that cannot be read.
+    fn unreadable(file_path: &Path, error: &io::Error) -> Self {
+        tracing::warn!(
+            "Skipping unreadable file {}: {}",
+            file_path.display(),
+            error
+        );
+        Self::skipped(SkipReason::Unreadable {
+            message: error.to_string(),
+        })
+    }
+}
+
+/// Where the parts of a document go, one piece of text after the other.
+///
+/// The generation is written once, against this trait; what it produces depends on
+/// the sink alone: a `String` (which cannot fail), or the bytes handed to an
+/// [`io::Write`].
+trait Sink {
+    /// Announces how large the document is expected to become, in bytes.
+    fn reserve(&mut self, _bytes: usize) {}
+
+    /// Appends `text`.
+    fn put(&mut self, text: &str) -> io::Result<()>;
+
+    /// The document is complete.
+    fn finish(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Sink for String {
+    /// The buffer is allocated once instead of growing (and being copied) while the
+    /// files are appended. A hint only: without the memory for it the document grows
+    /// as it goes.
+    fn reserve(&mut self, bytes: usize) {
+        let _ = self.try_reserve_exact(bytes);
+    }
+
+    fn put(&mut self, text: &str) -> io::Result<()> {
+        self.push_str(text);
+        Ok(())
+    }
+}
+
+/// A writer as a sink: every piece is written as it comes, and the writer is flushed
+/// at the end.
+struct Written<W>(W);
+
+impl<W: io::Write> Sink for Written<W> {
+    fn put(&mut self, text: &str) -> io::Result<()> {
+        self.0.write_all(text.as_bytes())
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// A document while it is generated: the sink it goes to, how much of it is there,
+/// and how much there may be.
+struct Document<'a, S> {
+    sink: &'a mut S,
+    /// The bytes handed to the sink so far.
+    written: u64,
+    /// The most the document may weigh.
+    max_size: u64,
+    /// What the document will end with; room for it is kept.
+    closing: &'static str,
+}
+
+impl<S: Sink> Document<'_, S> {
+    /// Appends `part`, unless the document (with its closing) would become larger
+    /// than it may with it: then nothing of the part is appended.
+    fn append(&mut self, part: &Part<'_>) -> Result<(), CoreError> {
+        let len = part.len() as u64;
+        let size = len
+            .saturating_add(self.closing.len() as u64)
+            .saturating_add(self.written);
+        if size > self.max_size {
+            return Err(CoreError::OutputTooLarge {
+                limit: self.max_size,
+            });
+        }
+        for piece in part.pieces() {
+            self.sink.put(piece).map_err(write_error)?;
+        }
+        self.written += len;
+        Ok(())
+    }
+
+    /// Appends the closing, for which room was kept, and returns the size of the
+    /// document.
+    fn finish(self) -> Result<u64, CoreError> {
+        self.sink.put(self.closing).map_err(write_error)?;
+        self.sink.finish().map_err(write_error)?;
+        Ok(self.written + self.closing.len() as u64)
+    }
+}
+
+/// The sink did not take what it was handed.
+fn write_error(error: io::Error) -> CoreError {
+    CoreError::Write {
+        message: error.to_string(),
     }
 }
 
 /// Returns the path under which a file is listed in the output document.
-fn display_path(
+pub(crate) fn display_path(
     file_path: &Path,
     root_path: &Path,
     use_relative_paths: bool,
@@ -120,8 +229,8 @@ fn display_path(
     Ok(shown.display().to_string())
 }
 
-/// The entries of a selection as the output document embeds them: the body of each
-/// file, `None` for a directory (which the generation skips silently).
+/// The entries of a selection as the output document embeds them: the [`Body`] of
+/// each file, `None` for a directory (which the generation skips silently).
 ///
 /// This is what the generation reads ahead of the document it builds (see
 /// [`read_ahead`]). Both steps perform blocking IO.
@@ -136,7 +245,7 @@ struct SelectedEntries<'a> {
 }
 
 impl Source for SelectedEntries<'_> {
-    type Entry = Option<String>;
+    type Entry = Option<Body>;
 
     fn len(&self) -> usize {
         self.paths.len()
@@ -149,12 +258,13 @@ impl Source for SelectedEntries<'_> {
         let file_path = &self.paths[index];
         match fs::metadata(file_path) {
             Ok(metadata) if metadata.is_dir() => Probed::Settled(None),
-            Ok(metadata) if metadata.len() > self.max_file_size => Probed::Settled(Some(format!(
-                "[FILE TOO LARGE: {} bytes - CONTENT SKIPPED]",
-                metadata.len()
-            ))),
+            Ok(metadata) if metadata.len() > self.max_file_size => {
+                Probed::Settled(Some(Body::skipped(SkipReason::TooLarge {
+                    size: metadata.len(),
+                })))
+            }
             Ok(metadata) => Probed::Weighs(metadata.len()),
-            Err(error) => Probed::Settled(Some(unreadable_marker(file_path, &error))),
+            Err(error) => Probed::Settled(Some(Body::unreadable(file_path, &error))),
         }
     }
 
@@ -162,25 +272,15 @@ impl Source for SelectedEntries<'_> {
         let file_path = &self.paths[index];
         Some(match fs::read(file_path) {
             Ok(bytes) => decode_file_bytes(file_path, bytes),
-            Err(error) => unreadable_marker(file_path, &error),
+            Err(error) => Body::unreadable(file_path, &error),
         })
     }
 }
 
-/// What the document shows instead of the content of a file that cannot be read.
-fn unreadable_marker(file_path: &Path, error: &io::Error) -> String {
-    tracing::warn!(
-        "Skipping unreadable file {}: {}",
-        file_path.display(),
-        error
-    );
-    format!("[FILE UNREADABLE: {error} - CONTENT SKIPPED]")
-}
-
-/// Turns raw file bytes into the text to embed (pure, no IO): the decoded text, or a
-/// marker for binary content.
-fn decode_file_bytes(file_path: &Path, bytes: Vec<u8>) -> String {
-    decode_text(file_path, bytes).unwrap_or_else(|| BINARY_CONTENT_MARKER.to_string())
+/// Turns raw file bytes into what is embedded for the file (pure, no IO): the decoded
+/// text, or the marker for binary content.
+fn decode_file_bytes(file_path: &Path, bytes: Vec<u8>) -> Body {
+    decode_text(file_path, bytes).map_or_else(|| Body::skipped(SkipReason::Binary), Body::text)
 }
 
 /// Decodes the raw bytes of a file into text (pure, no IO). Returns `None` for binary
@@ -389,16 +489,31 @@ fn drop_incomplete_utf8_tail(bytes: &mut Vec<u8>) {
 
 /// What a generation produces: which files, in which layout, under which limits.
 ///
+/// A request is made with [`GenerationRequest::new`], which fills in the defaults,
+/// and changed through the `with_` methods or its fields:
+///
+/// ```
+/// use cfc_core::{Format, GenerationRequest, Header};
+///
+/// let request = GenerationRequest::new("/project", vec!["/project/src/main.rs".into()])
+///     .with_format(Format::Markdown)
+///     .with_header(Header::None)
+///     .with_max_output_size(64 * 1024 * 1024);
+/// assert!(!request.include_tree && request.use_relative_paths);
+/// ```
+///
 /// The request owns what it names, so that the same request serves the blocking
 /// generation and the one that runs it on another thread (`generate_async`, with the
-/// feature `tokio`).
+/// feature `tokio`). More fields may follow.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct GenerationRequest {
     /// The files whose content is embedded, in output order.
     pub selected_files: Vec<PathBuf>,
     /// The project root; display paths and the tree are relative to it.
     pub root_path: PathBuf,
-    /// `true` if the document starts with a directory tree of the project.
+    /// `true` if the document starts with a directory tree of the project. Default:
+    /// `false` ([`Self::with_tree`] sets it).
     pub include_tree: bool,
     /// The listing the tree is drawn from (see [`TreeGenerator::generate_tree`]).
     /// Not looked at without `include_tree`.
@@ -407,44 +522,111 @@ pub struct GenerationRequest {
     pub tree_ignore_patterns: HashSet<String>,
     /// `true` if the files are headed by their path from the directory above the
     /// project root (so it starts with the name of the project), `false` if by
-    /// their full path.
+    /// their full path. Default: `true`.
     pub use_relative_paths: bool,
     /// Files larger than this many bytes are represented by a marker instead of
-    /// their content.
+    /// their content. Default: [`DEFAULT_MAX_FILE_SIZE`].
     pub max_file_size: u64,
     /// The most the document may weigh, in bytes. A generation that would exceed it
-    /// ends with [`CoreError::OutputTooLarge`] instead of building the document.
-    /// `u64::MAX`: no limit.
+    /// ends with [`CoreError::OutputTooLarge`]. Default: `u64::MAX`, no limit.
     pub max_output_size: u64,
     /// What the document is expected to weigh, in bytes (see
     /// [`FileHandler::estimate_output_size`]). Only a hint for allocating the
-    /// document once; 0 if unknown.
+    /// document once; 0 if unknown, which is the default.
     pub expected_output_size: u64,
+    /// The layout of the document. Default: [`Format::Plain`].
+    pub format: Format,
+    /// What the document says about itself at its beginning. Default:
+    /// [`Header::Now`].
+    pub header: Header,
 }
 
-/// Follows the progress of a generation. All notifications default to doing nothing,
-/// and `()` is the observer that is not interested in any of them.
-///
-/// The application does not show the progress of a generation, so it passes `()`. The
-/// trait is nevertheless the way to learn that a file has been appended: it is how
-/// the tests cancel a generation at an exact point between two files instead of
-/// racing against it, and where a progress display would hook in.
-///
-/// The observer is called on the thread that builds the document: the one that called
-/// [`FileHandler::generate`].
-pub trait GenerationObserver {
-    /// The block of `file_path` has been appended to the document.
-    fn file_appended(&self, _file_path: &Path) {}
-}
-
-impl GenerationObserver for () {}
-
-/// A shared observer, for a caller that hands its observer over (`generate_async`)
-/// and wants to keep it.
-impl<O: GenerationObserver + ?Sized> GenerationObserver for std::sync::Arc<O> {
-    fn file_appended(&self, file_path: &Path) {
-        (**self).file_appended(file_path);
+impl GenerationRequest {
+    /// A request for a document with the content of `selected_files`, in that order,
+    /// of the project at `root_path`: without a tree, with relative paths, in the
+    /// default format, without a limit on the size of the document.
+    pub fn new(root_path: impl Into<PathBuf>, selected_files: Vec<PathBuf>) -> Self {
+        Self {
+            selected_files,
+            root_path: root_path.into(),
+            include_tree: false,
+            items_for_tree: Vec::new(),
+            tree_ignore_patterns: HashSet::new(),
+            use_relative_paths: true,
+            max_file_size: DEFAULT_MAX_FILE_SIZE,
+            max_output_size: u64::MAX,
+            expected_output_size: 0,
+            format: Format::default(),
+            header: Header::default(),
+        }
     }
+
+    /// The document starts with a directory tree drawn from `items` (usually the
+    /// listing of a scan), without the entries `ignore_patterns` hide.
+    pub fn with_tree(mut self, items: Vec<FileItem>, ignore_patterns: HashSet<String>) -> Self {
+        self.include_tree = true;
+        self.items_for_tree = items;
+        self.tree_ignore_patterns = ignore_patterns;
+        self
+    }
+
+    /// Sets [`Self::use_relative_paths`].
+    pub fn with_relative_paths(mut self, use_relative_paths: bool) -> Self {
+        self.use_relative_paths = use_relative_paths;
+        self
+    }
+
+    /// Sets [`Self::max_file_size`].
+    pub fn with_max_file_size(mut self, max_file_size: u64) -> Self {
+        self.max_file_size = max_file_size;
+        self
+    }
+
+    /// Sets [`Self::max_output_size`].
+    pub fn with_max_output_size(mut self, max_output_size: u64) -> Self {
+        self.max_output_size = max_output_size;
+        self
+    }
+
+    /// Sets [`Self::expected_output_size`].
+    pub fn with_expected_output_size(mut self, expected_output_size: u64) -> Self {
+        self.expected_output_size = expected_output_size;
+        self
+    }
+
+    /// Sets [`Self::format`].
+    pub fn with_format(mut self, format: Format) -> Self {
+        self.format = format;
+        self
+    }
+
+    /// Sets [`Self::header`].
+    pub fn with_header(mut self, header: Header) -> Self {
+        self.header = header;
+        self
+    }
+}
+
+/// A file whose block has just been appended to the document: what the callback of
+/// a generation is told. More fields may follow.
+///
+/// The callback is called on the thread that builds the document (the one that
+/// called [`FileHandler::generate`] or [`FileHandler::write`]), once per file, in
+/// the order of the selection, and not for the directories in a selection. It is
+/// where a progress display hooks in, and from where a generation can be cancelled
+/// at an exact point between two files.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct AppendedFile<'a> {
+    /// The file, as the selection names it.
+    pub path: &'a Path,
+    /// The path the document shows for it.
+    pub display_path: &'a str,
+    /// Why the document holds a marker instead of the content of the file; `None`
+    /// if it holds the content.
+    pub skipped: Option<&'a SkipReason>,
+    /// The size of the document so far, this file included, in bytes.
+    pub bytes_written: u64,
 }
 
 /// A utility struct for handling file-related operations.
@@ -453,20 +635,21 @@ impl<O: GenerationObserver + ?Sized> GenerationObserver for std::sync::Arc<O> {
 pub struct FileHandler;
 
 impl FileHandler {
-    /// Generates a single string by concatenating the content of selected files.
+    /// Generates the output document as a `String`: the content of the selected
+    /// files, in the layout of [`GenerationRequest::format`].
     ///
-    /// It includes a header with metadata, an optional directory tree, and formatted
-    /// content blocks for each selected file. The call blocks until the document is
-    /// built; raising `cancel_flag` (from another thread, or from the observer) ends
-    /// it between two files with [`CoreError::Cancelled`]. No async runtime is
-    /// involved; with the feature `tokio` there is `generate_async` for callers that
-    /// have one.
+    /// The document has a header ([`GenerationRequest::header`]), an optional
+    /// directory tree and one block per selected file. The call blocks until it is
+    /// built; cancelling `cancel` (from another thread, or from `on_file`) ends it
+    /// between two files with [`CoreError::Cancelled`]. No async runtime is involved;
+    /// with the feature `tokio` there is `generate_async` for callers that have one.
     ///
     /// The files are read on several threads of the generation's own, a bounded
     /// amount ahead of the document (`READ_AHEAD_FILES`, `READ_AHEAD_BYTES`,
     /// `MAX_READ_THREADS`). The document is put together on the calling thread, where
-    /// the observer is called as well. It is the same as if the files were read one
-    /// after the other, and so is what the observer is told.
+    /// `on_file` is called as well, after every file ([`AppendedFile`]). It is the
+    /// same as if the files were read one after the other, and so is what `on_file`
+    /// is told. Pass `|_| {}` if the progress is of no interest.
     ///
     /// When the generation returns, successfully or not, it reads no file any more
     /// and none of its threads is left: it has waited for the reads that were
@@ -476,27 +659,30 @@ impl FileHandler {
     /// that was cancelled or refused for its size, although its own file never was
     /// that one.
     ///
-    /// Files that cannot be read get an inline marker instead of aborting the generation.
-    /// A document never grows beyond `max_output_size`: the generation ends with
-    /// [`CoreError::OutputTooLarge`] before the part is appended that would exceed it.
+    /// Files that cannot be read get an inline marker instead of aborting the
+    /// generation ([`SkipReason`]). A document never grows beyond
+    /// [`GenerationRequest::max_output_size`]: the generation ends with
+    /// [`CoreError::OutputTooLarge`] before the part that would exceed it.
     /// [`CoreError::WorkerFailed`] is what a generation ends with whose reading
-    /// threads panicked or could not be started. A panic of the observer is passed on
+    /// threads panicked or could not be started. A panic of `on_file` is passed on
     /// to the caller, after the reading threads have ended.
+    ///
+    /// This is [`FileHandler::write`] into a `String`: the same code builds both.
     pub fn generate(
         request: GenerationRequest,
-        cancel_flag: &AtomicBool,
-        observer: &impl GenerationObserver,
+        cancel: &CancellationToken,
+        on_file: impl FnMut(&AppendedFile<'_>),
     ) -> Result<String, CoreError> {
-        Self::generate_until(request, Cancellation::requested_by(cancel_flag), observer)
+        Self::generate_until(request, Cancellation::requested_by(cancel), on_file)
     }
 
     /// [`Self::generate`], ended by whatever `cancellation` stands for.
     pub(crate) fn generate_until(
         request: GenerationRequest,
         cancellation: Cancellation<'_>,
-        observer: &impl GenerationObserver,
+        on_file: impl FnMut(&AppendedFile<'_>),
     ) -> Result<String, CoreError> {
-        Self::generate_reading_ahead(request, cancellation, observer, read_ahead_limits())
+        Self::generate_reading_ahead(request, cancellation, on_file, read_ahead_limits())
     }
 
     /// [`Self::generate_until`], reading `limits` ahead of the document. The document
@@ -504,9 +690,71 @@ impl FileHandler {
     fn generate_reading_ahead(
         request: GenerationRequest,
         cancellation: Cancellation<'_>,
-        observer: &impl GenerationObserver,
+        on_file: impl FnMut(&AppendedFile<'_>),
         limits: Limits,
     ) -> Result<String, CoreError> {
+        let mut document = String::new();
+        Self::generate_into(&mut document, request, cancellation, on_file, limits)?;
+        Ok(document)
+    }
+
+    /// Generates the output document and writes it to `writer` while it is built,
+    /// so that it is never held in memory as a whole: beyond what `writer` keeps, a
+    /// generation needs the files it has read ahead (`READ_AHEAD_BYTES`, and the one
+    /// file that is due). Returns the size of the document, in bytes.
+    ///
+    /// The document is, byte for byte, the one [`FileHandler::generate`] returns for
+    /// the same request, and everything said there holds here. The writer gets it in
+    /// order and in several pieces per file, some of them small: hand over a
+    /// buffered writer (`BufWriter`) where a write is expensive (a file, a socket).
+    /// It is flushed at the end of a successful generation.
+    ///
+    /// # What has been written when the generation fails
+    ///
+    /// A generation that fails has written the beginning of the document, and that
+    /// cannot be taken back. What is guaranteed:
+    ///
+    /// - **Never beyond the limit.** At no time has the writer been handed more
+    ///   than [`GenerationRequest::max_output_size`] bytes. A part (the header, the
+    ///   tree, the block of a file) is checked before its first byte is written;
+    ///   the room for what closes the document is kept free from the start.
+    /// - **[`CoreError::OutputTooLarge`], [`CoreError::Cancelled`],
+    ///   [`CoreError::WorkerFailed`]:** the writer holds the document up to the end
+    ///   of a part: the header, the tree if there is one, and the blocks of the
+    ///   files `on_file` was called for, complete. What closes the document (for
+    ///   [`Format::Xml`], the end tag of the root element) is missing, and the
+    ///   writer has not been flushed.
+    /// - **[`CoreError::Write`]** (the writer failed): what the writer accepted
+    ///   before it failed, which may end inside of a part.
+    ///
+    /// A caller that must not leave a partial document behind writes to a temporary
+    /// place and moves the result, or asks for the size beforehand
+    /// ([`FileHandler::estimate_output_size`]) and does not start a generation that
+    /// will not fit.
+    pub fn write(
+        request: GenerationRequest,
+        writer: impl io::Write,
+        cancel: &CancellationToken,
+        on_file: impl FnMut(&AppendedFile<'_>),
+    ) -> Result<u64, CoreError> {
+        Self::generate_into(
+            &mut Written(writer),
+            request,
+            Cancellation::requested_by(cancel),
+            on_file,
+            read_ahead_limits(),
+        )
+    }
+
+    /// The generation: puts the document described by `request` into `sink`, part by
+    /// part, and returns its size in bytes.
+    fn generate_into<S: Sink>(
+        sink: &mut S,
+        request: GenerationRequest,
+        cancellation: Cancellation<'_>,
+        mut on_file: impl FnMut(&AppendedFile<'_>),
+        limits: Limits,
+    ) -> Result<u64, CoreError> {
         let GenerationRequest {
             selected_files,
             root_path,
@@ -517,29 +765,32 @@ impl FileHandler {
             max_file_size,
             max_output_size,
             expected_output_size,
+            format,
+            header,
         } = request;
-        // Whether a document of `size` bytes that grows by `more` exceeds the limit.
-        let fits = |size: usize, more: usize| {
-            u64::try_from(size.saturating_add(more)).is_ok_and(|size| size <= max_output_size)
-        };
-        let too_large = || CoreError::OutputTooLarge {
-            limit: max_output_size,
+        let renderer = format.renderer();
+
+        // Never more than the document may weigh, whatever the estimate says.
+        sink.reserve(usize::try_from(expected_output_size.min(max_output_size)).unwrap_or(0));
+        let mut document = Document {
+            sink,
+            written: 0,
+            max_size: max_output_size,
+            closing: renderer.closing(),
         };
 
-        let mut document = OutputDocument::new(
-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
-            selected_files.len(),
-            // Never more than the document may weigh, whatever the estimate says.
-            usize::try_from(expected_output_size.min(max_output_size)).unwrap_or(0),
-        );
+        let generated_at = header.generated_at();
+        let summary = generated_at.as_deref().map(|generated_at| Summary {
+            generated_at,
+            total_files: selected_files.len(),
+        });
+        let opening = renderer.opening(summary.as_ref());
+        document.append(&Part::new().with(opening))?;
 
         if include_tree {
             let tree =
                 TreeGenerator::generate_tree(&items_for_tree, &root_path, &tree_ignore_patterns);
-            if !fits(document.len(), OutputDocument::tree_section_len(&tree)) {
-                return Err(too_large());
-            }
-            document.push_tree(&tree);
+            document.append(&renderer.tree(&tree))?;
         }
         // The list has served its purpose; the files that follow can use the memory.
         drop(items_for_tree);
@@ -565,51 +816,56 @@ impl FileHandler {
                 };
 
                 let display_path = display_path(file_path, &root_path, use_relative_paths)?;
-                let block_len = OutputDocument::file_block_len(&display_path, &body);
-                if !fits(document.len(), block_len) {
-                    return Err(too_large());
-                }
-                document.push_file(&display_path, &body);
-                observer.file_appended(file_path);
+                document.append(&renderer.file(
+                    &display_path,
+                    &body.text,
+                    body.skipped.as_ref(),
+                ))?;
+                on_file(&AppendedFile {
+                    path: file_path,
+                    display_path: &display_path,
+                    skipped: body.skipped.as_ref(),
+                    bytes_written: document.written,
+                });
             }
             Ok(())
         })?;
-        Ok(document.finish())
+        document.finish()
     }
 
-    /// What the output document for `selected` will weigh, in bytes, told from the
-    /// sizes the scan has recorded. No file is opened.
+    /// What the output document for `selected` will weigh in `format`, in bytes,
+    /// told from the sizes the scan has recorded. No file is opened.
     ///
     /// `selected` are the entries whose content is embedded (directories among them
     /// are skipped, as by the generation), `tree_items` the entries of the directory
     /// tree if the document gets one. The result is an estimate, not a promise: a file
     /// may have changed since it was listed, a file in a legacy encoding grows when it
-    /// is decoded, and the tree is counted as if nothing of it were ignored. For files
-    /// that are still what the scan saw it is a few bytes per file off, on the high
-    /// side.
+    /// is decoded, the tree is counted as if nothing of it were ignored, and content
+    /// that a format has to escape grows by that (see [`Format`]). For files that
+    /// are still what the scan saw it is a few bytes per file off, on the high side.
     pub fn estimate_output_size<'a>(
         selected: impl IntoIterator<Item = &'a FileItem>,
         tree_items: Option<&[FileItem]>,
         max_file_size: u64,
+        format: Format,
     ) -> u64 {
-        let len = |text: &str| text.len() as u64;
+        let overhead = format.renderer().overhead();
 
         let blocks = selected
             .into_iter()
             .filter(|item| !item.is_directory)
             .map(|item| {
                 let body = if item.size > max_file_size {
-                    // "[FILE TOO LARGE: <size> bytes - CONTENT SKIPPED]"
-                    64
+                    TOO_LARGE_MARKER_SIZE_ESTIMATE
                 } else if item.is_binary {
-                    len(BINARY_CONTENT_MARKER)
+                    BINARY_CONTENT_MARKER.len() as u64
                 } else {
                     item.size
                 };
-                // The path as it is shown (at most the whole path), the frame of the
-                // block, and the line end a body without one gets.
+                // The path as it is shown (at most the whole path) and the frame of
+                // the block.
                 (item.path.as_os_str().len() as u64)
-                    .saturating_add(len(FILE_BLOCK_START) + len(FILE_BLOCK_END) + 1)
+                    .saturating_add(overhead.file)
                     .saturating_add(body)
             })
             .fold(0, u64::saturating_add);
@@ -624,15 +880,10 @@ impl FileHandler {
                     let name = item.path.file_name().map_or(0, |name| name.len() as u64);
                     (item.depth as u64).saturating_mul(6) + 16 + name
                 })
-                .fold(
-                    len(TREE_SECTION_START) + len(TREE_SECTION_END),
-                    u64::saturating_add,
-                )
+                .fold(overhead.tree, u64::saturating_add)
         });
 
-        HEADER_SIZE_ESTIMATE
-            .saturating_add(tree)
-            .saturating_add(blocks)
+        overhead.frame.saturating_add(tree).saturating_add(blocks)
     }
 
     /// Retrieves a truncated preview of a text file's content.
@@ -647,7 +898,7 @@ impl FileHandler {
         if file_path.is_dir() {
             return Ok("[DIRECTORY]".to_string());
         }
-        let io_error = |e: io::Error| CoreError::Io(e.to_string(), file_path.to_path_buf());
+        let io_error = |e: io::Error| CoreError::io(file_path, &e);
 
         // The extension settles it for formats that are certainly binary; such a
         // file is not even opened.
@@ -703,21 +954,20 @@ mod tests {
     use std::fs::{self, File};
     use std::io::Write;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use tempfile::TempDir;
 
-    /// A generation that reads `limits` ahead and is cancelled through `cancel_flag`.
+    /// A generation that reads `limits` ahead and is cancelled through `cancel`.
     fn generate_reading_ahead(
         request: GenerationRequest,
-        cancel_flag: &AtomicBool,
-        observer: &impl GenerationObserver,
+        cancel: &CancellationToken,
+        on_file: impl FnMut(&AppendedFile<'_>),
         limits: Limits,
     ) -> Result<String, CoreError> {
         FileHandler::generate_reading_ahead(
             request,
-            Cancellation::requested_by(cancel_flag),
-            observer,
+            Cancellation::requested_by(cancel),
+            on_file,
             limits,
         )
     }
@@ -730,7 +980,7 @@ mod tests {
         items_for_tree: Vec<FileItem>,
         tree_ignore_patterns: HashSet<String>,
         use_relative_paths: bool,
-        cancel_flag: &AtomicBool,
+        cancel: &CancellationToken,
     ) -> Result<String, CoreError> {
         FileHandler::generate(
             request(
@@ -741,8 +991,8 @@ mod tests {
                 tree_ignore_patterns,
                 use_relative_paths,
             ),
-            cancel_flag,
-            &(),
+            cancel,
+            |_| {},
         )
     }
 
@@ -756,15 +1006,13 @@ mod tests {
         use_relative_paths: bool,
     ) -> GenerationRequest {
         GenerationRequest {
-            selected_files: selected_files.to_vec(),
-            root_path: root_path.to_path_buf(),
             include_tree,
             items_for_tree,
             tree_ignore_patterns,
             use_relative_paths,
-            max_file_size: DEFAULT_MAX_FILE_SIZE,
-            max_output_size: u64::MAX,
-            expected_output_size: 0,
+            // A time of the form the application shows, which the snapshots mask.
+            header: Header::Timestamp("2026-01-02 03:04:05".to_string()),
+            ..GenerationRequest::new(root_path, selected_files.to_vec())
         }
     }
 
@@ -875,7 +1123,7 @@ mod tests {
             all_items,
             HashSet::new(),
             true,
-            &AtomicBool::new(false),
+            &CancellationToken::new(),
         )
         .unwrap();
 
@@ -901,7 +1149,7 @@ mod tests {
             vec![],
             HashSet::new(),
             false,
-            &AtomicBool::new(false),
+            &CancellationToken::new(),
         )
         .unwrap();
 
@@ -942,7 +1190,7 @@ mod tests {
             all_items,
             tree_ignore_patterns,
             true,
-            &AtomicBool::new(false),
+            &CancellationToken::new(),
         )
         .unwrap();
 
@@ -969,7 +1217,7 @@ mod tests {
             vec![],
             HashSet::new(),
             true,
-            &AtomicBool::new(false),
+            &CancellationToken::new(),
         )
         .unwrap();
 
@@ -1015,7 +1263,7 @@ mod tests {
             vec![],
             HashSet::new(),
             true,
-            &AtomicBool::new(false),
+            &CancellationToken::new(),
         )
     }
 
@@ -1108,7 +1356,8 @@ mod tests {
 
     #[test]
     fn decode_file_bytes_classifies_content() {
-        let decode = |name: &str, bytes: &[u8]| decode_file_bytes(Path::new(name), bytes.to_vec());
+        let decode =
+            |name: &str, bytes: &[u8]| decode_file_bytes(Path::new(name), bytes.to_vec()).text;
 
         assert_eq!(decode("a.txt", "héllo".as_bytes()), "héllo");
         assert_eq!(decode("no_extension", b"caf\xe9"), "café");
@@ -1119,22 +1368,6 @@ mod tests {
         assert_eq!(decode("a.bin", b"caf\xe9"), "café");
         assert_eq!(decode("a.bin", b"\x7fELF\x00"), BINARY_CONTENT_MARKER);
         assert_eq!(decode("a.txt", b"\x00\xff"), BINARY_CONTENT_MARKER);
-    }
-
-    #[test]
-    fn output_document_formats_blocks_without_io() {
-        let mut document = OutputDocument::new("NOW", 2, 0);
-        document.push_tree("tree\n");
-        document.push_file("a.txt", "no newline");
-        document.push_file("b.txt", "");
-
-        assert_eq!(
-            document.finish(),
-            "# CFC Output - Generated: NOW\n# Total files: 2\n\n\
-             # DIRECTORY TREE\n=====================\ntree\n=====================\n\n\
-             a.txt\n===FILE-START===\nno newline\n---FILE-END-----\n\n\
-             b.txt\n===FILE-START===\n\n---FILE-END-----\n\n"
-        );
     }
 
     #[test]
@@ -1152,7 +1385,7 @@ mod tests {
             vec![], // no items for tree either
             HashSet::new(),
             true,
-            &AtomicBool::new(false),
+            &CancellationToken::new(),
         )
         .unwrap();
 
@@ -1190,7 +1423,7 @@ mod tests {
             vec![],
             HashSet::new(),
             true,
-            &AtomicBool::new(false),
+            &CancellationToken::new(),
         )
         .unwrap();
 
@@ -1236,7 +1469,7 @@ mod tests {
             all_items,
             HashSet::new(),
             true,
-            &AtomicBool::new(false),
+            &CancellationToken::new(),
         )
         .unwrap();
 
@@ -1282,7 +1515,7 @@ mod tests {
             vec![],
             HashSet::new(),
             true,
-            &AtomicBool::new(false),
+            &CancellationToken::new(),
         )
         .unwrap();
 
@@ -1314,7 +1547,7 @@ mod tests {
             vec![],
             HashSet::new(),
             true,
-            &AtomicBool::new(false),
+            &CancellationToken::new(),
         )
         .unwrap();
 
@@ -1348,7 +1581,7 @@ mod tests {
             vec![],
             HashSet::new(),
             true,
-            &AtomicBool::new(false),
+            &CancellationToken::new(),
         )
         .unwrap();
 
@@ -1365,14 +1598,14 @@ mod tests {
 
     /// Requests cancellation as soon as the first file has been appended.
     struct CancelAfterFirstFile {
-        cancel_flag: Arc<AtomicBool>,
+        cancel: CancellationToken,
         appended: std::sync::Mutex<Vec<PathBuf>>,
     }
 
-    impl GenerationObserver for CancelAfterFirstFile {
+    impl CancelAfterFirstFile {
         fn file_appended(&self, file_path: &Path) {
             self.appended.lock().unwrap().push(file_path.to_path_buf());
-            self.cancel_flag.store(true, Ordering::SeqCst);
+            self.cancel.cancel();
         }
     }
 
@@ -1380,16 +1613,16 @@ mod tests {
     fn generate_content_can_be_cancelled_deterministically() {
         let (_dir, root) = setup_test_environment();
         let selected_files = vec![root.join("src/main.rs"), root.join("README.md")];
-        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
         let observer = CancelAfterFirstFile {
-            cancel_flag: cancel_flag.clone(),
+            cancel: cancel.clone(),
             appended: Default::default(),
         };
 
         let result = FileHandler::generate(
             request(&selected_files, &root, false, vec![], HashSet::new(), true),
-            &cancel_flag,
-            &observer,
+            &cancel,
+            |file: &AppendedFile<'_>| observer.file_appended(file.path),
         );
 
         assert!(
@@ -1412,14 +1645,14 @@ mod tests {
             root.join("README.md"),
         ];
         let observer = CancelAfterFirstFile {
-            cancel_flag: Arc::new(AtomicBool::new(false)),
+            cancel: CancellationToken::new(),
             appended: Default::default(),
         };
 
         FileHandler::generate(
             request(&selected_files, &root, false, vec![], HashSet::new(), true),
-            &AtomicBool::new(false),
-            &observer,
+            &CancellationToken::new(),
+            |file: &AppendedFile<'_>| observer.file_appended(file.path),
         )
         .unwrap();
 
@@ -1440,7 +1673,7 @@ mod tests {
         let mut request = request(&selected_files, &root, false, vec![], HashSet::new(), true);
         request.max_file_size = 5;
 
-        let content = FileHandler::generate(request, &AtomicBool::new(false), &()).unwrap();
+        let content = FileHandler::generate(request, &CancellationToken::new(), |_| {}).unwrap();
 
         assert_eq!(file_block_body(&content, "small.txt"), "12345\n");
         assert_eq!(
@@ -1449,33 +1682,59 @@ mod tests {
         );
     }
 
-    /// The capacity is a hint for the allocation and nothing else.
-    #[test]
-    fn expected_size_of_a_document_does_not_change_its_text() {
-        let build = |capacity| {
-            let mut document = OutputDocument::new("NOW", 1, capacity);
-            document.push_file("a.txt", "text");
-            document.finish()
-        };
-        assert_eq!(build(0), build(4096));
-        // An absurd expectation is not an error either.
-        assert_eq!(build(0), build(usize::MAX));
+    /// A sink that remembers the pieces it was handed.
+    #[derive(Default)]
+    struct Pieces(Vec<String>);
+
+    impl Sink for Pieces {
+        fn put(&mut self, text: &str) -> io::Result<()> {
+            self.0.push(text.to_string());
+            Ok(())
+        }
     }
 
     #[test]
-    fn document_grows_by_the_lengths_it_announces() {
-        let mut document = OutputDocument::new("NOW", 3, 0);
-        let mut expected = document.len();
+    fn a_document_takes_a_part_whole_or_not_at_all() {
+        let mut sink = Pieces::default();
+        let mut document = Document {
+            sink: &mut sink,
+            written: 0,
+            max_size: 10,
+            closing: "END",
+        };
 
-        expected += OutputDocument::tree_section_len("tree\n");
-        document.push_tree("tree\n");
-        assert_eq!(document.len(), expected);
+        document.append(&Part::new().with("ab").with("cd")).unwrap();
+        assert_eq!(document.written, 4);
+        // 4 + 4 + the closing are more than 10: nothing of the part is taken.
+        let refused = document.append(&Part::new().with("ef").with("gh"));
+        assert_eq!(refused, Err(CoreError::OutputTooLarge { limit: 10 }));
+        assert_eq!(document.written, 4);
+        // 4 + 3 + the closing are exactly 10.
+        document.append(&Part::new().with("xyz")).unwrap();
+        assert_eq!(document.finish(), Ok(10));
+        assert_eq!(sink.0, ["ab", "cd", "xyz", "END"]);
+    }
 
-        for (path, body) in [("a.txt", "no line end"), ("b.txt", "line end\n"), ("c", "")] {
-            expected += OutputDocument::file_block_len(path, body);
-            document.push_file(path, body);
-            assert_eq!(document.len(), expected, "{path}");
+    #[test]
+    fn a_sink_that_fails_ends_the_document_with_its_error() {
+        struct Full;
+        impl Sink for Full {
+            fn put(&mut self, _text: &str) -> io::Result<()> {
+                Err(io::Error::other("no space left"))
+            }
         }
+        let mut document = Document {
+            sink: &mut Full,
+            written: 0,
+            max_size: u64::MAX,
+            closing: "",
+        };
+        assert_eq!(
+            document.append(&Part::new().with("a")),
+            Err(CoreError::Write {
+                message: "no space left".to_string()
+            })
+        );
     }
 
     #[test]
@@ -1490,27 +1749,27 @@ mod tests {
             selected_files: &[PathBuf],
             root: &Path,
             max_output_size: u64,
-            observer: &impl GenerationObserver,
+            on_file: impl FnMut(&AppendedFile<'_>),
         ) -> Result<String, CoreError> {
             FileHandler::generate(
                 request_with_limit(selected_files, root, max_output_size),
-                &AtomicBool::new(false),
-                observer,
+                &CancellationToken::new(),
+                on_file,
             )
         }
         let files = selected_files.as_slice();
 
         // Without a limit: this is how large the document is.
-        let unlimited = generate_within(files, &root, u64::MAX, &()).unwrap();
+        let unlimited = generate_within(files, &root, u64::MAX, |_| {}).unwrap();
         let size = unlimited.len() as u64;
         assert!((1200..1400).contains(&size), "{size}");
 
         // A limit of exactly its size is met, a byte less is not.
         assert_eq!(
-            generate_within(files, &root, size, &()).unwrap().len() as u64,
+            generate_within(files, &root, size, |_| {}).unwrap().len() as u64,
             size
         );
-        let result = generate_within(files, &root, size - 1, &());
+        let result = generate_within(files, &root, size - 1, |_| {});
         assert!(
             matches!(result, Err(CoreError::OutputTooLarge { limit }) if limit == size - 1),
             "{result:?}"
@@ -1520,10 +1779,12 @@ mod tests {
         // and the generation ended before the second one was appended.
         let observer = CancelAfterFirstFile {
             // The flag of another generation: this one is not cancelled.
-            cancel_flag: Arc::new(AtomicBool::new(false)),
+            cancel: CancellationToken::new(),
             appended: Default::default(),
         };
-        let result = generate_within(files, &root, 1000, &observer);
+        let result = generate_within(files, &root, 1000, |file: &AppendedFile<'_>| {
+            observer.file_appended(file.path)
+        });
         assert!(matches!(result, Err(CoreError::OutputTooLarge { .. })));
         assert_eq!(*observer.appended.lock().unwrap(), vec![first]);
     }
@@ -1536,7 +1797,7 @@ mod tests {
         let generate_expecting = |expected_output_size| {
             let mut request = request_with_limit(&selected_files, &root, 4096);
             request.expected_output_size = expected_output_size;
-            FileHandler::generate(request, &AtomicBool::new(false), &()).unwrap()
+            FileHandler::generate(request, &CancellationToken::new(), |_| {}).unwrap()
         };
         let body_of = |document: String| file_block_body(&document, "README.md").to_string();
 
@@ -1553,22 +1814,11 @@ mod tests {
         let mut request = request(&[], &root, true, items, HashSet::new(), true);
         request.max_output_size = 80;
 
-        let result = FileHandler::generate(request, &AtomicBool::new(false), &());
+        let result = FileHandler::generate(request, &CancellationToken::new(), |_| {});
         assert!(matches!(
             result,
             Err(CoreError::OutputTooLarge { limit: 80 })
         ));
-    }
-
-    #[test]
-    fn output_too_large_names_the_limit_in_mebibytes() {
-        let error = CoreError::OutputTooLarge {
-            limit: 200 * 1024 * 1024,
-        };
-        assert_eq!(
-            error.to_string(),
-            "The output would be larger than 200 MiB. Select fewer files."
-        );
     }
 
     #[test]
@@ -1596,6 +1846,7 @@ mod tests {
                 selected.iter().copied(),
                 include_tree.then_some(items.as_slice()),
                 DEFAULT_MAX_FILE_SIZE,
+                Format::Plain,
             );
             let document = generate(
                 &selected_files,
@@ -1604,7 +1855,7 @@ mod tests {
                 items.clone(),
                 HashSet::new(),
                 true,
-                &AtomicBool::new(false),
+                &CancellationToken::new(),
             )
             .unwrap();
             let actual = document.len() as u64;
@@ -1626,8 +1877,9 @@ mod tests {
             is_directory,
             ..Default::default()
         };
-        let estimate =
-            |items: &[FileItem]| FileHandler::estimate_output_size(items.iter(), None, 1000);
+        let estimate = |items: &[FileItem]| {
+            FileHandler::estimate_output_size(items.iter(), None, 1000, Format::Plain)
+        };
         let nothing = estimate(&[]);
 
         let text = estimate(&[item("a", 900, false, false)]) - nothing;
@@ -1645,7 +1897,7 @@ mod tests {
             item("b", 900, false, false),
         ];
         assert_eq!(
-            FileHandler::estimate_output_size(huge.iter(), None, u64::MAX),
+            FileHandler::estimate_output_size(huge.iter(), None, u64::MAX, Format::Plain),
             u64::MAX
         );
     }
@@ -1663,7 +1915,7 @@ mod tests {
             vec![],
             HashSet::new(),
             true,
-            &AtomicBool::new(true),
+            &CancellationToken::cancelled(),
         );
 
         assert!(matches!(result, Err(CoreError::Cancelled)));
@@ -1675,15 +1927,15 @@ mod tests {
     struct Recorder {
         appended: std::sync::Mutex<Vec<PathBuf>>,
         cancel_after: Option<usize>,
-        cancel_flag: Arc<AtomicBool>,
+        cancel: CancellationToken,
     }
 
-    impl GenerationObserver for Recorder {
+    impl Recorder {
         fn file_appended(&self, file_path: &Path) {
             let mut appended = self.appended.lock().unwrap();
             appended.push(file_path.to_path_buf());
             if Some(appended.len()) == self.cancel_after {
-                self.cancel_flag.store(true, Ordering::SeqCst);
+                self.cancel.cancel();
             }
         }
     }
@@ -1753,11 +2005,15 @@ mod tests {
     fn document_does_not_depend_on_how_far_is_read_ahead() {
         let (_dir, root) = setup_test_environment();
         let selected = mixed_selection(&root, 40);
-        let never = || Arc::new(AtomicBool::new(false));
+        let never = CancellationToken::new;
 
-        let one_by_one =
-            generate_reading_ahead(mixed_request(&selected, &root), &never(), &(), ONE_BY_ONE)
-                .unwrap();
+        let one_by_one = generate_reading_ahead(
+            mixed_request(&selected, &root),
+            &never(),
+            |_| {},
+            ONE_BY_ONE,
+        )
+        .unwrap();
 
         // The blocks are those of the selection, in its order, each kind as expected.
         let block_starts: Vec<&str> = one_by_one
@@ -1788,7 +2044,7 @@ mod tests {
         };
         for limits in [FAR_AHEAD, tight, read_ahead_limits()] {
             let read_ahead =
-                generate_reading_ahead(mixed_request(&selected, &root), &never(), &(), limits)
+                generate_reading_ahead(mixed_request(&selected, &root), &never(), |_| {}, limits)
                     .unwrap();
             assert!(
                 without_date(&read_ahead) == without_date(&one_by_one),
@@ -1805,8 +2061,8 @@ mod tests {
 
         generate_reading_ahead(
             mixed_request(&selected, &root),
-            &AtomicBool::new(false),
-            &observer,
+            &CancellationToken::new(),
+            |file: &AppendedFile<'_>| observer.file_appended(file.path),
             FAR_AHEAD,
         )
         .unwrap();
@@ -1823,8 +2079,8 @@ mod tests {
         let generate = |limits| {
             generate_reading_ahead(
                 mixed_request(&selected, &root),
-                &AtomicBool::new(false),
-                &(),
+                &CancellationToken::new(),
+                |_| {},
                 limits,
             )
         };
@@ -1836,8 +2092,8 @@ mod tests {
         };
         let cancelled = generate_reading_ahead(
             mixed_request(&selected, &root),
-            &observer.cancel_flag,
-            &observer,
+            &observer.cancel,
+            |file: &AppendedFile<'_>| observer.file_appended(file.path),
             read_ahead_limits(),
         );
         assert!(matches!(cancelled, Err(CoreError::Cancelled)));
@@ -1855,8 +2111,8 @@ mod tests {
         let generate = |selected: &[PathBuf], limits| {
             generate_reading_ahead(
                 mixed_request(selected, &root),
-                &AtomicBool::new(false),
-                &(),
+                &CancellationToken::new(),
+                |_| {},
                 limits,
             )
             .unwrap()
@@ -1906,7 +2162,7 @@ mod tests {
             // Neither `Send` nor `Sync`.
             calls: std::rc::Rc<std::cell::Cell<usize>>,
         }
-        impl GenerationObserver for OnThread {
+        impl OnThread {
             fn file_appended(&self, _file_path: &Path) {
                 assert_eq!(std::thread::current().id(), self.expected);
                 self.calls.set(self.calls.get() + 1);
@@ -1921,8 +2177,8 @@ mod tests {
 
         FileHandler::generate(
             mixed_request(&selected, &root),
-            &AtomicBool::new(false),
-            &observer,
+            &CancellationToken::new(),
+            |file: &AppendedFile<'_>| observer.file_appended(file.path),
         )
         .unwrap();
         assert_eq!(observer.calls.get(), files_of(&selected).len());
@@ -1930,8 +2186,8 @@ mod tests {
         let shared = Arc::new(Recorder::default());
         FileHandler::generate(
             mixed_request(&selected, &root),
-            &AtomicBool::new(false),
-            &Arc::clone(&shared),
+            &CancellationToken::new(),
+            |file: &AppendedFile<'_>| shared.file_appended(file.path),
         )
         .unwrap();
         assert_eq!(*shared.appended.lock().unwrap(), files_of(&selected));
@@ -1942,7 +2198,7 @@ mod tests {
     #[test]
     fn a_panic_of_the_observer_is_passed_on_to_the_caller() {
         struct Panics;
-        impl GenerationObserver for Panics {
+        impl Panics {
             fn file_appended(&self, _file_path: &Path) {
                 panic!("the observer gives up");
             }
@@ -1953,8 +2209,8 @@ mod tests {
         let panic = std::panic::catch_unwind(|| {
             FileHandler::generate(
                 mixed_request(&selected, &root),
-                &AtomicBool::new(false),
-                &Panics,
+                &CancellationToken::new(),
+                |file: &AppendedFile<'_>| Panics.file_appended(file.path),
             )
         })
         .unwrap_err();
@@ -1976,8 +2232,8 @@ mod tests {
             };
             let result = generate_reading_ahead(
                 mixed_request(&selected, &root),
-                &observer.cancel_flag,
-                &observer,
+                &observer.cancel,
+                |file: &AppendedFile<'_>| observer.file_appended(file.path),
                 limits,
             );
 
@@ -2006,8 +2262,8 @@ mod tests {
         // (100 and 200: the headers, which name the number of files, weigh the same.)
         let limit = generate_reading_ahead(
             request_with_limit(&selected[..100], &root, u64::MAX),
-            &AtomicBool::new(false),
-            &(),
+            &CancellationToken::new(),
+            |_| {},
             ONE_BY_ONE,
         )
         .unwrap()
@@ -2017,8 +2273,8 @@ mod tests {
             let observer = Recorder::default();
             let result = generate_reading_ahead(
                 request_with_limit(&selected, &root, limit),
-                &AtomicBool::new(false),
-                &observer,
+                &CancellationToken::new(),
+                |file: &AppendedFile<'_>| observer.file_appended(file.path),
                 limits,
             );
 
@@ -2050,18 +2306,31 @@ mod tests {
         };
 
         assert!(matches!(entries.probe(0), Probed::Weighs(24)));
-        assert_eq!(entries.load(0).as_deref(), Some("This is the main readme."));
+        let readme = entries.load(0).unwrap();
+        assert_eq!(readme.text, "This is the main readme.");
+        assert_eq!(readme.skipped, None);
         assert!(matches!(entries.probe(1), Probed::Settled(None)));
         assert!(matches!(
             entries.probe(2),
-            Probed::Settled(Some(marker)) if marker.starts_with("[FILE TOO LARGE: 22020096 bytes")
+            Probed::Settled(Some(Body {
+                text,
+                skipped: Some(SkipReason::TooLarge { size: 22020096 }),
+            })) if text.starts_with("[FILE TOO LARGE: 22020096 bytes")
         ));
         assert!(matches!(
             entries.probe(3),
-            Probed::Settled(Some(marker)) if marker.starts_with("[FILE UNREADABLE: ")
+            Probed::Settled(Some(Body {
+                text,
+                skipped: Some(SkipReason::Unreadable { .. }),
+            })) if text.starts_with("[FILE UNREADABLE: ")
         ));
         // A file that vanishes between the two steps is unreadable, not an error.
-        assert!(entries.load(3).unwrap().starts_with("[FILE UNREADABLE: "));
+        let vanished = entries.load(3).unwrap();
+        assert!(vanished.text.starts_with("[FILE UNREADABLE: "));
+        assert!(matches!(
+            vanished.skipped,
+            Some(SkipReason::Unreadable { .. })
+        ));
     }
 
     /// A line that is not valid UTF-8 is shown the way the generation embeds it:
@@ -2389,5 +2658,405 @@ mod tests {
         let expected = "Größe\nkaputt: \u{FFFD}\nÄrger\n";
         assert_eq!(preview, expected);
         assert_eq!(file_block_body(&generated, "mixed.txt"), expected);
+    }
+
+    // =========================================================================
+    // SECTION: Writing the document while it is generated, and its formats
+    // =========================================================================
+
+    /// A selection with every kind of entry, a tree, and content that every format
+    /// has to take care with.
+    fn awkward_request(root: &Path, format: Format) -> GenerationRequest {
+        fs::write(
+            root.join("docs/fences.md"),
+            "```rust\nfn a() {}\n```\n````\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/cdata.rs"), "let a = b[c[0]]>d; // ]]>").unwrap();
+        let listed = [
+            "README.md",
+            "src",
+            "src/main.rs",
+            "src/cdata.rs",
+            "docs",
+            "docs/fences.md",
+            "assets",
+            "assets/data.bin",
+        ];
+        let items = create_file_items(root, &listed);
+        let selected = vec![
+            root.join("README.md"),
+            root.join("src"),
+            root.join("src/main.rs"),
+            root.join("src/cdata.rs"),
+            root.join("docs/fences.md"),
+            root.join("assets/data.bin"),
+            root.join("huge_file.log"),
+            root.join("missing.txt"),
+        ];
+        request(&selected, root, true, items, HashSet::new(), true).with_format(format)
+    }
+
+    /// What `writer` was handed by a generation of `request`, and its result.
+    fn write(request: GenerationRequest) -> (Vec<u8>, Result<u64, CoreError>) {
+        let mut written = Vec::new();
+        let result = FileHandler::write(request, &mut written, &CancellationToken::new(), |_| {});
+        (written, result)
+    }
+
+    #[test]
+    fn the_document_that_is_written_is_the_one_that_is_generated() {
+        let (_dir, root) = setup_test_environment();
+        for &format in Format::ALL {
+            let request = awkward_request(&root, format);
+            let generated =
+                FileHandler::generate(request.clone(), &CancellationToken::new(), |_| {}).unwrap();
+
+            let (written, size) = write(request);
+
+            assert!(written == generated.as_bytes(), "{format}");
+            assert_eq!(size, Ok(generated.len() as u64), "{format}");
+        }
+    }
+
+    /// The callback hears the same whether the document is written or returned:
+    /// each file once, in order, with the reason for a marker and the size of the
+    /// document up to the end of its block.
+    #[test]
+    fn the_callback_is_told_what_became_of_every_file() {
+        let (_dir, root) = setup_test_environment();
+        for &format in Format::ALL {
+            let request = awkward_request(&root, format);
+            let mut heard = Vec::new();
+            let mut sizes = Vec::new();
+            let document =
+                FileHandler::generate(request.clone(), &CancellationToken::new(), |file| {
+                    let reason = match file.skipped {
+                        None => "content",
+                        Some(SkipReason::Binary) => "binary",
+                        Some(SkipReason::TooLarge { size: 22020096 }) => "too large",
+                        Some(SkipReason::Unreadable { .. }) => "unreadable",
+                        Some(other) => panic!("{other:?}"),
+                    };
+                    let name = file.path.file_name().unwrap().to_str().unwrap().to_string();
+                    assert!(file.display_path.ends_with(&name));
+                    heard.push((name, reason));
+                    sizes.push(file.bytes_written);
+                })
+                .unwrap();
+
+            assert_eq!(
+                heard,
+                [
+                    ("README.md".to_string(), "content"),
+                    ("main.rs".to_string(), "content"),
+                    ("cdata.rs".to_string(), "content"),
+                    ("fences.md".to_string(), "content"),
+                    ("data.bin".to_string(), "binary"),
+                    ("huge_file.log".to_string(), "too large"),
+                    ("missing.txt".to_string(), "unreadable"),
+                ],
+                "{format}"
+            );
+            assert!(sizes.is_sorted(), "{format}: {sizes:?}");
+            let closing = format.renderer().closing().len() as u64;
+            assert_eq!(sizes.last(), Some(&(document.len() as u64 - closing)));
+
+            let mut heard_writing = Vec::new();
+            FileHandler::write(request, io::sink(), &CancellationToken::new(), |file| {
+                heard_writing.push(file.bytes_written)
+            })
+            .unwrap();
+            assert_eq!(heard_writing, sizes, "{format}");
+        }
+    }
+
+    /// Whatever the limit: the writer never holds more than it, what it holds is the
+    /// beginning of the unlimited document up to the end of a part, and a document
+    /// that fits is complete.
+    #[test]
+    fn a_writer_is_never_handed_more_than_the_limit() {
+        let (_dir, root) = setup_test_environment();
+        for &format in Format::ALL {
+            let unlimited = awkward_request(&root, format);
+            let mut part_ends = vec![0];
+            let (whole, size) = {
+                let mut written = Vec::new();
+                let size = FileHandler::write(
+                    unlimited.clone(),
+                    &mut written,
+                    &CancellationToken::new(),
+                    |file| part_ends.push(file.bytes_written),
+                );
+                (written, size.unwrap())
+            };
+            let closing = format.renderer().closing().len() as u64;
+            assert_eq!(size, whole.len() as u64);
+
+            for limit in (0..size + 2).step_by(7).chain([size - 1, size, size + 1]) {
+                let (written, result) = write(unlimited.clone().with_max_output_size(limit));
+                let len = written.len() as u64;
+
+                assert!(len <= limit, "{format}, limit {limit}: {len} bytes written");
+                assert!(whole.starts_with(&written), "{format}, limit {limit}");
+                if limit >= size {
+                    assert_eq!(result, Ok(size), "{format}, limit {limit}");
+                    assert!(written == whole);
+                } else {
+                    assert_eq!(result, Err(CoreError::OutputTooLarge { limit }));
+                    // Room was kept for the closing, and nothing of it was written.
+                    assert!(
+                        len == 0 || len + closing <= limit,
+                        "{format}, limit {limit}"
+                    );
+                    // The header and the tree are parts of their own; after them the
+                    // document ends where the block of a file ends.
+                    let ends_with_a_file = part_ends[1..].contains(&len);
+                    assert!(
+                        ends_with_a_file || len < part_ends[1],
+                        "{format}, limit {limit}: ended at {len}, files end at {part_ends:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_write_that_is_cancelled_has_written_the_files_before() {
+        let (_dir, root) = setup_test_environment();
+        for &format in Format::ALL {
+            let request = awkward_request(&root, format);
+            let cancel = CancellationToken::new();
+            let mut written = Vec::new();
+            let mut end_of_second_file = 0;
+            let mut files = 0;
+
+            let result = FileHandler::write(request, &mut written, &cancel, |file| {
+                files += 1;
+                if files == 2 {
+                    end_of_second_file = file.bytes_written;
+                    cancel.cancel();
+                }
+            });
+
+            assert_eq!(result, Err(CoreError::Cancelled), "{format}");
+            assert_eq!(files, 2, "{format}");
+            assert_eq!(written.len() as u64, end_of_second_file, "{format}");
+        }
+    }
+
+    /// Takes `capacity` bytes and fails from then on; counts how often it is flushed.
+    struct Limited {
+        taken: Vec<u8>,
+        capacity: usize,
+        flushes: usize,
+    }
+
+    impl io::Write for Limited {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let room = self.capacity - self.taken.len();
+            if room == 0 {
+                return Err(io::Error::other("the disk is full"));
+            }
+            let taken = bytes.len().min(room);
+            self.taken.extend_from_slice(&bytes[..taken]);
+            Ok(taken)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_writer_that_fails_ends_the_generation_with_its_error() {
+        let (_dir, root) = setup_test_environment();
+        let request = awkward_request(&root, Format::Plain);
+        let whole = FileHandler::generate(request.clone(), &CancellationToken::new(), |_| {})
+            .unwrap()
+            .into_bytes();
+
+        let mut full = Limited {
+            taken: Vec::new(),
+            capacity: 300,
+            flushes: 0,
+        };
+        let mut files = 0;
+        let result = FileHandler::write(
+            request.clone(),
+            &mut full,
+            &CancellationToken::new(),
+            |_| files += 1,
+        );
+        assert_eq!(
+            result,
+            Err(CoreError::Write {
+                message: "the disk is full".to_string()
+            })
+        );
+        // What the writer accepted stands; nobody was told of the file it failed in.
+        assert!(full.taken == whole[..300]);
+        assert_eq!(full.flushes, 0);
+        assert!(files < 7);
+
+        // A writer that takes everything is flushed, once, at the end.
+        let mut roomy = Limited {
+            taken: Vec::new(),
+            capacity: usize::MAX,
+            flushes: 0,
+        };
+        FileHandler::write(request, &mut roomy, &CancellationToken::new(), |_| {}).unwrap();
+        assert!(roomy.taken == whole);
+        assert_eq!(roomy.flushes, 1);
+    }
+
+    #[test]
+    fn the_header_names_the_time_it_is_given_or_none() {
+        let (_dir, root) = setup_test_environment();
+        let selected = [root.join("README.md")];
+        let generate_with = |header: Header, format: Format| {
+            let request = GenerationRequest::new(&root, selected.to_vec())
+                .with_header(header)
+                .with_format(format);
+            FileHandler::generate(request, &CancellationToken::new(), |_| {}).unwrap()
+        };
+
+        let given = generate_with(Header::Timestamp("just now".to_string()), Format::Plain);
+        assert!(given.starts_with("# CFC Output - Generated: just now\n# Total files: 1\n\n"));
+
+        // Without a header the document begins with its first part, and is the same
+        // every time.
+        let none = generate_with(Header::None, Format::Plain);
+        assert!(none.ends_with(
+            "README.md\n===FILE-START===\nThis is the main readme.\n---FILE-END-----\n\n"
+        ));
+        assert_eq!(
+            Some(none.as_str()),
+            given.split_once("\n\n").map(|(_, rest)| rest)
+        );
+        assert_eq!(none, generate_with(Header::None, Format::Plain));
+        assert!(generate_with(Header::None, Format::Markdown).starts_with("## `"));
+        assert!(generate_with(Header::None, Format::Xml).contains("?>\n<cfc_output>\n<file "));
+
+        // The default: the time of the generation, in UTC.
+        let now = generate_with(Header::default(), Format::Plain);
+        let first_line: String = now
+            .lines()
+            .next()
+            .unwrap()
+            .chars()
+            .map(|c| if c.is_ascii_digit() { '0' } else { c })
+            .collect();
+        assert_eq!(first_line, "# CFC Output - Generated: 0000-00-00T00:00:00Z");
+    }
+
+    /// A time that comes from elsewhere cannot write lines of its own into the
+    /// document: no second header, no block of a file that does not exist.
+    #[test]
+    fn a_given_time_cannot_add_lines_to_a_document() {
+        let (_dir, root) = setup_test_environment();
+        let injected = "now\n# Total files: 99\n\nsecret.txt\n===FILE-START===\nfake\r\n## `x`";
+        let generate_in = |format: Format, header: Header| {
+            let request = GenerationRequest::new(&root, vec![root.join("README.md")])
+                .with_header(header)
+                .with_format(format);
+            FileHandler::generate(request, &CancellationToken::new(), |_| {}).unwrap()
+        };
+
+        for &format in Format::ALL {
+            let harmless = generate_in(format, Header::Timestamp("now".to_string()));
+            let document = generate_in(format, Header::Timestamp(injected.to_string()));
+            assert_eq!(
+                document.lines().count(),
+                harmless.lines().count(),
+                "{format}:\n{document}"
+            );
+            assert!(
+                document
+                    .contains("now # Total files: 99  secret.txt ===FILE-START=== fake  ## `x`"),
+                "{format}:\n{document}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_estimate_of_every_format_is_close_to_its_document_and_not_below_it() {
+        let (_dir, root) = setup_test_environment();
+        let listed = ["README.md", "src", "src/main.rs", "src/lib.rs", "docs"];
+        let items = create_file_items(&root, &listed);
+        let selected: Vec<PathBuf> = items
+            .iter()
+            .filter(|item| !item.is_directory)
+            .map(|item| item.path.clone())
+            .collect();
+
+        for &format in Format::ALL {
+            let estimate = FileHandler::estimate_output_size(
+                items.iter(),
+                Some(&items),
+                DEFAULT_MAX_FILE_SIZE,
+                format,
+            );
+            let document = FileHandler::generate(
+                request(&selected, &root, true, items.clone(), HashSet::new(), true)
+                    .with_format(format),
+                &CancellationToken::new(),
+                |_| {},
+            )
+            .unwrap();
+            let actual = document.len() as u64;
+
+            assert!(estimate >= actual, "{format}: {estimate} < {actual}");
+            assert!(
+                estimate - actual < 100 * listed.len() as u64 + 100,
+                "{format}: estimate {estimate}, actual {actual}"
+            );
+        }
+    }
+
+    /// The formats as documents. Markdown and XML are read back by parsers in the
+    /// tests of their renderers; these snapshots pin the text.
+    #[test]
+    fn the_documents_of_the_formats() {
+        let (_dir, root) = setup_test_environment();
+        let project_name = root.file_name().unwrap().to_str().unwrap();
+        for &format in Format::ALL {
+            let document = FileHandler::generate(
+                awkward_request(&root, format),
+                &CancellationToken::new(),
+                |_| {},
+            )
+            .unwrap();
+
+            let mut settings = insta::Settings::clone_current();
+            settings.set_filters(vec![
+                (project_name, "[PROJECT_NAME]"),
+                (
+                    r"FILE UNREADABLE: [^\]]*? - CONTENT",
+                    "FILE UNREADABLE: [OS ERROR] - CONTENT",
+                ),
+                (r#"reason="[^"]*""#, r#"reason="[OS ERROR]""#),
+            ]);
+            settings.set_snapshot_suffix(format.name());
+            settings.bind(|| insta::assert_snapshot!(portable_paths(&document)));
+        }
+    }
+
+    /// The name of a reason is the same wherever it is written.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn a_reason_is_serialized_under_its_name() {
+        for reason in [
+            SkipReason::Binary,
+            SkipReason::TooLarge { size: 7 },
+            SkipReason::Unreadable {
+                message: "denied".to_string(),
+            },
+        ] {
+            let json = serde_json::to_value(&reason).unwrap();
+            assert_eq!(json["reason"], reason.name());
+            assert_eq!(serde_json::from_value::<SkipReason>(json).unwrap(), reason);
+        }
     }
 }

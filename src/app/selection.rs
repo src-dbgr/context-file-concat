@@ -406,13 +406,8 @@ pub fn selected_files_in_tree_order(
     items: &[FileItem],
     selected: &HashSet<PathBuf>,
 ) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = items
-        .iter()
-        .filter(|item| !item.is_directory && selected.contains(&item.path))
-        .map(|item| item.path.clone())
-        .collect();
-    files.sort();
-    files
+    // The order is that of every document: the core defines it.
+    cfc_core::select_files(items, |item| selected.contains(&item.path))
 }
 
 /// The selection of one subtree of the file tree: what a click on its checkbox acts on.

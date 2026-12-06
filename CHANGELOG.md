@@ -2,7 +2,28 @@
 
 ## [Unreleased]
 
+### Added
+
+- `cfc-core` has a facade for the common case: `cfc_core::Concat::new(root)` goes from a directory to the document, with builder methods for ignore patterns and whether the ignore files are respected, patterns to include, an explicit list of files, name, extension and content filters, the tree, relative or absolute paths, the size limits, the format, the header, cancellation and progress. `run()` returns the document with a `Report` (the files in it, the files left out and why, its size), `write_to(impl io::Write)` streams it, `plan()` tells what a run would embed and how large the document would be before a file is read. The facade is a composition of the building blocks, which stay public.
+- Output formats besides the plain one: `Format::Markdown` (fenced code blocks; the fence is longer than every run of backticks in the content) and `Format::Xml` (CDATA sections; `]]>` is split, attribute values are escaped, characters XML cannot hold are replaced; a file without content is an empty element with `skipped="binary|too_large|unreadable"`). `Format::Plain` is the layout of the application, byte for byte, and the default. The application generates `Plain` as before.
+- Streaming generation: `FileHandler::write` writes the document to an `io::Write` while it is generated (Linux kernel, 1.7 GB: peak memory 1.7 GiB → 0.2 GiB). `FileHandler::generate` is the same code into a `String`. The writer is never handed more than `max_output_size`, and after a refusal or a cancellation it holds the document up to the end of a complete part.
+- Reproducible documents: `Header::Timestamp(text)` names the time of the header (kept on one line), `Header::None` leaves the header out. The default of the core is the time in UTC (`Header::Now`); the application keeps showing the local time (`Header::local_now()`).
+- `CancellationToken`, a cloneable token that cancels a scan, a generation, a content search and a token count.
+- Optional features of `cfc-core`, off by default: `serde` (the report of a run, `FileItem`, `ScanProgress`, `Format` and `SkipReason` can be serialized: the way to structured output) and `local-time` (the local time for the header, through `chrono`). Without features the core names neither Tokio, serde nor chrono among its dependencies (serde stays in the tree through the tokenizer `bpe`).
+- `IgnoreRules::try_new` refuses a pattern that is not a valid glob (`IgnoreRules::new` keeps leaving it without effect, as the application relies on). The facade checks every pattern it is given this way, and checks the files it is given by name: inside the project, not behind a linked directory, not a directory.
+- A scan names the files it left out for their size (`ScanListing::too_large`, `ScanSummary::too_large`), and can leave the ignore files out of its decision (`DirectoryScanner::with_ignore_files(false)`).
+
 ### Changed
+
+- Breaking changes to the building blocks of `cfc-core` (the application is adapted; its behaviour, its output and its speed are unchanged):
+  - Cancellation is a `&CancellationToken` (blocking) or a `CancellationToken` (async variants, `ContentSearchRequest::cancellation`, `ContentSearch::with_cancellation`) instead of an `AtomicBool`.
+  - `CoreError` is `#[non_exhaustive]` and its variants have named fields (`Io { path, message }`, `WorkerFailed { message }`, `PathStrip { message }`, `OutsideProject { path }`); `CoreError::Write`, `CoreError::InvalidPattern { pattern, message }` and `CoreError::NotAFile { path }` are new. The messages are the same, except that of `OutputTooLarge`: the core names the limit in a fitting unit ("larger than the limit of 1.5 KiB") and leaves the advice to its caller; the application words its message itself, and what its user reads is unchanged.
+  - `GenerationRequest` is `#[non_exhaustive]`: `GenerationRequest::new(root, files)` with defaults, `with_tree`, `with_format`, `with_header` and so on. `ScanListing` is `#[non_exhaustive]` as well.
+  - The `GenerationObserver` trait is gone: `FileHandler::generate` takes a closure (`FnMut(&AppendedFile)`), which is also told why a file got a marker (`SkipReason`) and how large the document is. The progress callback of a scan is an `FnMut`.
+  - `FileHandler::estimate_output_size` takes the format; `scan_in_batches` returns a `ScanSummary`.
+  - `serde` and `chrono` are optional dependencies of the core (features `serde`, `local-time`).
+- The order in which a document embeds its files (sorted by path) is defined once, in `cfc_core::select_files`, which the application and the facade both use.
+- The example `concat` of `cfc-core` is built on the facade and takes options (`--format`, `--ext`, `--grep`, `--stream`, `--no-header`, ...).
 
 - `cfc-core` no longer needs an async runtime: scan and generation are blocking functions (`DirectoryScanner::scan`, `scan_in_batches`, `FileHandler::generate`) that read ahead on threads of their own and have ended all of their work when they return. The async variants (`scan_async`, `scan_in_batches_async`, `generate_async`) are a thin layer behind the new feature `tokio`, which is off by default and which the application switches on. Output, token count and speed are unchanged.
 - `FileHandler::generate_concatenated_content_simple` is now `FileHandler::generate`; `GenerationRequest` owns its paths; a scan returns a `ScanListing` (`items`, `active_ignore_patterns`) instead of a tuple; `CoreError::Join` is now `CoreError::WorkerFailed` and no longer tied to Tokio.

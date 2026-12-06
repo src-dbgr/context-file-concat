@@ -64,6 +64,9 @@ libc = "0.2"
 # text into words with.
 tiktoken-rs = "0.12"
 fancy-regex = "0.19"
+# The parsers the Markdown and the XML output are read back with.
+pulldown-cmark = { version = "0.13", default-features = false }
+roxmltree = "0.20"
 
 [package]
 name = "context-file-concat"
@@ -82,8 +85,10 @@ publish = false
 [dependencies]
 # The core: scanning, ignore rules, search, generation, token count. It knows nothing
 # of this package (see docs/architecture.md). The application runs on Tokio, so it
-# takes the async variants of the scan and the generation along.
-cfc-core = { workspace = true, features = ["tokio"] }
+# takes the async variants of the scan and the generation along (`tokio`); it sends
+# items and progress of a scan to the UI (`serde`) and heads a document with the
+# local time (`local-time`).
+cfc-core = { workspace = true, features = ["tokio", "serde", "local-time"] }
 
 # Web-View Architecture
 wry.workspace = true

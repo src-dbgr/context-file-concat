@@ -8,7 +8,10 @@ async fn lazy_load_task_handles_scan_error() {
     let path_to_load = harness.root_path.join("lazy");
 
     // Configure scanner to fail for the shallow scan, which is what lazy_load uses
-    let scan_error = CoreError::Io("Not a directory".to_string(), path_to_load.clone());
+    let scan_error = CoreError::Io {
+        message: "Not a directory".to_string(),
+        path: path_to_load.clone(),
+    };
     *scanner.shallow_result.lock().unwrap() = Err(scan_error.clone());
 
     let token = harness.state.lock().begin_lazy_load();
@@ -158,20 +161,20 @@ async fn lazy_load_scanner_is_cancelled_when_file_list_is_replaced() {
 
     let token = state.begin_lazy_load();
     let scanner = lazy_load_scanner(state.config(), &token);
-    assert!(!scanner.cancel_flag.load(Ordering::SeqCst));
+    assert!(!scanner.cancellation.is_cancelled());
     let scan = state.begin_scan();
     assert!(
-        scanner.cancel_flag.load(Ordering::SeqCst),
+        scanner.cancellation.is_cancelled(),
         "A new scan must stop the lazy load"
     );
     state.finish_scan(&scan);
 
     let token = state.begin_lazy_load();
     let scanner = lazy_load_scanner(state.config(), &token);
-    assert!(!scanner.cancel_flag.load(Ordering::SeqCst));
+    assert!(!scanner.cancellation.is_cancelled());
     state.reset_directory_state();
     assert!(
-        scanner.cancel_flag.load(Ordering::SeqCst),
+        scanner.cancellation.is_cancelled(),
         "A directory reset must stop the lazy load"
     );
 }

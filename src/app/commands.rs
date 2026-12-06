@@ -915,13 +915,13 @@ pub fn generate_preview<P: EventProxy>(proxy: P, state: SharedState) {
     }
 
     let real_generator = tasks::RealContentGenerator {
-        cancel_flag: token.cancel_flag(),
+        cancellation: token.cancellation(),
         max_file_size: state_guard.config().max_file_size_bytes(),
         max_output_size: tasks::MAX_OUTPUT_SIZE,
         expected_output_size: plan.estimated_size,
     };
     let real_tokenizer = tasks::RealTokenizer {
-        cancel_flag: token.cancel_flag(),
+        cancellation: token.cancellation(),
     };
 
     // Spawn the actual generation logic as a separate, managed task.
