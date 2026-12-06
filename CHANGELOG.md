@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-06
+
+### Highlights
+
+- **`.git` is never part of a document any more.** A default run of `cfc`, of the MCP server and of the facade on a repository embedded the content of `.git`, including `.git/config`, which can hold credentials in the address of a remote. VCS metadata (`.git`, `.hg`, `.svn`, `.jj`) is now never listed; the MCP server also refuses to read it when a model names it, and refuses a root inside it.
+- **A project below the root of its repository is scanned the way git sees it**: the ignore files of its parent directories apply up to the repository root, so `.env` or `*.pem` ignored in `repo/.gitignore` no longer reach a document of `repo/backend`.
+- **Directories where files are named, and a tree of the selection**: `--file` and `--files-from` (and the MCP `files`) take folders, and `--tree selection` shows only what is embedded. A run of named entries scans only what is named: one file of the Linux kernel takes 14 ms instead of 1.2 s.
+- Built for editor integrations: `cfc version --json` announces `directories_in_files`, `tree_selection` and `ignore_files_above`. Documents are those of 0.6.0 byte for byte apart from the VCS metadata, the parent ignore files and escaped control characters in tree names.
+
 ### Security
 
 - **The content of `.git` is no longer scanned and embedded.** A scan listed `.git` like any other directory unless an ignore file named it, so a default run of `cfc`, of the MCP server (`plan`, `concat`) and of the facade (`Concat`) on a repository embedded its `.git/config` (which names the remotes, with the credentials somebody wrote into their addresses), its hooks and its `info/exclude`, and showed them in the tree. No scan lists what a version control system keeps for itself any more: `.git` (the directory, or the file a worktree or a submodule has in its place), `.hg`, `.svn` and `.jj`, at any depth, and what lies below them. This is decided in the core (`DirectoryScanner`), for every front end, and it is no ignore rule: it holds with `--no-ignore-files` (`use_ignore_files: false`, `Concat::ignore_files(false)`) as well, and no pattern takes such an entry back. A symbolic link that a scan finds and that leads into such a directory (`notes.txt -> .git/config`, which a cloned repository can bring along) is the same content under another name: no scan lists it either, in any mode, and the result names it (`skipped.reason` `vcs_metadata`, `ScanListing::links_into_vcs_metadata`). What is in there is embedded only if somebody names it, the file or a link to it (`cfc . --file .git/config`), like any file a scan does not list; the MCP server does not read it even then (next entry). **The default output changes** for a project that has such a directory and no ignore rule for it: the entries are gone from the tree and from the files. Beyond that the documents of this version are those of 0.6.0, byte for byte, where no ignore file above the root applies (measured on VS Code and the Linux kernel, in all three formats), with one exception that follows from the same rule: a symbolic link into such a directory that a scan finds was embedded and listed in the tree, and is now left out and reported. The application is unchanged as long as its ignore pattern `.git` (a default) is in place; with the pattern removed it does not show the directory any more either.
@@ -295,7 +304,8 @@
 - Professional release pipeline with automated builds
 - Platform-specific icons (ICO, ICNS, PNG)
 
-[Unreleased]: https://github.com/src-dbgr/context-file-concat/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/src-dbgr/context-file-concat/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/src-dbgr/context-file-concat/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/src-dbgr/context-file-concat/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/src-dbgr/context-file-concat/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/src-dbgr/context-file-concat/compare/v0.3.1...v0.4.0
