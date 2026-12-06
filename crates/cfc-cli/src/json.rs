@@ -14,7 +14,7 @@
 //! gives them ([`Format::name`], [`SkipReason::name`]).
 
 use crate::error::CliError;
-use cfc_core::{Format, ReportedFile, SkipReason};
+use cfc_core::{ConcatPlan, Format, Report, ReportedFile, SkipReason};
 use serde::Serialize;
 use std::path::{Component, Path};
 
@@ -52,13 +52,62 @@ pub struct ConcatOutput<'a> {
     pub document: Option<&'a str>,
 }
 
+impl<'a> ConcatOutput<'a> {
+    /// What there is to say about a run that ended with `report`, and with `tokens`
+    /// if they were counted: its document went nowhere a reader of the JSON could
+    /// look, and there is nothing to warn about, unless the methods below say so.
+    pub fn new(report: &Report, tokens: Option<usize>) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            command: "concat",
+            root: shown_path(&report.root),
+            format: format_name(report.format),
+            output: None,
+            bytes: report.bytes,
+            tokens: tokens.map(Tokens::new),
+            counts: ConcatCounts::of(report),
+            files: file_entries(&report.root, &report.files),
+            warnings: Vec::new(),
+            document: None,
+        }
+    }
+
+    /// The file the document was written to, if it was written to one.
+    pub fn written_to(mut self, output: Option<&Path>) -> Self {
+        self.output = output.map(shown_path);
+        self
+    }
+
+    /// What the run did that its caller may not expect.
+    pub fn with_warnings(mut self, warnings: Vec<Warning>) -> Self {
+        self.warnings = warnings;
+        self
+    }
+
+    /// The document, if the JSON is to carry it.
+    pub fn with_document(mut self, document: Option<&'a str>) -> Self {
+        self.document = document;
+        self
+    }
+}
+
 /// How many files of a run are what.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ConcatCounts {
     /// Files whose content is in the document.
     pub embedded: usize,
     /// Files whose content is not: left out, or in the document with a marker.
     pub skipped: usize,
+}
+
+impl ConcatCounts {
+    /// The counts of the run that ended with `report`.
+    pub fn of(report: &Report) -> Self {
+        Self {
+            embedded: report.embedded().count(),
+            skipped: report.skipped().count(),
+        }
+    }
 }
 
 /// What `cfc plan --json` writes.
@@ -83,13 +132,41 @@ pub struct PlanOutput {
     pub files: Vec<FileEntry>,
 }
 
+impl PlanOutput {
+    /// What `plan` says about its run. `files` are the files it expects
+    /// ([`ConcatPlan::expected_files`]): asking for them can fail, and their caller
+    /// may have a use for them beside this.
+    pub fn new(plan: &ConcatPlan<'_>, files: &[ReportedFile]) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            command: "plan",
+            root: shown_path(plan.root()),
+            format: format_name(plan.request().format),
+            estimated_bytes: plan.estimated_size(),
+            total_bytes: plan.selected_bytes(),
+            counts: PlanCounts::of(plan),
+            files: file_entries(plan.root(), files),
+        }
+    }
+}
+
 /// How many files of a plan are what.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct PlanCounts {
     /// Files the document would have a block for.
     pub selected: usize,
     /// Files that pass the filters and would be left out.
     pub left_out: usize,
+}
+
+impl PlanCounts {
+    /// The counts of `plan`.
+    pub fn of(plan: &ConcatPlan<'_>) -> Self {
+        Self {
+            selected: plan.files().len(),
+            left_out: plan.left_out().len(),
+        }
+    }
 }
 
 /// What `cfc tokens --json` writes.
@@ -105,6 +182,20 @@ pub struct TokensOutput {
     pub bytes: u64,
     /// The count.
     pub tokens: Tokens,
+}
+
+impl TokensOutput {
+    /// The count of a text of `bytes` bytes that was read from `input` (`None`:
+    /// from no file).
+    pub fn new(input: Option<&Path>, bytes: u64, tokens: usize) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            command: "tokens",
+            input: input.map(shown_path),
+            bytes,
+            tokens: Tokens::new(tokens),
+        }
+    }
 }
 
 /// What `cfc version --json` writes: what this `cfc` is and can do, for a tool to
@@ -193,7 +284,8 @@ pub struct FileEntry {
 /// Why the content of a file is not in the document.
 #[derive(Debug, Serialize)]
 pub struct Skipped {
-    /// `binary`, `too_large`, `unreadable`; more may follow.
+    /// `binary`, `too_large`, `unreadable`, `directory`, `link_out_of_project`;
+    /// more may follow.
     pub reason: &'static str,
     /// The size of the file in bytes, for `too_large`.
     #[serde(skip_serializing_if = "Option::is_none")]

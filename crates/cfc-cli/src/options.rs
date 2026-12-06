@@ -1,0 +1,271 @@
+//! What a front end asks of a run: the project, the selection of its files and the
+//! shape of the document, and how that becomes a run of the facade.
+//!
+//! A front end reads these options from wherever its caller writes them (`cfc` from
+//! its arguments, the MCP server from the arguments of a tool call) and hands them
+//! on here. Nothing here decides what a file is, which files are taken or how a
+//! document is laid out: every option is handed to the method of [`Concat`] that it
+//! names, and what is not set keeps the default of the facade.
+
+use cfc_core::{CancellationToken, Concat, Format, Header};
+use std::path::PathBuf;
+
+/// The options of a run. A plan and a run that are made of the same options are a
+/// plan of exactly that run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOptions {
+    /// The directory of the project.
+    pub root: PathBuf,
+    /// The layout of the document.
+    pub format: Format,
+    /// Patterns (gitignore syntax) of what is neither embedded nor in the tree, on
+    /// top of the ignore files.
+    pub ignore: Vec<String>,
+    /// Whether `.gitignore` and `.ignore` files are respected.
+    pub ignore_files: bool,
+    /// Whether a file that is a link is read when the link leads out of the
+    /// project ([`Concat::links_out_of_project`]).
+    pub links_out_of_project: bool,
+    /// Patterns (gitignore syntax) a file has to match to be embedded. None: every
+    /// file is a candidate.
+    pub include: Vec<String>,
+    /// The only files that are embedded, as paths of the project. `None`: every
+    /// file is a candidate, which is not "none of them"; a list that names no file
+    /// is a list, and none of them is one.
+    pub files: Option<Vec<PathBuf>>,
+    /// The extensions a file has to have one of. None: any.
+    pub extensions: Vec<String>,
+    /// The text the name of a file has to contain.
+    pub name_contains: Option<String>,
+    /// The text the content of a file has to contain.
+    pub content_contains: Option<String>,
+    /// Whether `name_contains` and `content_contains` tell upper case from lower
+    /// case.
+    pub case_sensitive: bool,
+    /// Files larger than this many bytes are left out. `None`: the limit of the
+    /// facade.
+    pub max_file_size: Option<u64>,
+    /// Whether a binary file gets a block with a marker instead of being left out.
+    pub binary_markers: bool,
+    /// Whether the document starts with the directory tree.
+    pub tree: bool,
+    /// Patterns of what is hidden from the tree, and from the tree only.
+    pub tree_ignore: Vec<String>,
+    /// Whether directories without files are left out of the tree.
+    pub prune_empty_dirs: bool,
+    /// Whether the files are headed by their paths from the project (`true`) or by
+    /// their full paths.
+    pub relative_paths: bool,
+    /// What the document says about itself at its beginning.
+    pub header: Header,
+    /// The most the document may weigh, in bytes. `None`: no limit.
+    pub max_output: Option<u64>,
+}
+
+impl RunOptions {
+    /// A run over the project at `root` with the defaults of the facade
+    /// ([`Concat::new`]).
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            format: Format::default(),
+            ignore: Vec::new(),
+            ignore_files: true,
+            links_out_of_project: true,
+            include: Vec::new(),
+            files: None,
+            extensions: Vec::new(),
+            name_contains: None,
+            content_contains: None,
+            case_sensitive: false,
+            max_file_size: None,
+            binary_markers: false,
+            tree: true,
+            tree_ignore: Vec::new(),
+            prune_empty_dirs: false,
+            relative_paths: true,
+            header: Header::default(),
+            max_output: None,
+        }
+    }
+
+    /// The run of the facade these options describe, cancelled through `cancel`.
+    pub fn to_concat(&self, cancel: &CancellationToken) -> Concat<'static> {
+        let mut concat = Concat::new(&self.root)
+            .ignore(&self.ignore)
+            .ignore_files(self.ignore_files)
+            .links_out_of_project(self.links_out_of_project)
+            .include(&self.include)
+            .extensions(&self.extensions)
+            .name_contains(self.name_contains.clone().unwrap_or_default())
+            .content_contains(self.content_contains.clone().unwrap_or_default())
+            .case_sensitive(self.case_sensitive)
+            .binary_markers(self.binary_markers)
+            .tree(self.tree)
+            .tree_ignore(&self.tree_ignore)
+            .prune_empty_directories(self.prune_empty_dirs)
+            .relative_paths(self.relative_paths)
+            .format(self.format)
+            .header(self.header.clone())
+            .cancel_with(cancel.clone());
+        if let Some(files) = &self.files {
+            concat = concat.only_files(files);
+        }
+        // What is not given keeps the default of the facade.
+        if let Some(bytes) = self.max_file_size {
+            concat = concat.max_file_size(bytes);
+        }
+        if let Some(bytes) = self.max_output {
+            concat = concat.max_output_size(bytes);
+        }
+        concat
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cfc_core::CoreError;
+    use std::fs;
+    use std::path::Path;
+
+    fn project() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(root.join("notes.txt"), "Main points\n").unwrap();
+        fs::write(root.join("logo.png"), [0x89, b'P', b'N', b'G', 0]).unwrap();
+        (dir, root)
+    }
+
+    fn never() -> CancellationToken {
+        CancellationToken::new()
+    }
+
+    /// The options a front end has not touched are the run the facade makes of a
+    /// directory, and nothing else.
+    #[test]
+    fn the_defaults_are_those_of_the_facade() {
+        let (_dir, root) = project();
+        let options = RunOptions {
+            header: Header::None,
+            ..RunOptions::new(&root)
+        };
+        let expected = Concat::new(&root).header(Header::None).run().unwrap();
+
+        let output = options.to_concat(&never()).run().unwrap();
+        assert_eq!(output.document, expected.document);
+        assert_eq!(output.report, expected.report);
+    }
+
+    #[test]
+    fn every_option_reaches_the_facade() {
+        let (_dir, root) = project();
+        let options = RunOptions {
+            format: Format::Markdown,
+            ignore: vec!["*.png".to_string()],
+            ignore_files: false,
+            include: vec!["src/".to_string(), "*.txt".to_string()],
+            extensions: vec!["rs".to_string(), "txt".to_string()],
+            name_contains: Some("MAIN".to_string()),
+            content_contains: Some("fn main".to_string()),
+            case_sensitive: false,
+            max_file_size: Some(1000),
+            binary_markers: true,
+            tree: false,
+            tree_ignore: vec!["notes.txt".to_string()],
+            prune_empty_dirs: true,
+            relative_paths: false,
+            header: Header::Timestamp("then".to_string()),
+            max_output: Some(100_000),
+            ..RunOptions::new(&root)
+        };
+        let expected = Concat::new(&root)
+            .format(Format::Markdown)
+            .ignore(["*.png"])
+            .ignore_files(false)
+            .include(["src/", "*.txt"])
+            .extensions(["rs", "txt"])
+            .name_contains("MAIN")
+            .content_contains("fn main")
+            .max_file_size(1000)
+            .binary_markers(true)
+            .tree(false)
+            .tree_ignore(["notes.txt"])
+            .prune_empty_directories(true)
+            .relative_paths(false)
+            .header(Header::Timestamp("then".to_string()))
+            .max_output_size(100_000)
+            .run()
+            .unwrap();
+
+        let output = options.to_concat(&never()).run().unwrap();
+        assert_eq!(output.document, expected.document);
+        assert_eq!(output.report, expected.report);
+        assert_eq!(output.report.embedded().count(), 1);
+
+        // The case, the limit of the document and the token to cancel with.
+        let case_sensitive = RunOptions {
+            case_sensitive: true,
+            ..options.clone()
+        };
+        let report = case_sensitive.to_concat(&never()).run().unwrap().report;
+        assert_eq!(report.files, []);
+        let too_small = RunOptions {
+            max_output: Some(10),
+            ..options.clone()
+        };
+        assert_eq!(
+            too_small.to_concat(&never()).run().unwrap_err(),
+            CoreError::OutputTooLarge { limit: 10 }
+        );
+        let cancel = never();
+        cancel.cancel();
+        assert_eq!(
+            options.to_concat(&cancel).run().unwrap_err(),
+            CoreError::Cancelled
+        );
+    }
+
+    /// No list of files: all of them are candidates. A list, even one that names
+    /// no file: only those it names.
+    #[test]
+    fn a_list_of_files_that_names_none_takes_none() {
+        let (_dir, root) = project();
+        let embedded = |files: Option<Vec<PathBuf>>| {
+            let options = RunOptions {
+                files,
+                ..RunOptions::new(&root)
+            };
+            options
+                .to_concat(&never())
+                .run()
+                .unwrap()
+                .report
+                .embedded()
+                .count()
+        };
+        assert_eq!(embedded(None), 2);
+        assert_eq!(embedded(Some(vec![PathBuf::from("notes.txt")])), 1);
+        assert_eq!(embedded(Some(Vec::new())), 0);
+    }
+
+    /// A run that keeps to its project is one of the facade that does.
+    #[cfg(unix)]
+    #[test]
+    fn links_out_of_the_project_are_left_to_the_facade() {
+        let (dir, root) = project();
+        fs::write(dir.path().join("secret.txt"), "not of this project\n").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("secret.txt"), root.join("out.txt")).unwrap();
+        let document = |links_out_of_project: bool| {
+            let options = RunOptions {
+                links_out_of_project,
+                ..RunOptions::new(Path::new(&root))
+            };
+            options.to_concat(&never()).run().unwrap().document
+        };
+        assert!(document(true).contains("not of this project"));
+        assert!(!document(false).contains("not of this project"));
+    }
+}
