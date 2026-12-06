@@ -198,7 +198,9 @@ impl<'a> Concat<'a> {
     /// `.ignore` files of the project, `.git/info/exclude` and the global gitignore
     /// of the user. Default: `true`. With `false` only the patterns of
     /// [`ignore`](Self::ignore) hide anything, so the run sees what is on disk,
-    /// build directories and the content of `.git` included.
+    /// build directories included. What a version control system keeps for itself
+    /// (`.git`, `.hg`, `.svn`, `.jj`) is no part of a project and is not listed
+    /// either way ([`DirectoryScanner`]).
     pub fn ignore_files(mut self, respect: bool) -> Self {
         self.ignore_files = respect;
         self
@@ -2251,6 +2253,43 @@ mod tests {
             CoreError::OutsideProject { path: other }
         );
         assert_eq!(reports, 0);
+    }
+
+    /// What git keeps for itself is no part of a document: not in the tree, not
+    /// among the files, with the ignore files or without them, keeping to the
+    /// project or not. A file in there is embedded if it is named, like every file
+    /// a scan does not list.
+    #[test]
+    fn the_content_of_the_git_directory_is_embedded_only_if_it_is_named() {
+        let (_dir, root) = project();
+        fs::create_dir_all(root.join(".git/info")).unwrap();
+        fs::write(
+            root.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://user:hunter2@example.com/x.git\n",
+        )
+        .unwrap();
+        fs::write(root.join(".git/info/exclude"), "# nothing\n").unwrap();
+
+        for (ignore_files, keep_to_project) in
+            [(true, false), (false, false), (true, true), (false, true)]
+        {
+            let output = concat(&root)
+                .ignore_files(ignore_files)
+                .keep_to_project(keep_to_project)
+                .run()
+                .unwrap();
+            assert!(!output.document.contains("hunter2"));
+            assert!(!output.document.contains(".git\n"), "{}", output.document);
+            assert!(output
+                .report
+                .files
+                .iter()
+                .all(|file| !file.path.starts_with(root.join(".git"))));
+        }
+
+        let named = concat(&root).only_files([".git/config"]).run().unwrap();
+        assert_eq!(embedded(&root, &named.report), [".git/config"]);
+        assert!(named.document.contains("hunter2"));
     }
 
     #[test]
