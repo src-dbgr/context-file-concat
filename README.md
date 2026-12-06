@@ -131,8 +131,8 @@ git diff | cfc tokens                                # ... or of standard input
 git diff --name-only main | cfc . --files-from -     # the files a list names
 ```
 
-- **Selection**: `.gitignore` is respected (`--no-ignore-files` to see everything); `--ignore`, `--include`, `--file`, `--files-from`, `--ext`, `--name`, `--grep`, `--case-sensitive`, `--max-file-size`.
-- **Document**: `--format`, `--no-tree`, `--absolute`, `--no-header` or `--timestamp` (for a document that is the same on every run), `--max-output`.
+- **Selection**: `.gitignore` is respected, also the ones above `ROOT` up to the root of its repository (`--no-ignore-files` to see everything but `.git`); `--file` and `--files-from` take files and directories; `--ignore`, `--include`, `--file`, `--files-from`, `--ext`, `--name`, `--grep`, `--case-sensitive`, `--max-file-size`.
+- **Document**: `--format`, `--no-tree` or `--tree selection` (a tree of the selected files only), `--absolute`, `--no-header` or `--timestamp` (for a document that is the same on every run), `--max-output`.
 - **Streams**: the document goes to standard output or to `-o FILE`, a one-line summary to standard error (`-q` leaves it out). The document is streamed, also with `--tokens`: memory stays small however large it is (Linux kernel, 1.7 GB with token count: 0.3 GiB).
 - **`-o FILE` is atomic**: the file is replaced only by a complete document. After a failure, Ctrl-C or SIGTERM there is no partial file. A `FILE` inside the project is left out of the document, so `cfc . -o context.txt` can be run again and again.
 - **Exit codes**: `0` success, `1` failure at run time, `2` invalid arguments, `3` the document would exceed `--max-output`, `130` interrupted or told to end, `141` the reader of standard output went away (`cfc . | head`, no message).

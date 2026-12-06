@@ -14,7 +14,7 @@
 //! protocol's to answer.)
 
 use crate::roots::AllowedRoots;
-use cfc_core::{Format, Header};
+use cfc_core::{Format, Header, TreeScope};
 use cfc_interface::error::Failure;
 use cfc_interface::options::RunOptions;
 use rmcp::model::JsonObject;
@@ -119,10 +119,17 @@ macro_rules! selection_params {
             #[serde(default)]
             pub format: FormatParam,
 
-            /// Whether the document begins with the directory tree of the project
-            /// (of all of it, not only of the selected files).
+            /// Whether the document begins with a directory tree.
             #[serde(default = "on")]
             pub tree: bool,
+
+            /// What the directory tree shows: `project` (the default: every entry
+            /// of the project, whatever is selected, so the tree is as large as
+            /// the project) or `selection` (only the files of the document and the
+            /// directories that lead to them). Ask for `selection` when you name a
+            /// few files of a large project.
+            #[serde(default)]
+            pub tree_scope: TreeScopeParam,
 
             /// Hide what these patterns match (gitignore syntax) from the directory
             /// tree, and from the tree only: a file they match is still embedded.
@@ -179,6 +186,7 @@ macro_rules! selection_params {
                     max_file_size: self.max_file_size,
                     binary_markers: self.binary_markers,
                     tree: self.tree,
+                    tree_scope: self.tree_scope.0,
                     tree_ignore: self.tree_ignore.clone(),
                     prune_empty_dirs: self.prune_empty_dirs,
                     relative_paths: !self.absolute_paths,
@@ -251,6 +259,37 @@ impl JsonSchema for FormatParam {
             "type": "string",
             "enum": names,
             "default": Format::default().name(),
+        })
+    }
+}
+
+/// What the directory tree shows, by the names the core gives the scopes: what the
+/// core reads is what is accepted, and what it lists is what the schema names.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TreeScopeParam(pub TreeScope);
+
+impl<'de> Deserialize<'de> for TreeScopeParam {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        name.parse().map(Self).map_err(serde::de::Error::custom)
+    }
+}
+
+impl JsonSchema for TreeScopeParam {
+    fn schema_name() -> Cow<'static, str> {
+        "TreeScope".into()
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        let names: Vec<&str> = TreeScope::ALL.iter().map(|scope| scope.name()).collect();
+        json_schema!({
+            "type": "string",
+            "enum": names,
+            "default": TreeScope::default().name(),
         })
     }
 }
@@ -359,6 +398,7 @@ mod tests {
             "max_file_size": 1024,
             "format": "xml",
             "tree": false,
+            "tree_scope": "selection",
             "tree_ignore": ["docs/"],
             "prune_empty_dirs": true,
             "binary_markers": true,
@@ -380,6 +420,7 @@ mod tests {
             max_file_size: Some(1024),
             binary_markers: true,
             tree: false,
+            tree_scope: TreeScope::Selection,
             tree_ignore: vec!["docs/".to_string()],
             prune_empty_dirs: true,
             relative_paths: false,

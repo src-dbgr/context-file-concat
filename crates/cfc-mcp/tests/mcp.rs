@@ -8,7 +8,7 @@
 //! options.
 
 use cfc_core::token_counter::count_tokens;
-use cfc_core::{CancellationToken, Concat, Format, Header};
+use cfc_core::{CancellationToken, Concat, Format, Header, TreeScope};
 use cfc_interface::json::{ConcatOutput, PlanOutput, TokensOutput};
 use serde_json::{json, Value};
 use std::fs;
@@ -810,6 +810,47 @@ fn the_ignore_files_above_a_project_are_read_inside_the_served_directories() {
     fs::remove_file(repo.join(".gitignore")).unwrap();
     fs::remove_dir_all(repo.join(".git")).unwrap();
     assert_eq!(listed(&mut client), unruled);
+}
+
+/// The tree of a document is that of the project unless a call asks for the tree
+/// of its selection: the facade draws both.
+#[test]
+fn the_tree_shows_the_selection_on_request() {
+    let fixture = Fixture::new();
+    let mut client = fixture.client();
+    let facade = || facade(&fixture.project()).only_files(["src/main.rs"]);
+    let call = |client: &mut Client, more: Value| {
+        let mut arguments = json!({"root": "project", "files": ["src/main.rs"]});
+        for (name, value) in more.as_object().unwrap() {
+            arguments[name] = value.clone();
+        }
+        let result = client.call("concat", arguments);
+        result.succeeded().0[0].to_string()
+    };
+
+    let of_the_selection = facade().tree_scope(TreeScope::Selection).run().unwrap();
+    assert_eq!(
+        call(&mut client, json!({"tree_scope": "selection"})),
+        of_the_selection.document
+    );
+    assert!(!of_the_selection.document.contains("notes.txt"));
+    let of_the_project = facade().run().unwrap().document;
+    assert!(of_the_project.contains("notes.txt"));
+    assert_eq!(call(&mut client, json!({})), of_the_project);
+    assert_eq!(
+        call(&mut client, json!({"tree_scope": "project"})),
+        of_the_project
+    );
+    assert_eq!(
+        call(
+            &mut client,
+            json!({"tree_scope": "selection", "tree": false})
+        ),
+        facade().tree(false).run().unwrap().document
+    );
+    client
+        .call("concat", json!({"tree_scope": "files"}))
+        .failed("usage");
 }
 
 /// The files a call names are files of its project: no path leads out of it.

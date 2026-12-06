@@ -7,7 +7,7 @@
 //! document is laid out: every option is handed to the method of [`Concat`] that it
 //! names, and what is not set keeps the default of the facade.
 
-use cfc_core::{Boundary, CancellationToken, Concat, Format, Header};
+use cfc_core::{Boundary, CancellationToken, Concat, Format, Header, TreeScope};
 use std::path::PathBuf;
 
 /// The options of a run. A plan and a run that are made of the same options are a
@@ -52,8 +52,10 @@ pub struct RunOptions {
     pub max_file_size: Option<u64>,
     /// Whether a binary file gets a block with a marker instead of being left out.
     pub binary_markers: bool,
-    /// Whether the document starts with the directory tree.
+    /// Whether the document starts with a directory tree.
     pub tree: bool,
+    /// What the tree shows, if there is one: the project, or the selection.
+    pub tree_scope: TreeScope,
     /// Patterns of what is hidden from the tree, and from the tree only.
     pub tree_ignore: Vec<String>,
     /// Whether directories without files are left out of the tree.
@@ -87,6 +89,7 @@ impl RunOptions {
             max_file_size: None,
             binary_markers: false,
             tree: true,
+            tree_scope: TreeScope::default(),
             tree_ignore: Vec::new(),
             prune_empty_dirs: false,
             relative_paths: true,
@@ -108,6 +111,7 @@ impl RunOptions {
             .case_sensitive(self.case_sensitive)
             .binary_markers(self.binary_markers)
             .tree(self.tree)
+            .tree_scope(self.tree_scope)
             .tree_ignore(&self.tree_ignore)
             .prune_empty_directories(self.prune_empty_dirs)
             .relative_paths(self.relative_paths)

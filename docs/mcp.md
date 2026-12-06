@@ -102,7 +102,7 @@ Tells which files a `concat` call with the same arguments would embed, which it 
 
 ### `concat`
 
-Generates the document and returns it: the directory tree of the project (of all of it, not only of the selection), then every selected file under its path, in the order of the paths. Binary files are left out, `.gitignore` is respected.
+Generates the document and returns it: the directory tree of the project (of all of it, not only of the selection, unless `tree_scope` is `selection`), then every selected file under its path, in the order of the paths. Binary files are left out, `.gitignore` is respected.
 
 ### The arguments of `plan` and `concat`
 
@@ -122,6 +122,7 @@ Every argument is optional. An argument a tool does not know is refused (a missp
 | `max_file_size`    | integer (bytes) | 20 MiB       | Leave out files larger than this.                                                                                                                                                   |
 | `format`           | string          | `plain`      | The layout of the document: `plain`, `markdown` or `xml` (see [docs/cli.md](./cli.md#cfc-concat)).                                                                                  |
 | `tree`             | boolean         | `true`       | Begin the document with the directory tree.                                                                                                                                         |
+| `tree_scope`       | string          | `project`    | What the tree shows: `project` (every entry of the project, whatever is selected: as large as the project) or `selection` (only the files of the document and the directories that lead to them). Ask for `selection` when a call names a few files of a large project. |
 | `tree_ignore`      | array of string | none         | Hide what these patterns match from the tree, and from the tree only.                                                                                                              |
 | `prune_empty_dirs` | boolean         | `false`      | Leave directories without files out of the tree.                                                                                                                                    |
 | `binary_markers`   | boolean         | `false`      | Give binary files a block with a marker instead of leaving them out.                                                                                                                |
@@ -241,7 +242,7 @@ Both are the cancellation of the core (`CancellationToken`), reached through its
 | Reads any directory it is given.                                      | Reads inside its roots only.                                                                           |
 | A link to a file is read wherever it leads.                           | A link that leads out of the project is not read (`link_out_of_project`).                              |
 | A FIFO or a device in the project is opened like a file.              | What is no file is not opened (`special_file`).                                                        |
-| The ignore files are those git reads, the user's global ones included. | Only the `.gitignore` and `.ignore` files inside the project, and none through a link out of it.       |
+| The ignore files are those git reads, the user's global ones included, and those above the project up to the root of its repository. | Only `.gitignore` and `.ignore` files inside the project, and above it inside the roots of the server; none through a link out of them. |
 | The document begins with a header that names the time (`--no-header`). | No header unless `header` is set: the same call gives the same document.                               |
 | No limit on the document unless `--max-output` is given.              | Always a limit, on the whole answer (`--max-output` of the server, default `4M`).                      |
 | `--files-from`, `--timestamp`, `--include-document`, `--progress`.     | `files` takes the list; the document is always returned; progress is that of the protocol.             |
