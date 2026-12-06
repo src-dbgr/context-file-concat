@@ -64,8 +64,11 @@ impl Renderer for Xml {
         };
         let name = reason.name();
         let details = match reason {
-            // (A directory has no block, so it is never laid out.)
-            SkipReason::Binary | SkipReason::Directory => String::new(),
+            // (A directory has no block, nor has a link that leads out of the
+            // project, so they are never laid out.)
+            SkipReason::Binary | SkipReason::Directory | SkipReason::LinkOutOfProject => {
+                String::new()
+            }
             SkipReason::TooLarge { size } => format!(" size=\"{size}\""),
             SkipReason::Unreadable { message } => {
                 format!(" reason=\"{}\"", attribute(message))
