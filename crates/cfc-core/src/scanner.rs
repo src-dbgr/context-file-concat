@@ -3,6 +3,7 @@
 use crate::cancellation::Cancellation;
 use crate::confinement::{Entry, IgnoreFiles, Project};
 use crate::file_detection::is_text_file;
+use crate::vcs;
 use crate::{CancellationToken, CoreError, FileItem, IgnoreRules, DEFAULT_MAX_FILE_SIZE};
 use std::collections::{BTreeMap, HashSet};
 use std::io;
@@ -200,6 +201,19 @@ pub(crate) fn linked_directory_above(project_root: &Path, path: &Path) -> Option
 }
 
 /// Scans a directory for files and subdirectories, respecting ignore patterns.
+///
+/// # What no scan lists
+///
+/// The entries a version control system keeps its own data under (`.git`, be it a
+/// directory or the file of a worktree or a submodule, `.hg`, `.svn`, `.jj`, at
+/// any depth) and what lies below them are not listed. They are not part of a
+/// project but its history, and they can hold what must not leave the machine
+/// (`.git/config` names the remotes, with the credentials somebody wrote into
+/// their addresses). This is no ignore rule and cannot be switched off: it holds
+/// with [`with_ignore_files(false)`](Self::with_ignore_files) as well, and a
+/// pattern that takes such an entry back (`!.git`) does not bring it into the
+/// listing. The directory a scan is asked to scan is not looked at this way: a
+/// scan of `.git` itself lists what is in it.
 #[derive(Debug, Clone)]
 pub struct DirectoryScanner {
     ignore_patterns: HashSet<String>,
@@ -763,8 +777,9 @@ impl DirectoryScanner {
     /// Whether the scan respects ignore files: the `.gitignore` and `.ignore` files
     /// of the project, `.git/info/exclude` and the global gitignore of the user.
     /// `true` by default. With `false` only the patterns the scanner was created
-    /// with hide anything: the scan lists what is on disk, the content of `.git`
-    /// and of build directories included.
+    /// with hide anything: the scan lists what is on disk, the content of build
+    /// directories included. What a version control system keeps for itself
+    /// (`.git`) is not listed either way: see [`DirectoryScanner`].
     pub fn with_ignore_files(mut self, respect: bool) -> Self {
         self.respect_ignore_files = respect;
         self
@@ -951,7 +966,12 @@ impl DirectoryScanner {
             {
                 return false;
             }
-            !walk_rules.ignores_entry(entry.path(), is_dir)
+            if walk_rules.ignores_entry(entry.path(), is_dir) {
+                return false;
+            }
+            // Last, so that a pattern that names such an entry is reported as
+            // active, as it was before the scan knew the names itself.
+            !vcs::is_metadata(entry.file_name())
         });
 
         let walker = walker_builder.build();
@@ -2744,5 +2764,191 @@ mod tests {
             nowhere.named_entry(&link.join("inside")),
             Entry::LinkOutOfProject
         );
+    }
+
+    // =========================================================================
+    // SECTION: What a version control system keeps for itself
+    // =========================================================================
+
+    /// The paths of the items of a scan of `root` by `scanner`, below the root,
+    /// with `/`, sorted.
+    fn listed_names(scanner: &DirectoryScanner, root: &Path) -> Vec<String> {
+        let listing = scanner
+            .scan(
+                &ScanRequest::project(root, None),
+                &CancellationToken::new(),
+                |_| {},
+            )
+            .unwrap();
+        let mut names: Vec<String> = listing
+            .items
+            .iter()
+            .map(|item| {
+                let relative = item.path.strip_prefix(root).unwrap();
+                relative.to_string_lossy().replace('\\', "/")
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn write_file(root: &Path, file: &str, content: &str) {
+        let path = root.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    /// A repository as `git init` leaves it, with a worktree-like directory (whose
+    /// `.git` is a file) and the directories of other version control systems.
+    fn project_with_vcs_metadata() -> (TempDir, PathBuf) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path().join("project");
+        for (file, content) in [
+            (
+                ".git/config",
+                "[remote \"origin\"]\n\turl = https://user:token@example.com/x.git\n",
+            ),
+            (".git/HEAD", "ref: refs/heads/main\n"),
+            (".git/hooks/pre-commit.sample", "#!/bin/sh\n"),
+            (".git/info/exclude", "# nothing\n"),
+            (".gitignore", "*.log\n"),
+            (".gitattributes", "* text=auto\n"),
+            (".github/workflows/ci.yml", "on: push\n"),
+            ("src/main.rs", "fn main() {}\n"),
+            ("vendor/module/.git", "gitdir: ../../.git/modules/module\n"),
+            ("vendor/module/lib.rs", "// lib\n"),
+            (
+                "legacy/.hg/hgrc",
+                "[paths]\ndefault = https://user:token@example.com/hg\n",
+            ),
+            ("legacy/.svn/wc.db", "db\n"),
+            ("legacy/.jj/repo/store/git/config", "[core]\n"),
+            ("legacy/code.py", "pass\n"),
+        ] {
+            write_file(&root, file, content);
+        }
+        (temp_dir, root)
+    }
+
+    const PROJECT_WITHOUT_ITS_VCS_METADATA: [&str; 12] = [
+        ".gitattributes",
+        ".github",
+        ".github/workflows",
+        ".github/workflows/ci.yml",
+        ".gitignore",
+        "legacy",
+        "legacy/code.py",
+        "src",
+        "src/main.rs",
+        "vendor",
+        "vendor/module",
+        "vendor/module/lib.rs",
+    ];
+
+    /// `.git` (a directory, or the file of a worktree or a submodule), `.hg`,
+    /// `.svn` and `.jj` are not listed, at any depth, and nothing below them:
+    /// whether the ignore files are read or not, and whoever reads them.
+    #[test]
+    fn what_a_version_control_system_keeps_for_itself_is_never_listed() {
+        let (_temp_dir, root) = project_with_vcs_metadata();
+        let scanner = || DirectoryScanner::new(HashSet::new());
+        for scanner in [
+            scanner(),
+            scanner().with_ignore_files(false),
+            scanner().with_keep_to_project(true),
+            scanner()
+                .with_keep_to_project(true)
+                .with_ignore_files(false),
+        ] {
+            assert_eq!(
+                listed_names(&scanner, &root),
+                PROJECT_WITHOUT_ITS_VCS_METADATA,
+                "{scanner:?}"
+            );
+        }
+    }
+
+    /// It is no ignore rule: a pattern cannot take such an entry back. A pattern
+    /// that names one is reported as active, as before the scan knew the names.
+    #[test]
+    fn no_pattern_brings_vcs_metadata_into_a_listing() {
+        let (_temp_dir, root) = project_with_vcs_metadata();
+        let patterns = |patterns: &[&str]| -> HashSet<String> {
+            patterns.iter().map(|pattern| pattern.to_string()).collect()
+        };
+        for taking_back in [
+            patterns(&["!.git"]),
+            patterns(&["!.git", "!.git/**", "!.hg", "!.svn", "!.jj"]),
+        ] {
+            for ignore_files in [true, false] {
+                let scanner =
+                    DirectoryScanner::new(taking_back.clone()).with_ignore_files(ignore_files);
+                assert_eq!(
+                    listed_names(&scanner, &root),
+                    PROJECT_WITHOUT_ITS_VCS_METADATA
+                );
+            }
+        }
+
+        let listing = DirectoryScanner::new(patterns(&[".git", "*.nothing"]))
+            .scan(
+                &ScanRequest::project(&root, None),
+                &CancellationToken::new(),
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(listing.active_ignore_patterns, patterns(&[".git"]));
+    }
+
+    /// The directory a scan is asked for is the project, whatever it is called:
+    /// the names decide about the entries of a scan, not about its root.
+    #[test]
+    fn a_scan_of_vcs_metadata_itself_lists_it() {
+        let (_temp_dir, root) = project_with_vcs_metadata();
+        assert_eq!(
+            listed_names(&DirectoryScanner::new(HashSet::new()), &root.join(".git")),
+            [
+                "HEAD",
+                "config",
+                "hooks",
+                "hooks/pre-commit.sample",
+                "info",
+                "info/exclude"
+            ]
+        );
+    }
+
+    /// A level that is loaded on its own (as the application does when a directory
+    /// is expanded) is the level of the full scan.
+    #[test]
+    fn a_directory_level_has_no_vcs_metadata_either() {
+        let (_temp_dir, root) = project_with_vcs_metadata();
+        let level = |directory: &str| {
+            let listing = DirectoryScanner::new(HashSet::new())
+                .scan(
+                    &ScanRequest::directory_level(&root, root.join(directory)).unwrap(),
+                    &CancellationToken::new(),
+                    |_| {},
+                )
+                .unwrap();
+            let mut names: Vec<String> = listing
+                .items
+                .iter()
+                .map(|item| {
+                    item.path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(level("legacy"), ["code.py"]);
+        assert_eq!(level("vendor/module"), ["lib.rs"]);
+        // What is not listed has no levels.
+        assert_eq!(level(".git"), [] as [&str; 0]);
+        assert_eq!(level(".git/hooks"), [] as [&str; 0]);
     }
 }

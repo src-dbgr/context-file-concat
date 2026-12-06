@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Security
+
+- **The content of `.git` is no longer scanned and embedded.** A scan listed `.git` like any other directory unless an ignore file named it, so a default run of `cfc`, of the MCP server (`plan`, `concat`) and of the facade (`Concat`) on a repository embedded its `.git/config` (which names the remotes, with the credentials somebody wrote into their addresses), its hooks and its `info/exclude`, and showed them in the tree. No scan lists what a version control system keeps for itself any more: `.git` (the directory, or the file a worktree or a submodule has in its place), `.hg`, `.svn` and `.jj`, at any depth, and what lies below them. This is decided in the core (`DirectoryScanner`), for every front end, and it is no ignore rule: it holds with `--no-ignore-files` (`use_ignore_files: false`, `Concat::ignore_files(false)`) as well, and no pattern takes such an entry back. A file in there is embedded only if it is named (`--file .git/config`), like any file a scan does not list. **The default output changes** for a project that has such a directory and no ignore rule for it: the entries are gone from the tree and from the files. The application is unchanged as long as its ignore pattern `.git` (a default) is in place; with the pattern removed it does not show the directory any more either.
+
 ## [0.6.0] - 2026-12-06
 
 ### Highlights

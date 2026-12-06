@@ -124,7 +124,7 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
         },
         "use_ignore_files": {
           "default": true,
-          "description": "Whether .gitignore and .ignore files decide what is listed. With `false` everything on disk is, build directories and the content of `.git` included.",
+          "description": "Whether .gitignore and .ignore files decide what is listed. With `false` everything on disk is, build directories included. The content of `.git` is never listed.",
           "type": "boolean"
         }
       },
@@ -511,7 +511,7 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
         },
         "use_ignore_files": {
           "default": true,
-          "description": "Whether .gitignore and .ignore files decide what is listed. With `false` everything on disk is, build directories and the content of `.git` included.",
+          "description": "Whether .gitignore and .ignore files decide what is listed. With `false` everything on disk is, build directories included. The content of `.git` is never listed.",
           "type": "boolean"
         }
       },

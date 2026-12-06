@@ -34,6 +34,8 @@ cfc version                       the version, and with --json what this cfc can
 
 Scans `ROOT` the way git sees it (`.gitignore`, `.ignore`, `.git/info/exclude` and the global gitignore are respected), selects every text file that passes the filters and writes the document: a header, the directory tree of the project, and the files in the order of their paths.
 
+What a version control system keeps for itself is no part of a project and is never listed, not in the tree and not among the files: `.git` (the directory, or the file a worktree or a submodule has in its place), `.hg`, `.svn` and `.jj`, at any depth. That is no ignore rule: it holds with `--no-ignore-files` as well, and no pattern takes such an entry back. (`.git/config` names the remotes of a repository, with the credentials somebody wrote into their addresses.) A file in there that is wanted all the same is named: `--file .git/config`.
+
 ```sh
 cfc path/to/project > project.txt                 # plain text, to standard output
 cfc path/to/project -o project.md -f markdown     # Markdown, into a file
@@ -56,7 +58,7 @@ What it is made of (shared with `cfc plan`, so that a plan is the plan of exactl
 | ------------------------ | -------------------------------------------------------------------------------------------------------------- |
 | `-f, --format FORMAT`    | `plain` (default; the layout of the desktop application), `markdown` or `xml`                                   |
 | `--ignore PATTERN`       | ignore what the pattern matches (gitignore syntax), on top of the ignore files: not embedded, not in the tree   |
-| `--no-ignore-files`      | do not respect `.gitignore` and `.ignore` files                                                                 |
+| `--no-ignore-files`      | do not respect `.gitignore` and `.ignore` files: build directories and the like are listed (`.git` is not, see above) |
 | `--include PATTERN`      | embed only files the patterns match (gitignore syntax, read as "take"); the tree still shows the project        |
 | `--file PATH`            | embed only this file, a path of the project relative to `ROOT` (or absolute, below it); taken as named even if the scan does not list it |
 | `--files-from FILE`      | embed only the files `FILE` names, one path per line (`-`: standard input); with `-0`, `--null` the paths end with a NUL byte instead. Adds to `--file` |

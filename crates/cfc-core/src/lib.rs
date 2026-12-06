@@ -194,6 +194,7 @@ pub mod token_counter;
 #[cfg(feature = "tokio")]
 mod tokio_api;
 mod tree_generator;
+mod vcs;
 
 use std::path::PathBuf;
 

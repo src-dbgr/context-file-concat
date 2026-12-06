@@ -90,8 +90,8 @@ macro_rules! selection_params {
             pub case_sensitive: bool,
 
             /// Whether .gitignore and .ignore files decide what is listed. With
-            /// `false` everything on disk is, build directories and the content of
-            /// `.git` included.
+            /// `false` everything on disk is, build directories included. The
+            /// content of `.git` is never listed.
             #[serde(default = "on")]
             pub use_ignore_files: bool,
 
