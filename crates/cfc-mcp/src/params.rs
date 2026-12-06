@@ -14,9 +14,9 @@
 //! protocol's to answer.)
 
 use crate::roots::AllowedRoots;
-use cfc_cli::error::CliError;
-use cfc_cli::options::RunOptions;
 use cfc_core::{Format, Header};
+use cfc_interface::error::Failure;
+use cfc_interface::options::RunOptions;
 use rmcp::handler::server::common::schema_for_input;
 use rmcp::model::JsonObject;
 use rmcp::schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
@@ -27,9 +27,9 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 /// The arguments of a tool call, read as the arguments `T` of the tool.
-pub fn read<T: DeserializeOwned>(arguments: JsonObject) -> Result<T, CliError> {
+pub fn read<T: DeserializeOwned>(arguments: JsonObject) -> Result<T, Failure> {
     serde_json::from_value(Value::Object(arguments))
-        .map_err(|error| CliError::usage(format!("Invalid arguments: {error}")))
+        .map_err(|error| Failure::usage(format!("Invalid arguments: {error}")))
 }
 
 /// The schema of the arguments `T`, as the list of the tools shows it: the one
@@ -202,7 +202,7 @@ macro_rules! selection_params {
             /// and checked against the directories the server serves (`roots`). A
             /// run of this server keeps to its project: it reads no link that leads
             /// out of it.
-            pub fn run_options(&self, roots: &AllowedRoots) -> Result<RunOptions, CliError> {
+            pub fn run_options(&self, roots: &AllowedRoots) -> Result<RunOptions, Failure> {
                 let root = roots.project(self.root.as_deref())?;
                 let files = match &self.files {
                     Some(files) => Some(roots.files(&root, files)?),
@@ -301,7 +301,7 @@ impl JsonSchema for FormatParam {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cfc_cli::error::ErrorKind;
+    use cfc_interface::error::ErrorKind;
     use serde_json::{from_value, json};
 
     /// The arguments of a call as the protocol hands them over.

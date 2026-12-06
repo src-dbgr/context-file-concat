@@ -5,7 +5,7 @@
 //! run, [`commands`] runs it and writes the result, [`diagnostics`] is standard
 //! error, [`files_from`] the list of `--files-from`, [`output`] the file a document
 //! is written to. The schema of the result for tools and what a command fails with
-//! are the library of this crate (`cfc_cli::json`, `cfc_cli::error`), for other
+//! are the library of this crate (`cfc_interface::json`, `cfc_interface::error`), for other
 //! front ends to share. What a file is, which files are taken and what a document
 //! looks like is decided by the core alone.
 //!
@@ -15,11 +15,13 @@
 mod cli;
 mod commands;
 mod diagnostics;
+mod exit;
 mod files_from;
 mod output;
+mod version;
 
-use cfc_cli::error::{exit_code, CliError};
-use cfc_cli::json;
+use cfc_interface::error::Failure;
+use cfc_interface::json;
 use clap::error::ErrorKind as ClapErrorKind;
 use cli::{Cli, Command};
 use commands::Context;
@@ -57,7 +59,7 @@ fn main() -> ExitCode {
         Command::Version => commands::version(&context),
     };
     match outcome {
-        Ok(()) => ExitCode::from(exit_code::SUCCESS),
+        Ok(()) => ExitCode::from(exit::SUCCESS),
         Err(error) => fail(&error, context.json, context.diagnostics),
     }
 }
@@ -76,7 +78,7 @@ fn cancel_on_signal(context: &Context) {
     let diagnostics = context.diagnostics;
     let installed = ctrlc::set_handler(move || {
         if cancel.is_cancelled() {
-            std::process::exit(i32::from(exit_code::INTERRUPTED));
+            std::process::exit(i32::from(exit::INTERRUPTED));
         }
         cancel.cancel();
         // After the token: whoever reads this knows the run is ending.
@@ -111,16 +113,16 @@ fn refuse(error: &clap::Error, json: bool) -> ExitCode {
     if json && !informative {
         // What is wrong, without the usage and the tips that follow it: those are
         // for a person at a terminal, who gets them without `--json`.
-        let failure = CliError::usage(first_line_of_complaint(&error.render().to_string()));
+        let failure = Failure::usage(first_line_of_complaint(&error.render().to_string()));
         return fail(&failure, true, Diagnostics::new(true, false, false));
     }
     // The help goes to standard output, a complaint to standard error.
     let _ = error.print();
     // 0 for the help that was asked for, 2 for everything else.
     ExitCode::from(if error.use_stderr() {
-        exit_code::USAGE
+        exit::USAGE
     } else {
-        exit_code::SUCCESS
+        exit::SUCCESS
     })
 }
 
@@ -132,13 +134,13 @@ fn first_line_of_complaint(rendered: &str) -> &str {
 
 /// Reports `error` and returns the exit code that goes with it: as JSON on standard
 /// output for a tool, on standard error for whoever reads that.
-fn fail(error: &CliError, json: bool, diagnostics: Diagnostics) -> ExitCode {
+fn fail(error: &Failure, json: bool, diagnostics: Diagnostics) -> ExitCode {
     if json {
         // If standard output is gone as well, the exit code is all that is left.
         let _ = commands::write_json(&json::ErrorOutput::from(error));
     }
     diagnostics.failed(error);
-    ExitCode::from(error.kind.exit_code())
+    ExitCode::from(exit::of(error.kind))
 }
 
 #[cfg(test)]

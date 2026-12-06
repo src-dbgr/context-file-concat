@@ -11,11 +11,11 @@ use crate::progress::{self, Update, Updates};
 use crate::reply::{self, Structured};
 use crate::roots::AllowedRoots;
 use crate::run;
-use cfc_cli::error::CliError;
-use cfc_cli::json::{ConcatOutput, PlanOutput, TokensOutput, TOKEN_ENCODING};
-use cfc_cli::summary;
 use cfc_core::token_counter::count_tokens_async;
 use cfc_core::{CancellationToken, Concat, CoreError};
+use cfc_interface::error::Failure;
+use cfc_interface::json::{ConcatOutput, PlanOutput, TokensOutput, TOKEN_ENCODING};
+use cfc_interface::summary;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::model::{
     CallToolResult, Implementation, JsonObject, ProgressNotificationParam, ProgressToken,
@@ -72,7 +72,7 @@ impl Server {
     }
 
     /// The result of a tool that failed with `error`.
-    fn failure(&self, error: impl Into<CliError>) -> Result<CallToolResult, ErrorData> {
+    fn failure(&self, error: impl Into<Failure>) -> Result<CallToolResult, ErrorData> {
         let error = error.into();
         reply::failure(&error, reply::hint(error.kind, &self.roots_in_words()))
     }

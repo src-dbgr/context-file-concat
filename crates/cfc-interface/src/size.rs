@@ -3,8 +3,8 @@
 /// A number of bytes: digits, optionally followed by `K`, `M` or `G` (powers of
 /// 1024; `KB`, `KiB` and lower case are read as well).
 ///
-/// The error is a sentence for whoever wrote the text; it is what the option of a
-/// command line (`--max-output`, `--max-file-size`) says about a value it refuses.
+/// The error is a sentence for whoever wrote the text: what an option that takes
+/// a size says about a value it refuses.
 pub fn parse_size(text: &str) -> Result<u64, String> {
     let digits_end = text
         .find(|character: char| !character.is_ascii_digit())

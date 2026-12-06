@@ -2,13 +2,13 @@
 //! a tool call.
 //!
 //! A result is text for the model, followed by the JSON of the machine interface of
-//! `cfc` (`cfc_cli::json`, described in docs/cli.md), which is the structured
+//! `cfc` (`cfc_interface::json`, described in docs/cli.md), which is the structured
 //! content of the result as well. A failure is the JSON of an error with `isError`
 //! set, followed by a hint where there is something the caller can do about it.
 //! Nothing is worded or shaped here that `cfc` words or shapes.
 
-use cfc_cli::error::{CliError, ErrorKind};
-use cfc_cli::json::ErrorOutput;
+use cfc_interface::error::{ErrorKind, Failure};
+use cfc_interface::json::ErrorOutput;
 use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::ErrorData;
 use serde::Serialize;
@@ -70,7 +70,7 @@ pub fn success<T: Serialize>(
 
 /// The result of a tool that failed with `error`: the JSON `cfc --json` writes for
 /// it, and what the caller can do about it, if anything.
-pub fn failure(error: &CliError, hint: Option<String>) -> Result<CallToolResult, ErrorData> {
+pub fn failure(error: &Failure, hint: Option<String>) -> Result<CallToolResult, ErrorData> {
     let output = ErrorOutput::from(error);
     let (content, value) = Structured::of(&output)?.into_result(None, hint)?;
     let mut result = CallToolResult::error(content);
@@ -99,8 +99,8 @@ pub fn hint(kind: ErrorKind, roots: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cfc_cli::json::TokensOutput;
     use cfc_core::CoreError;
+    use cfc_interface::json::TokensOutput;
     use serde_json::json;
 
     fn texts(result: &CallToolResult) -> Vec<String> {
@@ -140,7 +140,7 @@ mod tests {
 
     #[test]
     fn a_failure_is_the_error_of_cfc_and_what_to_do_about_it() {
-        let error: CliError = CoreError::OutputTooLarge { limit: 2048 }.into();
+        let error: Failure = CoreError::OutputTooLarge { limit: 2048 }.into();
         let result = failure(&error, hint(error.kind, "/work")).unwrap();
         assert_eq!(result.is_error, Some(true));
         let expected = json!({
@@ -165,7 +165,7 @@ mod tests {
         );
 
         // Nothing to add to a failure that says it all.
-        let cancelled = CliError::cancelled();
+        let cancelled = Failure::cancelled();
         let result = failure(&cancelled, hint(cancelled.kind, "/work")).unwrap();
         assert_eq!(texts(&result).len(), 1);
         assert_eq!(

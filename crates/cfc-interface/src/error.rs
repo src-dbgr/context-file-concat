@@ -1,46 +1,25 @@
-//! What a command fails with: a kind (which decides the exit code and is what a
-//! tool reads), a message for a person, and the details of the kind.
+//! What a front end fails with: a kind (which is what a program reads and acts
+//! on), a message for a person, and the details of the kind.
 
 use cfc_core::CoreError;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// The exit codes of `cfc`. They are part of its interface (docs/cli.md).
-pub mod exit_code {
-    /// The command did what it was asked to do.
-    pub const SUCCESS: u8 = 0;
-    /// The command failed while it ran: a file could not be read or written.
-    pub const FAILURE: u8 = 1;
-    /// The command line is not one of `cfc`, or names what cannot be: a pattern
-    /// that is no glob, a file that is not one of the project.
-    pub const USAGE: u8 = 2;
-    /// The document would be larger than `--max-output` allows.
-    pub const OUTPUT_TOO_LARGE: u8 = 3;
-    /// The run was interrupted (Ctrl-C) or asked to end (SIGTERM, SIGHUP): 128 +
-    /// SIGINT, as a shell reports an interrupted process. One code for all three,
-    /// as it is one outcome: the run was cancelled from outside and has tidied up.
-    pub const INTERRUPTED: u8 = 130;
-    /// Whoever read standard output has closed it before the output was complete
-    /// (`cfc . | head`): 128 + SIGPIPE, as a shell reports a process that the
-    /// signal ended. Nothing is said about it: nobody is listening.
-    pub const CLOSED_PIPE: u8 = 141;
-}
-
 /// What went wrong, as a tool tells it apart. The names are part of the JSON
 /// schema: one may be added, none is renamed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
-    /// The command line is invalid; for a front end without one, the arguments
-    /// it was called with are.
+    /// What the front end was asked is nothing it can do: a command line that is
+    /// none, arguments of a call that cannot be read.
     Usage,
     /// A pattern is not a valid glob.
     InvalidPattern,
-    /// A file named with `--file` is not one of the project; for a front end
-    /// that reads only where it is allowed to, a path is not one it may read.
+    /// A path that was named is not one of the project, or not one the front end
+    /// may read.
     OutsideProject,
-    /// A path named with `--file` is a directory.
+    /// A path that was named as a file is a directory, or no file at all.
     NotAFile,
-    /// The document would exceed `--max-output`.
+    /// The document, or the answer as a whole, would exceed the limit it was given.
     OutputTooLarge,
     /// The run was interrupted.
     Cancelled,
@@ -89,27 +68,11 @@ impl ErrorKind {
             ErrorKind::Internal => "internal",
         }
     }
-
-    /// The exit code of a command that fails this way.
-    pub fn exit_code(self) -> u8 {
-        match self {
-            ErrorKind::Usage
-            | ErrorKind::InvalidPattern
-            | ErrorKind::OutsideProject
-            | ErrorKind::NotAFile => exit_code::USAGE,
-            ErrorKind::OutputTooLarge => exit_code::OUTPUT_TOO_LARGE,
-            ErrorKind::Cancelled => exit_code::INTERRUPTED,
-            ErrorKind::ClosedPipe => exit_code::CLOSED_PIPE,
-            ErrorKind::Io | ErrorKind::Write | ErrorKind::InvalidUtf8 | ErrorKind::Internal => {
-                exit_code::FAILURE
-            }
-        }
-    }
 }
 
-/// The failure of a command.
+/// A failure of a front end.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CliError {
+pub struct Failure {
     /// What went wrong, for a program.
     pub kind: ErrorKind,
     /// What a person reads.
@@ -122,7 +85,7 @@ pub struct CliError {
     pub limit: Option<u64>,
 }
 
-impl CliError {
+impl Failure {
     /// A failure of `kind` with a message for a person.
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self {
@@ -134,7 +97,7 @@ impl CliError {
         }
     }
 
-    /// The command line is invalid.
+    /// What was asked is nothing the front end can do.
     pub fn usage(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Usage, message)
     }
@@ -187,7 +150,7 @@ impl CliError {
 
 /// An error of the core: its kind for the tool, its text for the person. The text
 /// is the one of the core; nothing is worded twice.
-impl From<CoreError> for CliError {
+impl From<CoreError> for Failure {
     fn from(error: CoreError) -> Self {
         let message = error.to_string();
         let (kind, path, pattern, limit) = match error {
@@ -224,23 +187,14 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn the_kinds_have_names_of_their_own_and_documented_exit_codes() {
+    fn the_kinds_have_names_of_their_own() {
         let names: HashSet<&str> = ErrorKind::ALL.iter().map(|kind| kind.name()).collect();
         assert_eq!(names.len(), ErrorKind::ALL.len());
-        for kind in ErrorKind::ALL {
-            assert!([1, 2, 3, 130, 141].contains(&kind.exit_code()), "{kind:?}");
-        }
-        assert_eq!(ErrorKind::Usage.exit_code(), 2);
-        assert_eq!(ErrorKind::InvalidPattern.exit_code(), 2);
-        assert_eq!(ErrorKind::OutputTooLarge.exit_code(), 3);
-        assert_eq!(ErrorKind::Cancelled.exit_code(), 130);
-        assert_eq!(ErrorKind::Io.exit_code(), 1);
-        assert_eq!(ErrorKind::ClosedPipe.exit_code(), 141);
     }
 
     #[test]
     fn an_error_of_the_core_keeps_its_text_and_its_details() {
-        let outside: CliError = CoreError::OutsideProject {
+        let outside: Failure = CoreError::OutsideProject {
             path: "/p/../etc".into(),
         }
         .into();
@@ -248,12 +202,12 @@ mod tests {
         assert_eq!(outside.message, "Outside the project: /p/../etc");
         assert_eq!(outside.path, Some(PathBuf::from("/p/../etc")));
 
-        let too_large: CliError = CoreError::OutputTooLarge { limit: 1536 }.into();
+        let too_large: Failure = CoreError::OutputTooLarge { limit: 1536 }.into();
         assert_eq!(too_large.kind, ErrorKind::OutputTooLarge);
         assert_eq!(too_large.limit, Some(1536));
         assert!(too_large.message.contains("1.5 KiB"));
 
-        let pattern: CliError = CoreError::InvalidPattern {
+        let pattern: Failure = CoreError::InvalidPattern {
             pattern: "a[".into(),
             message: "unclosed".into(),
         }
@@ -261,16 +215,16 @@ mod tests {
         assert_eq!(pattern.kind, ErrorKind::InvalidPattern);
         assert_eq!(pattern.pattern.as_deref(), Some("a["));
 
-        assert_eq!(CliError::cancelled().kind, ErrorKind::Cancelled);
+        assert_eq!(Failure::cancelled().kind, ErrorKind::Cancelled);
 
         // A reader that went away is told apart from a write that failed, by the
         // kind of the error and not by its text.
-        let closed = CliError::writing_stdout(io::ErrorKind::BrokenPipe, "Broken pipe");
+        let closed = Failure::writing_stdout(io::ErrorKind::BrokenPipe, "Broken pipe");
         assert_eq!(closed.kind, ErrorKind::ClosedPipe);
-        let full = CliError::writing_stdout(io::ErrorKind::StorageFull, "no space");
+        let full = Failure::writing_stdout(io::ErrorKind::StorageFull, "no space");
         assert_eq!(full.kind, ErrorKind::Write);
         assert_eq!(full.message, "Cannot write to standard output: no space");
-        let failed: CliError = CoreError::WorkerFailed {
+        let failed: Failure = CoreError::WorkerFailed {
             message: "it panicked".into(),
         }
         .into();

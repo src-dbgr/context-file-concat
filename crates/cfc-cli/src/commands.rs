@@ -8,11 +8,12 @@ use crate::cli::{command_names, ConcatArgs, PlanArgs, ProjectArgs, TokensArgs};
 use crate::diagnostics::Diagnostics;
 use crate::files_from;
 use crate::output::OutputFile;
-use cfc_cli::error::{CliError, ErrorKind};
-use cfc_cli::json::{ConcatOutput, PlanOutput, TokensOutput, VersionOutput, Warning};
-use cfc_cli::summary;
+use crate::version::VersionOutput;
 use cfc_core::token_counter::{count_tokens, TokenCountingWriter};
 use cfc_core::{CancellationToken, Concat, ConcatPlan, CoreError, Report};
+use cfc_interface::error::{ErrorKind, Failure};
+use cfc_interface::json::{ConcatOutput, PlanOutput, TokensOutput, Warning};
+use cfc_interface::summary;
 use serde::Serialize;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, StdoutLock, Write};
@@ -33,7 +34,7 @@ pub struct Context {
 
 /// The run of the facade `project` describes, with the list of `--files-from` read
 /// and its progress reported.
-fn run_of(project: &ProjectArgs, context: &Context) -> Result<Concat<'static>, CliError> {
+fn run_of(project: &ProjectArgs, context: &Context) -> Result<Concat<'static>, Failure> {
     let listed_files = match &project.files_from {
         Some(_) => Some(files_from::read(
             project.files_from_file().map(PathBuf::as_path),
@@ -49,9 +50,9 @@ fn run_of(project: &ProjectArgs, context: &Context) -> Result<Concat<'static>, C
 }
 
 /// `cfc concat`: generates the document.
-pub fn concat(args: &ConcatArgs, context: &Context) -> Result<(), CliError> {
+pub fn concat(args: &ConcatArgs, context: &Context) -> Result<(), Failure> {
     if context.json && args.output_is_stdout_by_name() {
-        return Err(CliError::usage(
+        return Err(Failure::usage(
             "with --json standard output carries the JSON: write the document to a file \
              (-o <FILE>) or ask for it in the JSON (--include-document)",
         ));
@@ -141,10 +142,10 @@ fn in_memory(
     plan: ConcatPlan<'_>,
     count: bool,
     cancel: &CancellationToken,
-) -> Result<Generated, CliError> {
+) -> Result<Generated, Failure> {
     let output = plan.run()?;
     let tokens = match count {
-        true => Some(count_tokens(&output.document, cancel).ok_or_else(CliError::cancelled)?),
+        true => Some(count_tokens(&output.document, cancel).ok_or_else(Failure::cancelled)?),
         false => None,
     };
     Ok(Generated {
@@ -162,7 +163,7 @@ fn streamed(
     mut destination: Destination,
     count: bool,
     cancel: &CancellationToken,
-) -> Result<Generated, CliError> {
+) -> Result<Generated, Failure> {
     let mut writer = BufWriter::with_capacity(BUFFER_SIZE, &mut destination);
     let written = if count {
         let mut counting = TokenCountingWriter::new(&mut writer, cancel);
@@ -187,7 +188,7 @@ fn streamed(
     let tokens = match tokens {
         // The count fails with nothing but a text that is none, which a document is
         // not: said as what it is, should it ever happen.
-        Some(Err(error)) => return Err(CliError::new(counting_failure(&error), error.to_string())),
+        Some(Err(error)) => return Err(Failure::new(counting_failure(&error), error.to_string())),
         Some(Ok(tokens)) => Some(tokens?),
         None => None,
     };
@@ -223,31 +224,31 @@ enum Destination {
 }
 
 impl Destination {
-    fn file(path: &Path) -> Result<Self, CliError> {
+    fn file(path: &Path) -> Result<Self, Failure> {
         // The path as a reader of the JSON can use it, wherever it runs.
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         match OutputFile::create(&path) {
             Ok(file) => Ok(Self::File { file, path }),
-            Err(error) => Err(CliError::writing(&path, error)),
+            Err(error) => Err(Failure::writing(&path, error)),
         }
     }
 
     /// The document is complete. Returns the file it is in now, if it is in one.
-    fn complete(self) -> Result<Option<PathBuf>, CliError> {
+    fn complete(self) -> Result<Option<PathBuf>, Failure> {
         match self {
             Self::File { file, path } => match file.commit() {
                 Ok(()) => Ok(Some(path)),
-                Err(error) => Err(CliError::writing(&path, error)),
+                Err(error) => Err(Failure::writing(&path, error)),
             },
             Self::Stdout(_) | Self::Nowhere => Ok(None),
         }
     }
 
     /// A write to this destination has failed with an error of `kind`.
-    fn write_failure(&self, kind: io::ErrorKind, reason: impl std::fmt::Display) -> CliError {
+    fn write_failure(&self, kind: io::ErrorKind, reason: impl std::fmt::Display) -> Failure {
         match self {
-            Self::File { path, .. } => CliError::writing(path, reason),
-            Self::Stdout(_) | Self::Nowhere => CliError::writing_stdout(kind, reason),
+            Self::File { path, .. } => Failure::writing(path, reason),
+            Self::Stdout(_) | Self::Nowhere => Failure::writing_stdout(kind, reason),
         }
     }
 }
@@ -271,7 +272,7 @@ impl Write for Destination {
 }
 
 /// `cfc plan`: what a run would do, without doing it.
-pub fn plan(args: &PlanArgs, context: &Context) -> Result<(), CliError> {
+pub fn plan(args: &PlanArgs, context: &Context) -> Result<(), Failure> {
     let plan = run_of(&args.project, context)?.plan()?;
     let files = plan.expected_files()?;
     if context.json {
@@ -303,7 +304,7 @@ pub fn plan(args: &PlanArgs, context: &Context) -> Result<(), CliError> {
 
 /// `cfc tokens`: counts the tokens of a file or of standard input, without holding
 /// the text.
-pub fn tokens(args: &TokensArgs, context: &Context) -> Result<(), CliError> {
+pub fn tokens(args: &TokensArgs, context: &Context) -> Result<(), Failure> {
     let input = args.input_file();
     let counted = match input {
         Some(path) => File::open(path)
@@ -312,13 +313,13 @@ pub fn tokens(args: &TokensArgs, context: &Context) -> Result<(), CliError> {
         None => count_tokens_of(io::stdin().lock(), &context.cancel),
     };
     let counted = counted.map_err(|error| match (error, input) {
-        (CountError::Cancelled, _) => CliError::cancelled(),
-        (CountError::Read(error), Some(path)) => CliError::reading(path, &error),
-        (CountError::Read(error), None) => CliError::new(
+        (CountError::Cancelled, _) => Failure::cancelled(),
+        (CountError::Read(error), Some(path)) => Failure::reading(path, &error),
+        (CountError::Read(error), None) => Failure::new(
             ErrorKind::Io,
             format!("Cannot read standard input: {error}"),
         ),
-        (CountError::NotUtf8, Some(path)) => CliError::new(
+        (CountError::NotUtf8, Some(path)) => Failure::new(
             ErrorKind::InvalidUtf8,
             format!(
                 "{} is not valid UTF-8: its tokens cannot be counted",
@@ -326,11 +327,11 @@ pub fn tokens(args: &TokensArgs, context: &Context) -> Result<(), CliError> {
             ),
         )
         .about(path),
-        (CountError::NotUtf8, None) => CliError::new(
+        (CountError::NotUtf8, None) => Failure::new(
             ErrorKind::InvalidUtf8,
             "Standard input is not valid UTF-8: its tokens cannot be counted",
         ),
-        (CountError::Failed(error), _) => CliError::new(ErrorKind::Internal, error.to_string()),
+        (CountError::Failed(error), _) => Failure::new(ErrorKind::Internal, error.to_string()),
     })?;
 
     if context.json {
@@ -346,7 +347,7 @@ pub fn tokens(args: &TokensArgs, context: &Context) -> Result<(), CliError> {
 }
 
 /// `cfc version`: what this tool is, and with `--json` what it can do.
-pub fn version(context: &Context) -> Result<(), CliError> {
+pub fn version(context: &Context) -> Result<(), Failure> {
     let version = env!("CARGO_PKG_VERSION");
     if context.json {
         return write_json(&VersionOutput::new(version, command_names()));
@@ -414,12 +415,12 @@ fn count_tokens_of(mut text: impl Read, cancel: &CancellationToken) -> Result<Co
 }
 
 /// Standard output did not take what a command wrote to it.
-fn stdout_failure(error: io::Error) -> CliError {
-    CliError::writing_stdout(error.kind(), error)
+fn stdout_failure(error: io::Error) -> Failure {
+    Failure::writing_stdout(error.kind(), error)
 }
 
 /// Writes `value` to standard output as one line of JSON.
-pub fn write_json(value: &impl Serialize) -> Result<(), CliError> {
+pub fn write_json(value: &impl Serialize) -> Result<(), Failure> {
     let mut stdout = BufWriter::new(io::stdout().lock());
     serde_json::to_writer(&mut stdout, value)
         .map_err(io::Error::from)

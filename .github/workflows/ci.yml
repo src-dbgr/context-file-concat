@@ -146,23 +146,28 @@ jobs:
           INSTA_UPDATE: "no"
         run: cargo test -p cfc-core --all-features --locked
       # The command line tool blocks, like the core it is made of: it needs no async
-      # runtime, and the MCP server, which shares its library, does not bring it one.
-      - name: cfc names no Tokio
+      # runtime, and neither does the library it shares with the MCP server
+      # (cfc-interface), which knows no front end and brings none of theirs along.
+      - name: cfc names no Tokio, cfc-interface nothing of a front end
         if: runner.os == 'Linux'
         run: |
-          if cargo tree -p cfc-cli -e normal --locked | grep -w tokio; then
-            echo "::error::cfc-cli depends on tokio"
+          if cargo tree -p cfc-cli -e normal --locked | grep -w -e tokio -e rmcp; then
+            echo "::error::cfc-cli depends on what only the MCP server needs"
             exit 1
           fi
-      # The documentation of the core is its API description, that of the library of
-      # the command line tool the description of what the front ends share, and that
-      # of the MCP server (a binary: its private items are documented) the map of its
-      # modules: no broken or private links in any of them.
-      - name: Documentation of cfc-core, cfc-cli and cfc-mcp (warnings are errors)
+          if cargo tree -p cfc-interface -e normal --locked | grep -w -e tokio -e rmcp -e clap -e ctrlc; then
+            echo "::error::cfc-interface depends on what only a front end needs"
+            exit 1
+          fi
+      # The documentation of the core is its API description, that of cfc-interface
+      # the description of what the front ends share, and that of the two front ends
+      # (binaries: their private items are documented) the map of their modules: no
+      # broken or private links in any of them.
+      - name: Documentation of cfc-core, cfc-interface, cfc-cli and cfc-mcp (warnings are errors)
         if: runner.os == 'Linux'
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc -p cfc-core -p cfc-cli -p cfc-mcp --no-deps --locked --all-features
+        run: cargo doc -p cfc-core -p cfc-interface -p cfc-cli -p cfc-mcp --no-deps --locked --all-features
 
   # Keeps `rust-version` in Cargo.toml honest: the locked dependency tree must build
   # with exactly that toolchain.
