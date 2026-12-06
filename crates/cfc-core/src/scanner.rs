@@ -77,6 +77,9 @@ const PROGRESS_UPDATE_THROTTLE: Duration = Duration::from_millis(100);
 /// matter: a full scan starts at the project root itself, a lazy load starts at one of
 /// its subdirectories. Keeping the two apart is what makes a lazily loaded level
 /// identical to the same level of a full scan.
+///
+/// The same holds for a scan of named entries ([`ScanRequest::entries`]): it lists
+/// what a full scan lists of them, and visits nothing else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanRequest {
     project_root: PathBuf,
@@ -85,6 +88,41 @@ pub struct ScanRequest {
     max_depth: Option<usize>,
     /// The depth of `start_dir` relative to `project_root`.
     start_depth: usize,
+    /// The only entries that are listed, with what lies below them; `None`: every
+    /// entry below `start_dir`.
+    only: Option<Arc<NamedEntries>>,
+}
+
+/// The entries a scan is limited to ([`ScanRequest::entries`]): paths of the
+/// project, none of them the root.
+#[derive(Debug, PartialEq, Eq)]
+struct NamedEntries {
+    named: HashSet<PathBuf>,
+    /// The directories on the way from the project root to a named entry: walked,
+    /// and listed only if they are named themselves or lie below a named entry.
+    leading: HashSet<PathBuf>,
+}
+
+impl NamedEntries {
+    /// `true` if the entry at `path`, `depth` levels below the project root, is
+    /// one of the named entries or lies below one.
+    fn cover(&self, path: &Path, depth: usize) -> bool {
+        path.ancestors()
+            .take(depth)
+            .any(|at_or_above| self.named.contains(at_or_above))
+    }
+
+    /// `true` for the entries the walk has to visit: the named ones, what lies
+    /// below them, and the directories that lead to them.
+    fn is_on_route(&self, path: &Path, depth: usize) -> bool {
+        self.leading.contains(path) || self.cover(path, depth)
+    }
+
+    /// `true` for the entries of the walk that are listed. `path` is on the route.
+    fn lists(&self, path: &Path, depth: usize) -> bool {
+        // All but the few that are on the route only because they lead somewhere.
+        !self.leading.contains(path) || self.cover(path, depth)
+    }
 }
 
 impl ScanRequest {
@@ -96,7 +134,57 @@ impl ScanRequest {
             project_root,
             max_depth,
             start_depth: 0,
+            only: None,
         }
+    }
+
+    /// A scan of the entries `paths` name, files or directories of the project at
+    /// `project_root`: it lists each of them that a scan of the whole project
+    /// lists, and for a directory everything such a scan lists below it. Nothing
+    /// else is listed, and nothing else is visited but the directories that lead
+    /// to the named entries (they are walked, as the rules of a project are those
+    /// of its directories from the root down, and not listed).
+    ///
+    /// The items are those of the full scan, by construction: an entry the full
+    /// scan does not list is not listed here either, be it named or below a named
+    /// directory. That is so for an entry an ignore file or a pattern hides, for
+    /// one in a directory that is hidden, for what a version control system keeps
+    /// for itself, for what lies behind a link to a directory, and for what is not
+    /// there. A caller learns that from the listing: the entry is not in it.
+    ///
+    /// This is for a caller that knows which part of a large project it wants: the
+    /// cost is that of the named directories and of the way to them, not that of
+    /// the project.
+    ///
+    /// A path is relative to the project root, or absolute. It has to be one of the
+    /// project by the rule of [`directory_level`](Self::directory_level), or the
+    /// request is refused. A
+    /// path that names the project root itself asks for all of it: the request is
+    /// then that of [`project`](Self::project).
+    pub fn entries<P: Into<PathBuf>>(
+        project_root: impl Into<PathBuf>,
+        paths: impl IntoIterator<Item = P>,
+    ) -> Result<Self, CoreError> {
+        let project_root = project_root.into();
+        let mut named = HashSet::new();
+        let mut leading = HashSet::new();
+        for path in paths {
+            let (path, depth) = path_below(&project_root, &project_root.join(path.into()))?;
+            if depth == 0 {
+                return Ok(Self::project(project_root, None));
+            }
+            leading.extend(
+                path.ancestors()
+                    .skip(1)
+                    .take(depth - 1)
+                    .map(Path::to_path_buf),
+            );
+            named.insert(path);
+        }
+        Ok(Self {
+            only: Some(Arc::new(NamedEntries { named, leading })),
+            ..Self::project(project_root, None)
+        })
     }
 
     /// A scan of the direct children of `directory`, which must lie inside
@@ -120,6 +208,7 @@ impl ScanRequest {
             start_dir,
             max_depth: Some(1),
             start_depth,
+            only: None,
         })
     }
 
@@ -144,9 +233,14 @@ impl ScanRequest {
     }
 
     /// `true` for the entries the walk has to visit: the directories leading from the
-    /// project root to the start directory, and everything below the start directory.
-    fn is_on_route(&self, path: &Path) -> bool {
-        path.starts_with(&self.start_dir) || self.start_dir.starts_with(path)
+    /// project root to the start directory, and everything below the start directory;
+    /// of that, for a scan of named entries, what leads to them, they themselves and
+    /// what lies below them. `depth` is the depth of the entry below the project root.
+    fn is_on_route(&self, path: &Path, depth: usize) -> bool {
+        match &self.only {
+            None => path.starts_with(&self.start_dir) || self.start_dir.starts_with(path),
+            Some(only) => only.is_on_route(path, depth),
+        }
     }
 }
 
@@ -489,6 +583,9 @@ struct WalkSettings<'a> {
     /// Entries up to and including this depth (the start directory of the scan and
     /// the directories leading to it) are walked but neither counted nor reported.
     start_depth: usize,
+    /// The only entries that are counted and reported, with what lies below them
+    /// (what leads to them is walked); `None`: all of them.
+    only: Option<Arc<NamedEntries>>,
     /// Files larger than this many bytes are counted as skipped and not reported.
     max_file_size: u64,
     /// The project the scan keeps to; `None` if it lists whatever is there.
@@ -684,6 +781,14 @@ where
         // incrementing the counter. This prevents inflating the scanned count with
         // directories that are not part of the result.
         if entry.depth() <= settings.start_depth {
+            continue;
+        }
+        // Neither are the directories that only lead to a named entry.
+        if settings
+            .only
+            .as_ref()
+            .is_some_and(|only| !only.lists(entry.path(), entry.depth()))
+        {
             continue;
         }
 
@@ -997,6 +1102,7 @@ impl DirectoryScanner {
         let walk_rules = Arc::clone(&rules);
         let settings = WalkSettings {
             start_depth: request.start_depth,
+            only: request.only.clone(),
             max_file_size: self.max_file_size,
             project,
             cancellation: Cancellation::requested_by(cancel),
@@ -1009,7 +1115,7 @@ impl DirectoryScanner {
         walker_builder.filter_entry(move |entry| {
             // Stay on the route to the start directory. Entries beside it are not
             // part of this scan, so they must not activate a pattern either.
-            if !route.is_on_route(entry.path()) {
+            if !route.is_on_route(entry.path(), entry.depth()) {
                 return false;
             }
             let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
@@ -1081,6 +1187,7 @@ mod tests {
     {
         let settings = WalkSettings {
             start_depth,
+            only: None,
             max_file_size,
             project: None,
             cancellation: Cancellation::requested_by(&cancel),
@@ -2312,6 +2419,7 @@ mod tests {
     fn walk_settings(cancel: &CancellationToken, batch_limits: BatchLimits) -> WalkSettings<'_> {
         WalkSettings {
             start_depth: 0,
+            only: None,
             max_file_size: DEFAULT_MAX_FILE_SIZE,
             project: None,
             cancellation: Cancellation::requested_by(cancel),
@@ -3005,5 +3113,264 @@ mod tests {
         // What is not listed has no levels.
         assert_eq!(level(".git"), [] as [&str; 0]);
         assert_eq!(level(".git/hooks"), [] as [&str; 0]);
+    }
+
+    // =========================================================================
+    // SECTION: A scan of named entries
+    // =========================================================================
+
+    /// A project with everything a scan decides about: ignore files at several
+    /// levels, a custom pattern, a file beyond the size limit, metadata of a
+    /// version control system and, where there are links, a linked directory.
+    fn project_for_named_scans() -> (TempDir, PathBuf) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path().join("project");
+        for (file, content) in [
+            (".gitignore", "target/\n*.log\n"),
+            (".git/config", "[core]\n"),
+            ("README.md", "# readme\n"),
+            ("build.log", "log\n"),
+            ("src/main.rs", "fn main() {}\n"),
+            ("src/lib.rs", "pub fn lib() {}\n"),
+            ("src/.gitignore", "generated/\n!keep.log\n"),
+            ("src/keep.log", "kept\n"),
+            ("src/trace.log", "hidden\n"),
+            ("src/core/a.rs", "// a\n"),
+            ("src/core/deep/b.rs", "// b\n"),
+            (
+                "src/core/deep/big.txt",
+                "0123456789ABCDEF0123456789ABCDEF\n",
+            ),
+            ("src/core/notes.custom", "custom\n"),
+            ("src/generated/code.rs", "// generated\n"),
+            ("target/debug/out.bin", "bin\n"),
+            ("docs/guide.md", "# guide\n"),
+            ("docs/api/index.md", "# api\n"),
+            ("empty/.keep-out.log", "hidden\n"),
+        ] {
+            write_file(&root, file, content);
+        }
+        fs::create_dir_all(root.join("hollow")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("docs", root.join("linked-docs")).unwrap();
+        (temp_dir, root)
+    }
+
+    fn scanner_for_named_scans() -> DirectoryScanner {
+        DirectoryScanner::new(HashSet::from(["*.custom".to_string()])).with_max_file_size(25)
+    }
+
+    /// Everything an item says, to compare items by.
+    type Listed = (PathBuf, bool, bool, u64, usize, Option<PathBuf>);
+
+    /// What a scan by `request` lists and leaves out, by path, sorted.
+    fn outcome(scanner: &DirectoryScanner, request: &ScanRequest) -> (Vec<Listed>, Vec<PathBuf>) {
+        let listing = scanner
+            .scan(request, &CancellationToken::new(), |_| {})
+            .unwrap();
+        let mut items: Vec<Listed> = listing
+            .items
+            .into_iter()
+            .map(|item| {
+                (
+                    item.path,
+                    item.is_directory,
+                    item.is_binary,
+                    item.size,
+                    item.depth,
+                    item.parent,
+                )
+            })
+            .collect();
+        items.sort();
+        let mut too_large: Vec<PathBuf> = listing
+            .too_large
+            .into_iter()
+            .map(|item| item.path)
+            .collect();
+        too_large.sort();
+        (items, too_large)
+    }
+
+    /// A scan of named entries lists what the scan of the project lists of them
+    /// and below them, item for item, whatever is named: files, directories, what
+    /// is hidden, what is not there, entries inside one another.
+    #[test]
+    fn a_scan_of_named_entries_is_that_part_of_the_scan_of_the_project() {
+        let (_temp_dir, root) = project_for_named_scans();
+        let selections: &[&[&str]] = &[
+            &["src"],
+            &["src/main.rs"],
+            &["src/core", "docs/guide.md"],
+            &["src/core/deep/b.rs", "src/core/deep/big.txt", "README.md"],
+            &["src", "src/core", "src/core/a.rs"],
+            &["src/core/deep", "src"],
+            &["docs", "hollow", "empty"],
+            // What a scan does not list: hidden by an ignore file, in a hidden
+            // directory, hidden by a pattern, of a version control system, not
+            // there, and what lies behind a link to a directory.
+            &["target", "build.log", "src/trace.log", "src/keep.log"],
+            &[
+                "target/debug/out.bin",
+                "src/generated",
+                "src/generated/code.rs",
+            ],
+            &[
+                "src/core/notes.custom",
+                ".git",
+                ".git/config",
+                "missing",
+                "missing/x",
+            ],
+            &["linked-docs", "linked-docs/guide.md"],
+            &[],
+        ];
+        for keep_to_project in [false, true] {
+            let scanner = scanner_for_named_scans().with_keep_to_project(keep_to_project);
+            let (all, all_too_large) = outcome(&scanner, &ScanRequest::project(&root, None));
+            for selection in selections {
+                let named: Vec<PathBuf> = selection.iter().map(|name| root.join(name)).collect();
+                let is_named = |path: &Path| named.iter().any(|named| path.starts_with(named));
+                let expected: Vec<Listed> = all
+                    .iter()
+                    .filter(|item| is_named(&item.0))
+                    .cloned()
+                    .collect();
+                let expected_too_large: Vec<PathBuf> = all_too_large
+                    .iter()
+                    .filter(|path| is_named(path))
+                    .cloned()
+                    .collect();
+
+                // Relative to the root or absolute: a path of the project.
+                let request = ScanRequest::entries(&root, selection.iter().copied()).unwrap();
+                assert_eq!(request, ScanRequest::entries(&root, &named).unwrap());
+                let (items, too_large) = outcome(&scanner, &request);
+                assert_eq!(items, expected, "{selection:?}");
+                assert_eq!(too_large, expected_too_large, "{selection:?}");
+            }
+        }
+
+        // And it has listed something of each kind.
+        let (items, too_large) = outcome(
+            &scanner_for_named_scans(),
+            &ScanRequest::entries(&root, ["src", "docs/guide.md", "target"]).unwrap(),
+        );
+        let names: Vec<String> = items
+            .iter()
+            .map(|item| {
+                let below = item.0.strip_prefix(&root).unwrap();
+                below.to_string_lossy().replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "docs/guide.md",
+                "src",
+                "src/.gitignore",
+                "src/core",
+                "src/core/a.rs",
+                "src/core/deep",
+                "src/core/deep/b.rs",
+                "src/keep.log",
+                "src/lib.rs",
+                "src/main.rs",
+            ]
+        );
+        assert_eq!(too_large, [root.join("src/core/deep/big.txt")]);
+        let depth_of = |name: &str| {
+            let item = items.iter().find(|item| item.0 == root.join(name));
+            item.unwrap().4
+        };
+        assert_eq!((depth_of("src"), depth_of("src/core/deep/b.rs")), (1, 4));
+    }
+
+    /// The patterns that are reported as active are those that decided about an
+    /// entry of the scan: what lies beside the named entries activates none.
+    #[test]
+    fn a_scan_of_named_entries_activates_the_patterns_of_its_entries_only() {
+        let (_temp_dir, root) = project_for_named_scans();
+        let scanner =
+            DirectoryScanner::new(HashSet::from(["*.custom".to_string(), "*.md".to_string()]));
+        let active = |names: &[&str]| {
+            scanner
+                .scan(
+                    &ScanRequest::entries(&root, names.iter().copied()).unwrap(),
+                    &CancellationToken::new(),
+                    |_| {},
+                )
+                .unwrap()
+                .active_ignore_patterns
+        };
+        assert_eq!(active(&["src"]), HashSet::from(["*.custom".to_string()]));
+        assert_eq!(active(&["docs"]), HashSet::from(["*.md".to_string()]));
+        assert_eq!(active(&["src/main.rs"]), HashSet::new());
+    }
+
+    /// Only what is named is visited, and the way to it: a directory beside it is
+    /// not read. (It cannot be: reading it fails.)
+    #[cfg(unix)]
+    #[test]
+    fn a_scan_of_named_entries_visits_nothing_beside_them() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_temp_dir, root) = project_for_named_scans();
+        let visited = Mutex::new(Vec::new());
+        let scanner = DirectoryScanner::new_with_throttle(HashSet::new(), Duration::ZERO);
+        let listing = scanner
+            .scan(
+                &ScanRequest::entries(&root, ["src/core/deep"]).unwrap(),
+                &CancellationToken::new(),
+                |progress| visited.lock().unwrap().push(progress.files_scanned),
+            )
+            .unwrap();
+        // The named directory and its two files: what leads to it is not counted.
+        assert_eq!(listing.items.len() + listing.too_large.len(), 3);
+        assert_eq!(visited.lock().unwrap().last(), Some(&3));
+
+        // A directory that cannot be read is no obstacle beside the way.
+        let locked = root.join("docs");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let listing = scanner.scan(
+            &ScanRequest::entries(&root, ["src/main.rs"]).unwrap(),
+            &CancellationToken::new(),
+            |_| {},
+        );
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(listing.unwrap().items.len(), 1);
+    }
+
+    /// A named entry is a path of the project, or the request is refused; the root
+    /// itself is all of the project.
+    #[test]
+    fn a_scan_of_named_entries_takes_paths_of_the_project() {
+        let root = Path::new("/project");
+        for outside in ["../elsewhere", "src/../../elsewhere", "src/.."] {
+            assert!(
+                matches!(
+                    ScanRequest::entries(root, [outside]),
+                    Err(CoreError::OutsideProject { .. })
+                ),
+                "{outside}"
+            );
+        }
+        assert!(matches!(
+            ScanRequest::entries(root, [root.join("src/../../etc")]),
+            Err(CoreError::OutsideProject { .. })
+        ));
+        assert!(matches!(
+            ScanRequest::entries(root, ["/elsewhere/file"]),
+            Err(CoreError::PathStrip { .. })
+        ));
+        assert_eq!(
+            ScanRequest::entries(root, [root.to_path_buf(), root.join("src")]).unwrap(),
+            ScanRequest::project(root, None)
+        );
+        // `.` and doubled separators name no other entry.
+        assert_eq!(
+            ScanRequest::entries(root, [root.join("./src//main.rs")]).unwrap(),
+            ScanRequest::entries(root, [root.join("src/main.rs")]).unwrap()
+        );
     }
 }
