@@ -902,6 +902,83 @@ fn named_vcs_metadata_is_reported_and_not_read() {
     assert!(ended.status.success(), "{}", ended.stderr);
 }
 
+/// The root of a call is no way around it: a directory in what git keeps for
+/// itself is no project of this server, under any name, there or not, and the
+/// server does not start on one.
+#[test]
+fn a_root_in_vcs_metadata_is_refused() {
+    let fixture = Fixture::new();
+    let project = fixture.project();
+    fs::create_dir_all(project.join(".git/info")).unwrap();
+    fs::write(project.join(".git/config"), "token = SECRET_TOKEN\n").unwrap();
+    fs::write(project.join(".git/info/exclude"), "# SECRET_TOKEN\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(".git", project.join("gdir")).unwrap();
+    let mut client = fixture.client();
+
+    let mut roots = vec![
+        json!("project/.git"),
+        json!("project/.GIT"),
+        json!("project/.git/info"),
+        json!("project/.git/missing"),
+        json!(project.join(".git")),
+    ];
+    if cfg!(unix) {
+        roots.extend([
+            json!("project/gdir"),
+            json!("project/gdir/info"),
+            json!("project/gdir/missing"),
+        ]);
+    }
+    for root in &roots {
+        for (tool, more) in [
+            ("plan", json!({})),
+            ("concat", json!({"files": ["config"]})),
+            ("concat", json!({"use_ignore_files": false, "tree": false})),
+            ("plan", json!({"content_contains": "SECRET_TOKEN"})),
+            ("plan", json!({"content_contains": "nothing like this"})),
+        ] {
+            let mut arguments = more.clone();
+            arguments["root"] = root.clone();
+            let result = client.call(tool, arguments.clone());
+            let (error, hint) = result.failed("vcs_metadata");
+            assert!(
+                !result.0.to_string().contains("SECRET_TOKEN"),
+                "{arguments}"
+            );
+            assert!(error["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Inside version control metadata: "));
+            assert!(hint.unwrap().contains(".git"), "{arguments}");
+        }
+    }
+    // What is not there and not in there is what it was: a failure to read it.
+    client
+        .call("plan", json!({"root": "project/missing"}))
+        .failed("io");
+    assert!(client.call("plan", json!({"root": "project"})).0["isError"] == false);
+    client.close();
+
+    // A server on such a directory would serve nothing.
+    for root in [project.join(".git"), project.join(".git/info")] {
+        let output = Command::new(env!("CARGO_BIN_EXE_cfc-mcp"))
+            .arg("--root")
+            .arg(&root)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.starts_with("cfc-mcp: cannot serve the root ")
+                && stderr.contains("version control"),
+            "{stderr}"
+        );
+    }
+}
+
 /// The tree of a document is that of the project unless a call asks for the tree
 /// of its selection: the facade draws both.
 #[test]

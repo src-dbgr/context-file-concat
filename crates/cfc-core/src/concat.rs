@@ -258,6 +258,9 @@ impl<'a> Concat<'a> {
     ///   fail: the [`Report`] names the entry with [`SkipReason::VcsMetadata`],
     ///   and nothing of it has been opened. Every other file is as it was: one
     ///   that is named is embedded, whatever it is called.
+    ///   The root is no way around it: a run whose root is such a directory, lies
+    ///   in one or leads into one fails with [`CoreError::VcsMetadata`], whether
+    ///   the root exists or not.
     /// - Of the ignore files ([`ignore_files`](Self::ignore_files)) only the
     ///   `.gitignore` and `.ignore` files inside the project decide, and none of
     ///   them through a link that leads out of it. The global gitignore of the user
@@ -548,6 +551,8 @@ impl<'a> Concat<'a> {
     /// the document on request.
     ///
     /// Fails with [`CoreError::Io`] if the root is not a directory, with
+    /// [`CoreError::VcsMetadata`] if the run keeps to its project and the root
+    /// lies in the metadata of a version control system, with
     /// [`CoreError::InvalidPattern`] if a pattern is not a valid glob, with
     /// [`CoreError::OutsideProject`] if a path of
     /// [`only_files`](Self::only_files) is not one of the project (or, for a run
@@ -589,6 +594,13 @@ impl<'a> Concat<'a> {
             }
         };
 
+        // A run that keeps to its project reads nothing of what a version control
+        // system keeps for itself, so such a directory is no project of its own
+        // either. Said before the root is looked at: the answer is no way to tell
+        // what is in there.
+        if keep_to_project && crate::vcs::lies_in_vcs_metadata(&root) {
+            return Err(CoreError::VcsMetadata { path: root });
+        }
         // Absolute and without `.` or `..`: the tree is headed by the name of the
         // directory, and the paths of the files are shown relative to its parent.
         let root = resolve_root(&root)?;
@@ -2854,6 +2866,59 @@ mod tests {
             told(&root, &searched.report),
             [".git/config (vcs_metadata)"]
         );
+    }
+
+    /// The root is no way around it: a run that keeps to its project has no
+    /// project in what a version control system keeps for itself, by whatever
+    /// name it gets there and whether the directory is there or not. Any other
+    /// run scans the directory it is given.
+    #[test]
+    fn a_root_in_vcs_metadata_is_no_project_of_a_run_that_keeps_to_its_project() {
+        let (_dir, root) = repository_with_secrets();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(".git", root.join("gdir")).unwrap();
+        let mut roots = vec![".git", ".GIT", ".git/hooks", ".git/missing", "legacy/.hg"];
+        if cfg!(unix) {
+            roots.extend(["gdir", "gdir/hooks", "gdir/missing"]);
+        }
+        for inside in roots {
+            let project = root.join(inside);
+            let kept = || concat(&project).keep_to_project(true);
+            for run in [
+                kept(),
+                kept().only_files(["config"]),
+                kept().content_contains("hunter2"),
+                kept().ignore_files(false).tree(false),
+            ] {
+                assert_eq!(
+                    run.plan().err(),
+                    Some(CoreError::VcsMetadata {
+                        path: project.clone()
+                    }),
+                    "{inside}"
+                );
+            }
+            let scanned = DirectoryScanner::new(HashSet::new())
+                .with_keep_to_project(true)
+                .scan(
+                    &ScanRequest::project(&project, None),
+                    &CancellationToken::new(),
+                    |_| {},
+                );
+            assert!(
+                matches!(scanned, Err(CoreError::VcsMetadata { .. })),
+                "{inside}"
+            );
+        }
+        // Somebody who names it for themselves gets it.
+        let free = concat(&root.join(".git")).run().unwrap();
+        assert!(free.document.contains("hunter2"));
+        // And the project beside it is one.
+        assert!(concat(&root).keep_to_project(true).run().is_ok());
+        assert!(concat(&root.join("src"))
+            .keep_to_project(true)
+            .run()
+            .is_ok());
     }
 
     /// A link is another name for what it leads to. A run that keeps to its

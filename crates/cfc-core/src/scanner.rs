@@ -954,6 +954,10 @@ impl DirectoryScanner {
     ///   the caller says where the scan may read them
     ///   ([`with_parent_ignore_files_within`](Self::with_parent_ignore_files_within)).
     ///
+    /// - A project root that lies in such metadata, is such a directory or leads
+    ///   into one is not scanned: the scan fails with [`CoreError::VcsMetadata`].
+    ///   (Any other scan lists what is in a `.git` it is asked for.)
+    ///
     /// This is for a caller that reads a project on behalf of somebody who must not
     /// read anything else. It says what is so when the scan passes an entry: it is
     /// no protection against a project that is changed while it is read.
@@ -1076,6 +1080,13 @@ impl DirectoryScanner {
         F: FnMut(ScanProgress),
         B: Fn(Vec<FileItem>) + Sync,
     {
+        // A scan that keeps to its project lists nothing a version control system
+        // keeps for itself: not as an entry, and not as the project.
+        if self.keep_to_project && vcs::lies_in_vcs_metadata(request.project_root()) {
+            return Err(CoreError::VcsMetadata {
+                path: request.project_root().to_path_buf(),
+            });
+        }
         let mut walker_builder = ignore::WalkBuilder::new(request.project_root());
 
         let rules = Arc::new(IgnoreRules::new(

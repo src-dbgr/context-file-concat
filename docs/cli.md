@@ -172,7 +172,7 @@ Standard error has one audience at a time: a person (lines that begin with `cfc:
 | ---- | ---------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
 | 0    | success (also `--help` and `--version`)                                                              | -                                                   |
 | 1    | the run failed: something could not be read or written, a text to count is not UTF-8                 | `io`, `write`, `invalid_utf8`, `internal`           |
-| 2    | the arguments are invalid, or name what cannot be: a pattern that is no glob, a `--file` that is not a path of the project | `usage`, `invalid_pattern`, `outside_project`, `not_a_file` |
+| 2    | the arguments are invalid, or name what cannot be: a pattern that is no glob, a `--file` that is not a path of the project | `usage`, `invalid_pattern`, `outside_project`, `not_a_file`, `vcs_metadata` |
 | 3    | the document would be larger than `--max-output`                                                     | `output_too_large`                                  |
 | 130  | interrupted (Ctrl-C) or told to end (SIGTERM, SIGHUP)                                                | `cancelled`                                         |
 | 141  | whoever read standard output closed it before the output was complete (`cfc . \| head`)              | - (nobody is there to read it)                      |
@@ -371,6 +371,7 @@ cfc path/to/project --json --file ../elsewhere.txt     # exit code 2
 | `usage`            | 2         | the command line is invalid                                                      |
 | `invalid_pattern`  | 2         | a pattern of `--ignore`, `--include` or `--tree-ignore` is not a valid glob      |
 | `outside_project`  | 2         | a `--file` is not below `ROOT`, or lies behind a directory that is a symbolic link |
+| `vcs_metadata`     | 2         | the project root lies in what a version control system keeps for itself (`.git`), for a run that keeps to its project: the MCP server ([docs/mcp.md](./mcp.md#what-the-server-reads-the-security-model)). `cfc` does not report it: `cfc .git` scans the directory it is given |
 | `not_a_file`       | 2         | a named path is neither a file nor a directory (a FIFO, a device), for a run that keeps to its project: the MCP server. `cfc` does not report it (before `directories_in_files`: a `--file` that names a directory) |
 | `output_too_large` | 3         | the document would exceed `--max-output`                                         |
 | `cancelled`        | 130       | the run was interrupted                                                          |

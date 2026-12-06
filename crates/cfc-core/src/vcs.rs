@@ -57,6 +57,43 @@ pub(crate) fn lies_in_metadata(below: &Path) -> bool {
         .any(|component| is_metadata(component.as_os_str()))
 }
 
+/// `true` if `path` names what a version control system keeps for itself, or
+/// something inside it: by its names as they are written, or by the names of what
+/// it leads to.
+///
+/// This is the question about a directory that is to be a project for a caller
+/// that must not read such metadata (a run that keeps to its project,
+/// [`Concat::keep_to_project`](crate::Concat::keep_to_project); a server, about
+/// the directories it serves and the roots its calls name). The rule about the
+/// entries of a project is of no use if the project may be `.git` itself.
+///
+/// The whole path is judged, not the part below some directory: there is nothing
+/// to scan in a directory that lies in such metadata, wherever that is.
+///
+/// - The names as written decide first, without the file system: `.git/info`,
+///   `.GIT`, and a path in there that does not exist (so that the answer does not
+///   tell what exists in there).
+/// - Then the path as the file system resolves it, for a path that gets there
+///   under other names: through a link (`gdir -> .git`), or by the short name
+///   Windows keeps for a long one (`GIT~1`), which resolving replaces by the name
+///   on disk. Where the path does not exist, the part of it that does is
+///   resolved, so that the answer is the same for what exists behind such a name
+///   and what does not.
+///
+/// A relative path is taken from the working directory. Whoever must not look at
+/// a path at all (it may lie outside of what the caller may read) decides that
+/// before asking this.
+pub fn lies_in_vcs_metadata(path: &Path) -> bool {
+    let Ok(path) = std::path::absolute(path) else {
+        return false;
+    };
+    lies_in_metadata(&path)
+        || path
+            .ancestors()
+            .find_map(|existing| existing.canonicalize().ok())
+            .is_some_and(|resolved| lies_in_metadata(&resolved))
+}
+
 /// The entry that makes a directory the root of a Git repository.
 const GIT: &str = ".git";
 
@@ -79,6 +116,50 @@ pub(crate) fn exclude_file(repository: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A directory lies in such metadata by its names, in any case, whether it is
+    /// there or not, and by where it leads.
+    #[test]
+    fn a_directory_in_vcs_metadata_is_told_by_its_names_and_by_where_it_leads() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(project.join(".git/info")).unwrap();
+        std::fs::create_dir_all(project.join("src")).unwrap();
+
+        for inside in [
+            ".git",
+            ".git/info",
+            ".git/missing",
+            ".git/missing/deeper",
+            ".GIT",
+            ".Git/info",
+            "src/.hg",
+            "missing/.svn/pristine",
+        ] {
+            assert!(lies_in_vcs_metadata(&project.join(inside)), "{inside}");
+        }
+        for beside in ["", "src", "src/missing", "missing", ".github", "git"] {
+            assert!(!lies_in_vcs_metadata(&project.join(beside)), "{beside}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(".git", project.join("gdir")).unwrap();
+            symlink(project.join(".git/info"), project.join("src/info")).unwrap();
+            symlink("src", project.join("to-src")).unwrap();
+            for inside in [
+                "gdir",
+                "gdir/info",
+                "gdir/missing",
+                "src/info",
+                "to-src/info",
+            ] {
+                assert!(lies_in_vcs_metadata(&project.join(inside)), "{inside}");
+            }
+            assert!(!lies_in_vcs_metadata(&project.join("to-src")));
+            assert!(!lies_in_vcs_metadata(&project.join("to-src/missing")));
+        }
+    }
 
     #[test]
     fn the_names_of_metadata_are_told_from_the_names_of_content() {

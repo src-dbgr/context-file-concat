@@ -241,3 +241,4 @@ pub use search::{
     is_blank, select_files, ContentSearch, ContentSearchRequest, FileNameMatcher, SearchEngine,
 };
 pub use tree_generator::{TreeGenerator, TreeScope, UnknownTreeScope};
+pub use vcs::lies_in_vcs_metadata;
