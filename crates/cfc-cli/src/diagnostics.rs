@@ -8,9 +8,9 @@
 //! Nothing written here can fail a command: if standard error is gone, what was to
 //! be said is not said.
 
-use cfc_cli::error::{CliError, ErrorKind};
-use cfc_cli::json::{Event, Warning};
 use cfc_core::Progress;
+use cfc_interface::error::{ErrorKind, Failure};
+use cfc_interface::json::{Event, Warning};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -132,7 +132,7 @@ impl Diagnostics {
 
     /// The command has failed. A reader of standard output that went away is not
     /// told that it went away.
-    pub fn failed(&self, error: &CliError) {
+    pub fn failed(&self, error: &Failure) {
         if error.kind == ErrorKind::ClosedPipe {
             return;
         }

@@ -1,0 +1,652 @@
+---
+source: crates/cfc-mcp/tests/mcp.rs
+expression: "portable(&listed[\"tools\"], &fixture.base)"
+---
+[
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "Concatenate files into a document"
+    },
+    "description": "Concatenates the text files of a project directory into one document for a language model and returns it: the directory tree of the project, then every selected file under its path. The second text block of the result is a JSON summary of the run: the files in the document, the files left out and why, its size, and its token count if `count_tokens` is set. Respects .gitignore, leaves out binary files. Fails with the error kind `output_too_large` if the answer (the document and the summary with its list of files) would be larger than the output limit of the server (or `max_output_bytes`): call `plan` with the same arguments first to see the size and to narrow the selection. Read-only: the document is returned, nothing is written to disk.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "absolute_paths": {
+          "default": false,
+          "description": "Whether the files are headed by their full paths instead of paths that begin with the name of the project directory.",
+          "type": "boolean"
+        },
+        "binary_markers": {
+          "default": false,
+          "description": "Whether a binary file gets a block with a marker in the document instead of being left out of it.",
+          "type": "boolean"
+        },
+        "case_sensitive": {
+          "default": false,
+          "description": "Whether `name_contains` and `content_contains` tell upper case from lower case.",
+          "type": "boolean"
+        },
+        "content_contains": {
+          "description": "Take only files whose content contains this text (plain text, not a regular expression). This reads the files.",
+          "type": "string"
+        },
+        "count_tokens": {
+          "default": false,
+          "description": "Whether the tokens of the document are counted (cl100k_base) and reported in the summary of the run.",
+          "type": "boolean"
+        },
+        "extensions": {
+          "default": [],
+          "description": "Take only files with one of these extensions, written `rs` or `.rs`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "files": {
+          "description": "Take only these files: paths relative to `root` with `/` between the names (the `relative_path` of a plan), or absolute paths below `root`. A file named here is taken even if an ignore rule hides it; the other filters still apply. Default: every file is a candidate.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "format": {
+          "default": "plain",
+          "description": "The layout of the document: `plain` (the default: each file under a line with its path), `markdown` (a heading and a fenced code block per file) or `xml` (a `<file path=\"...\">` element per file).",
+          "enum": [
+            "plain",
+            "markdown",
+            "xml"
+          ],
+          "type": "string"
+        },
+        "header": {
+          "default": false,
+          "description": "Whether the document begins with a line that names the time it was generated at. Off by default, so that the same project gives the same document.",
+          "type": "boolean"
+        },
+        "ignore": {
+          "default": [],
+          "description": "Leave out what these patterns match (gitignore syntax), on top of the project's .gitignore files: such entries are neither embedded nor shown in the directory tree. Example: `[\"target/\", \"*.lock\"]`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "include": {
+          "default": [],
+          "description": "Take only files these patterns match. gitignore syntax, anchored at the root: `src/` (everything below src), `*.rs`, `/docs/*.md`, `!*_test.rs` (takes back what another pattern took). Default: every file is a candidate.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "max_file_size": {
+          "description": "Leave out files larger than this many bytes. Default: 20 MiB.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_output_bytes": {
+          "description": "Refuse to generate a document larger than this many bytes (error kind `output_too_large`). The limit of the server, which the server instructions name, is the default and the most that can be asked for.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name_contains": {
+          "description": "Take only files whose name contains this text.",
+          "type": "string"
+        },
+        "prune_empty_dirs": {
+          "default": false,
+          "description": "Whether directories without files are left out of the directory tree.",
+          "type": "boolean"
+        },
+        "root": {
+          "description": "The project directory: an absolute path, or one relative to the first directory the server serves. It has to lie inside one of the directories the server serves (the server instructions name them). Default: the first of them.",
+          "type": "string"
+        },
+        "tree": {
+          "default": true,
+          "description": "Whether the document begins with the directory tree of the project (of all of it, not only of the selected files).",
+          "type": "boolean"
+        },
+        "tree_ignore": {
+          "default": [],
+          "description": "Hide what these patterns match (gitignore syntax) from the directory tree, and from the tree only: a file they match is still embedded.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "use_ignore_files": {
+          "default": true,
+          "description": "Whether .gitignore and .ignore files decide what is listed. With `false` everything on disk is, build directories and the content of `.git` included.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "name": "concat",
+    "outputSchema": {
+      "$defs": {
+        "ConcatCounts": {
+          "properties": {
+            "embedded": {
+              "type": "integer"
+            },
+            "skipped": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "embedded",
+            "skipped"
+          ],
+          "type": "object"
+        },
+        "FileEntry": {
+          "properties": {
+            "display_path": {
+              "type": "string"
+            },
+            "in_document": {
+              "type": "boolean"
+            },
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "relative_path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "size": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "skipped": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Skipped"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "path",
+            "relative_path",
+            "display_path",
+            "size",
+            "in_document",
+            "skipped"
+          ],
+          "type": "object"
+        },
+        "Skipped": {
+          "properties": {
+            "message": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reason": {
+              "type": "string"
+            },
+            "size": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "reason"
+          ],
+          "type": "object"
+        },
+        "Tokens": {
+          "properties": {
+            "count": {
+              "type": "integer"
+            },
+            "encoding": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "encoding",
+            "count"
+          ],
+          "type": "object"
+        },
+        "Warning": {
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "message",
+            "path"
+          ],
+          "type": "object"
+        }
+      },
+      "properties": {
+        "bytes": {
+          "type": "integer"
+        },
+        "command": {
+          "type": "string"
+        },
+        "counts": {
+          "$ref": "#/$defs/ConcatCounts"
+        },
+        "document": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "files": {
+          "items": {
+            "$ref": "#/$defs/FileEntry"
+          },
+          "type": "array"
+        },
+        "format": {
+          "type": "string"
+        },
+        "output": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "root": {
+          "type": "string"
+        },
+        "schema_version": {
+          "type": "integer"
+        },
+        "tokens": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Tokens"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "warnings": {
+          "items": {
+            "$ref": "#/$defs/Warning"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "root",
+        "format",
+        "output",
+        "bytes",
+        "tokens",
+        "counts",
+        "files",
+        "warnings",
+        "document"
+      ],
+      "type": "object"
+    },
+    "title": "Concatenate files into a document"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "Count tokens"
+    },
+    "description": "Counts the tokens of a text in the cl100k_base encoding (the tokenizer of GPT-4 and GPT-3.5; for other models the count is an estimate). To count the tokens of a document of `concat`, set `count_tokens` there instead of passing the document here. Read-only.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "description": "The text whose tokens are counted.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "name": "count_tokens",
+    "outputSchema": {
+      "$defs": {
+        "Tokens": {
+          "properties": {
+            "count": {
+              "type": "integer"
+            },
+            "encoding": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "encoding",
+            "count"
+          ],
+          "type": "object"
+        }
+      },
+      "properties": {
+        "bytes": {
+          "type": "integer"
+        },
+        "command": {
+          "type": "string"
+        },
+        "input": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "schema_version": {
+          "type": "integer"
+        },
+        "tokens": {
+          "$ref": "#/$defs/Tokens"
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "input",
+        "bytes",
+        "tokens"
+      ],
+      "type": "object"
+    },
+    "title": "Count tokens"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "Plan a document"
+    },
+    "description": "Lists what a `concat` call with the same arguments would do, without generating the document: every file of the project directory that passes the filters (path, size, whether it would be in the document, and if not why: binary, too_large, link_out_of_project, special_file), and the size the document would have (`estimated_bytes`). Respects .gitignore. The scan looks at the beginning of each file to tell text from binary; files are read in full only if `content_contains` is set. Call this first: check `estimated_bytes` against the output limit of the server, and narrow the selection (include, extensions, ignore, files) until the document is as small as you need it. The list itself counts against the limit too: a project of very many files has to be narrowed down to be listed. Read-only.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "absolute_paths": {
+          "default": false,
+          "description": "Whether the files are headed by their full paths instead of paths that begin with the name of the project directory.",
+          "type": "boolean"
+        },
+        "binary_markers": {
+          "default": false,
+          "description": "Whether a binary file gets a block with a marker in the document instead of being left out of it.",
+          "type": "boolean"
+        },
+        "case_sensitive": {
+          "default": false,
+          "description": "Whether `name_contains` and `content_contains` tell upper case from lower case.",
+          "type": "boolean"
+        },
+        "content_contains": {
+          "description": "Take only files whose content contains this text (plain text, not a regular expression). This reads the files.",
+          "type": "string"
+        },
+        "extensions": {
+          "default": [],
+          "description": "Take only files with one of these extensions, written `rs` or `.rs`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "files": {
+          "description": "Take only these files: paths relative to `root` with `/` between the names (the `relative_path` of a plan), or absolute paths below `root`. A file named here is taken even if an ignore rule hides it; the other filters still apply. Default: every file is a candidate.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "format": {
+          "default": "plain",
+          "description": "The layout of the document: `plain` (the default: each file under a line with its path), `markdown` (a heading and a fenced code block per file) or `xml` (a `<file path=\"...\">` element per file).",
+          "enum": [
+            "plain",
+            "markdown",
+            "xml"
+          ],
+          "type": "string"
+        },
+        "header": {
+          "default": false,
+          "description": "Whether the document begins with a line that names the time it was generated at. Off by default, so that the same project gives the same document.",
+          "type": "boolean"
+        },
+        "ignore": {
+          "default": [],
+          "description": "Leave out what these patterns match (gitignore syntax), on top of the project's .gitignore files: such entries are neither embedded nor shown in the directory tree. Example: `[\"target/\", \"*.lock\"]`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "include": {
+          "default": [],
+          "description": "Take only files these patterns match. gitignore syntax, anchored at the root: `src/` (everything below src), `*.rs`, `/docs/*.md`, `!*_test.rs` (takes back what another pattern took). Default: every file is a candidate.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "max_file_size": {
+          "description": "Leave out files larger than this many bytes. Default: 20 MiB.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name_contains": {
+          "description": "Take only files whose name contains this text.",
+          "type": "string"
+        },
+        "prune_empty_dirs": {
+          "default": false,
+          "description": "Whether directories without files are left out of the directory tree.",
+          "type": "boolean"
+        },
+        "root": {
+          "description": "The project directory: an absolute path, or one relative to the first directory the server serves. It has to lie inside one of the directories the server serves (the server instructions name them). Default: the first of them.",
+          "type": "string"
+        },
+        "tree": {
+          "default": true,
+          "description": "Whether the document begins with the directory tree of the project (of all of it, not only of the selected files).",
+          "type": "boolean"
+        },
+        "tree_ignore": {
+          "default": [],
+          "description": "Hide what these patterns match (gitignore syntax) from the directory tree, and from the tree only: a file they match is still embedded.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "use_ignore_files": {
+          "default": true,
+          "description": "Whether .gitignore and .ignore files decide what is listed. With `false` everything on disk is, build directories and the content of `.git` included.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "name": "plan",
+    "outputSchema": {
+      "$defs": {
+        "FileEntry": {
+          "properties": {
+            "display_path": {
+              "type": "string"
+            },
+            "in_document": {
+              "type": "boolean"
+            },
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "relative_path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "size": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "skipped": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Skipped"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "path",
+            "relative_path",
+            "display_path",
+            "size",
+            "in_document",
+            "skipped"
+          ],
+          "type": "object"
+        },
+        "PlanCounts": {
+          "properties": {
+            "left_out": {
+              "type": "integer"
+            },
+            "selected": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "selected",
+            "left_out"
+          ],
+          "type": "object"
+        },
+        "Skipped": {
+          "properties": {
+            "message": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reason": {
+              "type": "string"
+            },
+            "size": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "reason"
+          ],
+          "type": "object"
+        }
+      },
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "counts": {
+          "$ref": "#/$defs/PlanCounts"
+        },
+        "estimated_bytes": {
+          "type": "integer"
+        },
+        "files": {
+          "items": {
+            "$ref": "#/$defs/FileEntry"
+          },
+          "type": "array"
+        },
+        "format": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        },
+        "schema_version": {
+          "type": "integer"
+        },
+        "total_bytes": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "root",
+        "format",
+        "estimated_bytes",
+        "total_bytes",
+        "counts",
+        "files"
+      ],
+      "type": "object"
+    },
+    "title": "Plan a document"
+  }
+]

@@ -1,9 +1,17 @@
 [workspace]
 # The root package is the application; the crates below are what it is built from.
-members = [".", "crates/cfc-core", "crates/cfc-cli", "crates/cfc-test-support"]
+members = [
+    ".",
+    "crates/cfc-core",
+    "crates/cfc-interface",
+    "crates/cfc-cli",
+    "crates/cfc-mcp",
+    "crates/cfc-test-support",
+]
 # What a plain `cargo build`, `cargo test` or `cargo clippy` in the root works on: the
-# application, its core and the command line tool.
-default-members = [".", "crates/cfc-core", "crates/cfc-cli"]
+# application, its core, the command line tool and the MCP server (with the library
+# the two share).
+default-members = [".", "crates/cfc-core", "crates/cfc-interface", "crates/cfc-cli", "crates/cfc-mcp"]
 resolver = "2"
 
 # What all packages of the workspace share. The bundle metadata of the application
@@ -23,6 +31,7 @@ homepage = "https://github.com/src-dbgr/context-file-concat"
 # what it uses (`<name>.workspace = true`) and the features it needs of it.
 [workspace.dependencies]
 cfc-core = { path = "crates/cfc-core" }
+cfc-interface = { path = "crates/cfc-interface" }
 cfc-test-support = { path = "crates/cfc-test-support" }
 
 # Web-View Architecture
@@ -59,6 +68,21 @@ open = "5.3"
 clap = "4.5"
 ctrlc = "3.5"
 
+# The MCP server (crates/cfc-mcp): the protocol (the official Rust SDK, with the
+# features the server names: none of its defaults, which bring chrono and base64
+# along), and paths that Windows resolves without the `\\?\` in front where they
+# can do without it.
+# Cargo.lock holds three packages below their newest release, each for a reason:
+# tokio-util at 0.7.19 (0.7.20 needs Tokio 1.51, and Tokio stays where the
+# application has it), uuid at 1.26 (1.27 needs Rust 1.89, see `rust-version`) and
+# hybrid-array at 0.4.10 (0.4.11 needs a newer typenum than the application has).
+# `cargo update` moves them: move them back (`cargo update <name> --precise ...`)
+# or move what holds them.
+rmcp = { version = "3.12", default-features = false }
+# The schemas of the JSON (the version rmcp is made with).
+schemars = "1.0"
+dunce = "1.0"
+
 # Tests
 insta = { version = "1.43", features = ["redactions", "filters"] }
 proptest = "1.7"
@@ -86,7 +110,8 @@ keywords = ["llm", "context", "files", "concatenation", "development"]
 categories = ["development-tools", "command-line-utilities"]
 publish = false
 # `cargo run` in the root starts the application, as it did when the application was
-# the only binary of the default members (the other one is `cfc`, crates/cfc-cli).
+# the only binary of the default members (the others are `cfc`, crates/cfc-cli, and
+# `cfc-mcp`, crates/cfc-mcp).
 default-run = "context-file-concat"
 
 [dependencies]

@@ -1,6 +1,7 @@
 //! Provides the functionality for recursively scanning directories.
 
 use crate::cancellation::Cancellation;
+use crate::confinement::{Entry, IgnoreFiles, Project};
 use crate::file_detection::is_text_file;
 use crate::{CancellationToken, CoreError, FileItem, IgnoreRules, DEFAULT_MAX_FILE_SIZE};
 use std::collections::{BTreeMap, HashSet};
@@ -36,6 +37,16 @@ pub struct ScanListing {
     /// limit of the scanner, in the order of the walk. Whether they are binary has
     /// not been looked at (`is_binary` is `false`).
     pub too_large: Vec<FileItem>,
+    /// The links that are not among the items because they lead out of the project,
+    /// in the order of the walk: nothing, unless the scan keeps to its project
+    /// ([`DirectoryScanner::with_keep_to_project`]). What they lead to has not been
+    /// looked at (`is_binary` is `false`, the size is that of the link).
+    pub links_out_of_project: Vec<FileItem>,
+    /// The entries that are not among the items because they are neither files nor
+    /// directories (a FIFO, a socket, a device, or a link to one), in the order of
+    /// the walk: nothing, unless the scan keeps to its project. None of them has
+    /// been opened.
+    pub special_files: Vec<FileItem>,
 }
 
 /// What a scan that delivers its items in batches has to say at its end
@@ -47,6 +58,10 @@ pub struct ScanSummary {
     pub active_ignore_patterns: HashSet<String>,
     /// See [`ScanListing::too_large`].
     pub too_large: Vec<FileItem>,
+    /// See [`ScanListing::links_out_of_project`].
+    pub links_out_of_project: Vec<FileItem>,
+    /// See [`ScanListing::special_files`].
+    pub special_files: Vec<FileItem>,
 }
 
 const PROGRESS_UPDATE_THROTTLE: Duration = Duration::from_millis(100);
@@ -190,6 +205,8 @@ pub struct DirectoryScanner {
     ignore_patterns: HashSet<String>,
     /// Whether the ignore files of the project and of the user decide as well.
     respect_ignore_files: bool,
+    /// Whether the scan keeps to its project (see [`crate::confinement`]).
+    keep_to_project: bool,
     /// Files larger than this many bytes are not listed.
     max_file_size: u64,
     /// The minimum time between two progress reports.
@@ -455,6 +472,8 @@ struct WalkSettings<'a> {
     start_depth: usize,
     /// Files larger than this many bytes are counted as skipped and not reported.
     max_file_size: u64,
+    /// The project the scan keeps to; `None` if it lists whatever is there.
+    project: Option<Project>,
     cancellation: Cancellation<'a>,
     /// The minimum time between two progress reports.
     progress_throttle: Duration,
@@ -474,7 +493,7 @@ struct WalkSettings<'a> {
 /// goes on, see [`classify_alongside`]; a batch is delivered when that is known for
 /// all of its entries, so every item that leaves the scan is final.
 ///
-/// Returns the files the walk left out for their size.
+/// Returns the entries the walk left out ([`LeftOut`]).
 ///
 /// [`CoreError::WorkerFailed`] if the thread that watches the age of the batches
 /// cannot be started; nothing is walked then.
@@ -483,7 +502,7 @@ fn stream_walker_results<F>(
     settings: &WalkSettings,
     progress_callback: F,
     on_batch: &(dyn Fn(Vec<FileItem>) + Sync),
-) -> Result<Vec<FileItem>, CoreError>
+) -> Result<LeftOut, CoreError>
 where
     F: FnMut(ScanProgress),
 {
@@ -611,25 +630,25 @@ fn hand_over_aged_batches(open_batch: &Mutex<OpenBatch>, max_age: Duration, walk
 /// The loop of a scan: lists the entries of `walker` in its order, reports the
 /// progress and stops when the scan is cancelled. The entries are added to
 /// `open_batch`, which hands them over in batches (see [`BatchLimits`]);
-/// `FileItem::is_binary` is left `false` here. Returns the files that were left out
-/// because they are larger than the size limit.
+/// `FileItem::is_binary` is left `false` here. Returns the entries that were left
+/// out of the batches ([`LeftOut`]).
 fn walk_entries<F>(
     walker: impl Iterator<Item = Result<ignore::DirEntry, ignore::Error>>,
     settings: &WalkSettings,
     mut progress_callback: F,
     open_batch: &Mutex<OpenBatch>,
-) -> Vec<FileItem>
+) -> LeftOut
 where
     F: FnMut(ScanProgress),
 {
-    let mut too_large = Vec::new();
+    let mut left_out = LeftOut::default();
     let mut files_scanned = 0;
     let mut last_update = Instant::now();
 
     for result in walker {
         if settings.cancellation.is_cancelled() {
             // What has not been handed over yet is not going to be looked at either.
-            return too_large;
+            return left_out;
         }
 
         let entry = match result {
@@ -659,7 +678,7 @@ where
             let path_str = entry.path().to_string_lossy().into_owned();
             progress_callback(ScanProgress {
                 files_scanned,
-                large_files_skipped: too_large.len(),
+                large_files_skipped: left_out.too_large.len(),
                 current_scanning_path: path_str,
             });
             last_update = Instant::now();
@@ -689,17 +708,42 @@ where
             parent: entry.path().parent().map(PathBuf::from),
         };
         if !item.is_directory && item.size > settings.max_file_size {
-            too_large.push(item);
+            left_out.too_large.push(item);
             continue;
         }
+        let kind = ContentKind::of(&metadata);
+        // Before the entry is handed over: nobody opens what a scan that keeps to
+        // its project leaves aside, not even to tell whether it is text.
+        if let Some(project) = settings.project.as_ref().filter(|_| !item.is_directory) {
+            match project.entry(&item.path, metadata.file_type()) {
+                Entry::Ordinary => {}
+                Entry::LinkOutOfProject => {
+                    left_out.links_out_of_project.push(item);
+                    continue;
+                }
+                Entry::Special => {
+                    left_out.special_files.push(item);
+                    continue;
+                }
+            }
+        }
 
-        lock(open_batch).push(ListedEntry {
-            item,
-            kind: ContentKind::of(&metadata),
-        });
+        lock(open_batch).push(ListedEntry { item, kind });
     }
     lock(open_batch).close();
-    too_large
+    left_out
+}
+
+/// The entries a walk has visited and not handed over, each kind in the order of
+/// the walk.
+#[derive(Debug, Default)]
+struct LeftOut {
+    /// Files larger than the size limit.
+    too_large: Vec<FileItem>,
+    /// Links that lead out of the project, where the scan keeps to it.
+    links_out_of_project: Vec<FileItem>,
+    /// What is neither a file nor a directory, where the scan keeps to its project.
+    special_files: Vec<FileItem>,
 }
 
 impl DirectoryScanner {
@@ -709,6 +753,7 @@ impl DirectoryScanner {
         Self {
             ignore_patterns,
             respect_ignore_files: true,
+            keep_to_project: false,
             max_file_size: DEFAULT_MAX_FILE_SIZE,
             progress_throttle: PROGRESS_UPDATE_THROTTLE,
             batch_limits: BATCH_LIMITS,
@@ -728,6 +773,33 @@ impl DirectoryScanner {
     /// Replaces the size limit: files larger than `max_file_size` bytes are not listed.
     pub fn with_max_file_size(mut self, max_file_size: u64) -> Self {
         self.max_file_size = max_file_size;
+        self
+    }
+
+    /// Whether the scan keeps to its project. `false` by default: a project is
+    /// whatever its directory leads to. With `true` the scan opens nothing but
+    /// regular files inside the project directory:
+    ///
+    /// - A symbolic link that leads out of the project is not listed, and nothing of
+    ///   what it leads to is read, not even to tell text from binary; the result
+    ///   names it ([`ScanListing::links_out_of_project`]). Where a link leads is
+    ///   decided by a [`Boundary`](crate::Boundary) around the project directory:
+    ///   step by step, without looking at what lies outside, so that a link out of
+    ///   the project is one whether its target exists or not. A link that leads
+    ///   into the project stays an entry, and so does one that leads to nothing
+    ///   inside it.
+    /// - An entry that is neither a file nor a directory (a FIFO, a socket, a
+    ///   device, or a link to one) is not listed and not opened; the result names
+    ///   it ([`ScanListing::special_files`]).
+    /// - Of the ignore files only the `.gitignore` and `.ignore` files inside the
+    ///   project are read, and none of them through a link that leads out of it.
+    ///   The global gitignore of the user and `.git/info/exclude` are not.
+    ///
+    /// This is for a caller that reads a project on behalf of somebody who must not
+    /// read anything else. It says what is so when the scan passes an entry: it is
+    /// no protection against a project that is changed while it is read.
+    pub fn with_keep_to_project(mut self, keep: bool) -> Self {
+        self.keep_to_project = keep;
         self
     }
 
@@ -758,28 +830,10 @@ impl DirectoryScanner {
     where
         F: FnMut(ScanProgress),
     {
-        self.scan_until(
-            request,
-            Cancellation::requested_by(cancel),
-            progress_callback,
-        )
-    }
-
-    /// [`Self::scan`], ended by whatever `cancellation` stands for.
-    pub(crate) fn scan_until<F>(
-        &self,
-        request: &ScanRequest,
-        cancellation: Cancellation<'_>,
-        progress_callback: F,
-    ) -> Result<ScanListing, CoreError>
-    where
-        F: FnMut(ScanProgress),
-    {
         let collected = Mutex::new(Vec::new());
-        let summary =
-            self.scan_in_batches_until(request, cancellation, progress_callback, |batch| {
-                lock(&collected).extend(batch);
-            })?;
+        let summary = self.scan_in_batches(request, cancel, progress_callback, |batch| {
+            lock(&collected).extend(batch);
+        })?;
         let items = collected
             .into_inner()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -787,6 +841,8 @@ impl DirectoryScanner {
             items,
             active_ignore_patterns: summary.active_ignore_patterns,
             too_large: summary.too_large,
+            links_out_of_project: summary.links_out_of_project,
+            special_files: summary.special_files,
         })
     }
 
@@ -835,26 +891,6 @@ impl DirectoryScanner {
         F: FnMut(ScanProgress),
         B: Fn(Vec<FileItem>) + Sync,
     {
-        self.scan_in_batches_until(
-            request,
-            Cancellation::requested_by(cancel),
-            progress_callback,
-            on_batch,
-        )
-    }
-
-    /// [`Self::scan_in_batches`], ended by whatever `cancellation` stands for.
-    pub(crate) fn scan_in_batches_until<F, B>(
-        &self,
-        request: &ScanRequest,
-        cancellation: Cancellation<'_>,
-        progress_callback: F,
-        on_batch: B,
-    ) -> Result<ScanSummary, CoreError>
-    where
-        F: FnMut(ScanProgress),
-        B: Fn(Vec<FileItem>) + Sync,
-    {
         let mut walker_builder = ignore::WalkBuilder::new(request.project_root());
 
         let rules = Arc::new(IgnoreRules::new(
@@ -862,14 +898,26 @@ impl DirectoryScanner {
             &self.ignore_patterns,
         ));
 
+        let project = self
+            .keep_to_project
+            .then(|| Project::at(request.project_root()));
+        // The walk reads the ignore files itself, wherever they are and whatever
+        // they are. A scan that keeps to its project reads them here instead, the
+        // ones it may read ([`IgnoreFiles`]), and applies them in the filter below.
+        let read_by_the_walk = self.respect_ignore_files && project.is_none();
+        let ignore_files = project
+            .clone()
+            .filter(|_| self.respect_ignore_files)
+            .map(|project| IgnoreFiles::of(request.project_root(), project));
+
         walker_builder
             .max_depth(request.max_depth_from_project_root())
             .hidden(false)
             .parents(false)
-            .ignore(self.respect_ignore_files)
-            .git_global(self.respect_ignore_files)
-            .git_ignore(self.respect_ignore_files)
-            .git_exclude(self.respect_ignore_files)
+            .ignore(read_by_the_walk)
+            .git_global(read_by_the_walk)
+            .git_ignore(read_by_the_walk)
+            .git_exclude(read_by_the_walk)
             .require_git(false) // CRITICAL: Don't require a .git repo to exist.
             .follow_links(false);
 
@@ -880,7 +928,8 @@ impl DirectoryScanner {
         let settings = WalkSettings {
             start_depth: request.start_depth,
             max_file_size: self.max_file_size,
-            cancellation,
+            project,
+            cancellation: Cancellation::requested_by(cancel),
             progress_throttle: self.progress_throttle,
             batch_limits: self.batch_limits,
         };
@@ -894,15 +943,25 @@ impl DirectoryScanner {
                 return false;
             }
             let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+            // The ignore files first, as where the walk reads them: what they hide
+            // activates no pattern.
+            if ignore_files
+                .as_ref()
+                .is_some_and(|files| files.ignore(entry.path(), is_dir))
+            {
+                return false;
+            }
             !walk_rules.ignores_entry(entry.path(), is_dir)
         });
 
         let walker = walker_builder.build();
 
-        let too_large = stream_walker_results(walker, &settings, progress_callback, &on_batch)?;
+        let left_out = stream_walker_results(walker, &settings, progress_callback, &on_batch)?;
         Ok(ScanSummary {
             active_ignore_patterns: rules.matched_patterns(),
-            too_large,
+            too_large: left_out.too_large,
+            links_out_of_project: left_out.links_out_of_project,
+            special_files: left_out.special_files,
         })
     }
 }
@@ -948,6 +1007,7 @@ mod tests {
         let settings = WalkSettings {
             start_depth,
             max_file_size,
+            project: None,
             cancellation: Cancellation::requested_by(&cancel),
             progress_throttle,
             batch_limits: BATCH_LIMITS,
@@ -2178,6 +2238,7 @@ mod tests {
         WalkSettings {
             start_depth: 0,
             max_file_size: DEFAULT_MAX_FILE_SIZE,
+            project: None,
             cancellation: Cancellation::requested_by(cancel),
             progress_throttle: PROGRESS_UPDATE_THROTTLE,
             batch_limits,
@@ -2544,5 +2605,144 @@ mod tests {
                 item.path
             );
         }
+    }
+
+    /// A scanner that keeps to its project lists no link that leads out of it and
+    /// opens nothing behind one; it names them instead. Links into the project and
+    /// links that lead nowhere are entries as before. The default follows every
+    /// link, as the test above says.
+    #[cfg(unix)]
+    #[test]
+    fn links_that_lead_out_of_the_project_are_left_aside_on_request() {
+        use std::os::unix::fs::symlink;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path().join("project");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let outside = temp_dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("binary"), b"\x00\x01\x02").unwrap();
+        fs::write(root.join("text"), "plain text").unwrap();
+
+        symlink(outside.join("binary"), root.join("to_binary")).unwrap();
+        symlink(&outside, root.join("to_directory")).unwrap();
+        // Out of the project by a relative path, and by way of another link.
+        symlink("../../outside/binary", root.join("sub/relative")).unwrap();
+        symlink("../to_binary", root.join("sub/hop")).unwrap();
+        symlink("../text", root.join("sub/inside")).unwrap();
+        // To nothing: inside the project, outside of it (directly, behind a
+        // directory that is a link, and by way of another link), and to itself.
+        symlink("missing", root.join("broken")).unwrap();
+        symlink(outside.join("missing"), root.join("broken_out")).unwrap();
+        symlink("../to_directory/missing", root.join("sub/broken_behind")).unwrap();
+        symlink("../broken_out", root.join("sub/broken_hop")).unwrap();
+        symlink(root.join("loop"), root.join("loop")).unwrap();
+
+        let scan = |scanner: DirectoryScanner| {
+            let listing = scanner
+                .scan(
+                    &ScanRequest::project(&root, None),
+                    &CancellationToken::new(),
+                    |_| {},
+                )
+                .unwrap();
+            let names = |items: &[FileItem]| {
+                let mut names: Vec<(String, bool)> = items
+                    .iter()
+                    .map(|item| {
+                        let name = item.path.strip_prefix(&root).unwrap();
+                        (name.to_str().unwrap().to_string(), item.is_binary)
+                    })
+                    .collect();
+                names.sort();
+                names
+            };
+            (names(&listing.items), names(&listing.links_out_of_project))
+        };
+        let entry = |name: &str, is_binary: bool| (name.to_string(), is_binary);
+
+        let (items, left_aside) = scan(DirectoryScanner::new(HashSet::new()));
+        assert_eq!(items.len(), 12);
+        assert!(items.contains(&entry("to_binary", true)));
+        assert!(left_aside.is_empty());
+
+        let (items, left_aside) =
+            scan(DirectoryScanner::new(HashSet::new()).with_keep_to_project(true));
+        assert_eq!(
+            items,
+            [
+                entry("broken", false),
+                entry("loop", false),
+                entry("sub", false),
+                entry("sub/inside", false),
+                entry("text", false),
+            ]
+        );
+        // What they lead to was not looked at: none of them is known to be binary.
+        // A link out of the project is one whether there is something at its end
+        // or not.
+        assert_eq!(
+            left_aside,
+            [
+                entry("broken_out", false),
+                entry("sub/broken_behind", false),
+                entry("sub/broken_hop", false),
+                entry("sub/hop", false),
+                entry("sub/relative", false),
+                entry("to_binary", false),
+                entry("to_directory", false),
+            ]
+        );
+
+        // The answer does not change when the target appears.
+        fs::write(outside.join("missing"), "now it is there").unwrap();
+        let (again, left_aside_again) =
+            scan(DirectoryScanner::new(HashSet::new()).with_keep_to_project(true));
+        assert_eq!((again, left_aside_again), (items, left_aside));
+    }
+
+    /// The boundary is the root as the file system resolves it, so a project that
+    /// is scanned through a link keeps its own links.
+    #[cfg(unix)]
+    #[test]
+    fn the_project_of_a_linked_root_is_the_directory_behind_the_link() {
+        use std::os::unix::fs::symlink;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path().join("project");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("text"), "plain text").unwrap();
+        fs::write(temp_dir.path().join("beside"), "not of the project").unwrap();
+        symlink(root.join("text"), root.join("inside")).unwrap();
+        symlink(temp_dir.path().join("beside"), root.join("outside")).unwrap();
+        let link = temp_dir.path().join("link");
+        symlink(&root, &link).unwrap();
+
+        let project = Project::at(&link);
+        assert_eq!(project.named_entry(&link.join("inside")), Entry::Ordinary);
+        assert_eq!(
+            project.named_entry(&link.join("outside")),
+            Entry::LinkOutOfProject
+        );
+        // No link, nothing that leads anywhere.
+        assert_eq!(project.named_entry(&link.join("text")), Entry::Ordinary);
+        assert_eq!(project.named_entry(&link.join("missing")), Entry::Ordinary);
+        // A link that leads to nothing: where it would lead decides.
+        symlink("not-there", root.join("broken")).unwrap();
+        symlink("../not-there", root.join("broken-out")).unwrap();
+        assert_eq!(project.named_entry(&link.join("broken")), Entry::Ordinary);
+        assert_eq!(
+            project.named_entry(&link.join("broken-out")),
+            Entry::LinkOutOfProject
+        );
+        // In a circle: nowhere, so not out of the project either.
+        symlink("circle", root.join("circle")).unwrap();
+        assert_eq!(project.named_entry(&link.join("circle")), Entry::Ordinary);
+        // A root that is not there has nothing inside it.
+        let nowhere = Project::at(&temp_dir.path().join("missing"));
+        assert_eq!(
+            nowhere.named_entry(&link.join("inside")),
+            Entry::LinkOutOfProject
+        );
     }
 }
