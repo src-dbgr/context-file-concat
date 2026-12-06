@@ -113,6 +113,10 @@ project/
 
 `--tree-ignore` hides from either tree; `--prune-empty-dirs` has nothing to prune in the tree of a selection; `--no-tree` leaves the tree out and cannot be combined with `--tree`.
 
+#### What a run of named files costs
+
+A run that is given its files by name (`--file`, `--files-from`) and does not show the project (`--no-tree` or `--tree selection`) does not walk the project. It walks the named directories and the directories that lead to what is named, and nothing else: one file of the Linux kernel (97,000 files) takes 14 ms instead of 1.2 s, a list of 2,400 of its files 0.3 s. What such a run embeds and reports is what it would after a scan of everything, by construction: the ignore files of every directory on the way are read, and a named entry is listed exactly if the scan of the project lists it. Only the tree of the project needs the project: with `--file` and the default tree the whole of `ROOT` is scanned, as before.
+
 The document is streamed: it is written while it is generated and never held in memory as a whole, also with `--tokens` (the tokens are counted while the document passes; the count is exactly the one of `cfc tokens` for the finished file). Only `--include-document` builds it in memory, as the JSON has to carry it.
 
 An output file inside the project is not embedded: `cfc . -o context.txt` leaves `context.txt` out of the document and out of the tree, so the document does not hold the document of the run before. The same goes for a link that is given as the output file (the link and the file it leads to), and for the temporary files beside the output file, those of this run and those another run left there or is writing. If there was a document or a link to leave out, the run says so (a line on standard error, `warnings` in the JSON). Only the file of this run is left out: a document that an earlier run wrote under another name is a file of the project like any other, unless a pattern ignores it.
@@ -445,6 +449,7 @@ A reader that closes standard output before the output is complete (`cfc . | hea
 
 - Always pass `--json`, and read standard output to its end: one object. Decide by the exit code and by the presence of `error`; show `error.message` to the user, act on `error.kind`.
 - Pass the same options to `plan` and to `concat`: a plan is then the plan of that run. `plan` is cheap (it is a scan; no file is read without `--grep`), so it can answer "what would this selection weigh" while the user is still choosing.
+- For a selection of files and folders, name them (`--file`, `--files-from -`; directories where `features` has `directories_in_files`) and pass `--tree selection` (`tree_selection`) or `--no-tree`: the run then costs what the selection costs, not what the project costs, and its tree is no larger than its selection. Do not plan the whole project to filter it by prefix.
 - To get the document, let `cfc` write it to a file (`-o`, atomically) and read `output` from the JSON, or ask for it in the JSON (`--include-document`) if it is small enough to be held twice. To learn only its size and token count, pass neither.
 - To cancel, send SIGTERM or SIGINT (on Windows Ctrl-Break) and wait for the process: it ends with 130 and leaves no partial file. Killing it outright (SIGKILL, `destroyForcibly`) may leave a temporary file beside the output file.
 - Ask `cfc version --json` once, and rely on what `features` names. Hand over a long selection with `--files-from -` (the `relative_path` of a plan is what it takes), and follow a long run with `--progress`.

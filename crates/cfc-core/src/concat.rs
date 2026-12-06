@@ -92,7 +92,9 @@ type ProgressCallback<'a> = Box<dyn FnMut(Progress<'_>) + Send + 'a>;
 /// 1. **Scan** the directory the way git sees it: `.gitignore` files are respected
 ///    (unless [`ignore_files`](Self::ignore_files) says otherwise), and
 ///    [`ignore`](Self::ignore) adds patterns of the same syntax. Files larger than
-///    [`max_file_size`](Self::max_file_size) are left out.
+///    [`max_file_size`](Self::max_file_size) are left out. A run that is given its
+///    files by name scans no more of the project than it shows
+///    ([`only_files`](Self::only_files)).
 /// 2. **Select** every file that passes all of the filters that are set
 ///    ([`include`](Self::include), [`only_files`](Self::only_files),
 ///    [`extension`](Self::extension), [`name_contains`](Self::name_contains),
@@ -347,6 +349,17 @@ impl<'a> Concat<'a> {
     /// is itself a link is read through the link, as the scan lists and every run
     /// embeds such a file (unless the run keeps to its project and the link leads
     /// out of it, see [`keep_to_project`](Self::keep_to_project)).
+    ///
+    /// # What such a run costs
+    ///
+    /// A run that names its entries walks the named directories and the
+    /// directories that lead to what is named, and nothing else of the project
+    /// ([`ScanRequest::entries`]): one file of a large project costs the way to
+    /// it. What it embeds and reports is what it would with a scan of the whole
+    /// project, as the scan of a part lists that part of the whole. Only a
+    /// document that shows the project needs all of it: the tree, unless it is
+    /// left out ([`tree`](Self::tree)) or is that of the selection
+    /// ([`tree_scope`](Self::tree_scope)), is drawn from a scan of everything.
     pub fn only_files<P: Into<PathBuf>>(mut self, files: impl IntoIterator<Item = P>) -> Self {
         self.only_files
             .get_or_insert_with(Vec::new)
@@ -436,6 +449,10 @@ impl<'a> Concat<'a> {
     /// that has a block (a marker) is in it; one that is left out of the document
     /// is not. [`tree_ignore`](Self::tree_ignore) hides from it as from the other,
     /// and there is no directory without a file in it to prune.
+    ///
+    /// A run that is given its entries by name and does not show the project
+    /// (this scope, or no tree) does not walk the project either: see
+    /// [`only_files`](Self::only_files).
     pub fn tree_scope(mut self, scope: TreeScope) -> Self {
         self.tree_scope = scope;
         self
@@ -610,16 +627,62 @@ impl<'a> Concat<'a> {
         if let Some(readable) = parent_ignore_files_within {
             scanner = scanner.with_parent_ignore_files_within(readable);
         }
-        let mut listing = scanner.scan(
-            &ScanRequest::project(&root, None),
-            &cancellation,
-            |progress| {
+        let mut scan = |request: &ScanRequest| {
+            let listing = scanner.scan(request, &cancellation, |progress| {
                 if let Some(on_progress) = on_progress.as_mut() {
                     on_progress(Progress::Scanning(&progress));
                 }
-            },
-        )?;
-        cancelled()?;
+            })?;
+            cancelled().map(|()| listing)
+        };
+        // The whole project, unless the run is given its entries by name and shows
+        // nothing else of the project: then what is named, which a scan of it lists
+        // as the scan of the project does.
+        let named_alone = match &only_files {
+            Some(named) if !shows_the_project(tree, tree_scope) => Some(named.clone()),
+            _ => None,
+        };
+        let mut listing = match &named_alone {
+            // With what is to be left aside, to tell whether it is a file of the
+            // project. (A directory is not left aside, and would be walked.)
+            Some(named) => scan(&ScanRequest::entries(
+                &root,
+                named.iter().chain(
+                    excluded_files
+                        .iter()
+                        .filter(|path| !path.symlink_metadata().is_ok_and(|entry| entry.is_dir())),
+                ),
+            )?)?,
+            None => scan(&ScanRequest::project(&root, None))?,
+        };
+
+        // A file may be named in another spelling than the disk has for it (another
+        // case, where the file system does not tell the cases apart). It is one
+        // file, under the name the scan lists it by, however often it is named.
+        let only_files =
+            only_files.map(|files| as_the_disk_spells_them(&root, files, &listing.items));
+        // A scan of the named entries has looked for them as they were written:
+        // what the disk spells otherwise it has yet to list.
+        if let (Some(written), Some(spelled)) = (&named_alone, &only_files) {
+            let listed: HashSet<&Path> = listing
+                .items
+                .iter()
+                .map(|item| item.path.as_path())
+                .collect();
+            let respelled: Vec<&PathBuf> = spelled
+                .difference(written)
+                .filter(|path| !listed.contains(path.as_path()))
+                .collect();
+            if !respelled.is_empty() {
+                let more = scan(&ScanRequest::entries(&root, respelled)?)?;
+                add_to_listing(&mut listing, more);
+            }
+        }
+        let only_files = only_files.map(|mut files| {
+            files.retain(|file| !excluded_files.contains(file));
+            files
+        });
+
         // What is left aside is no part of the run from here on.
         let mut excluded = Vec::new();
         if !excluded_files.is_empty() {
@@ -646,15 +709,6 @@ impl<'a> Concat<'a> {
             excluded.sort();
         }
         let mut items = listing.items;
-
-        // A file may be named in another spelling than the disk has for it (another
-        // case, where the file system does not tell the cases apart). It is one
-        // file, under the name the scan lists it by, however often it is named.
-        let only_files = only_files.map(|files| {
-            let mut files = as_the_disk_spells_them(&root, files, &items);
-            files.retain(|file| !excluded_files.contains(file));
-            files
-        });
 
         // What was named, by what the scan has made of it: files, directories that
         // stand for the files below them, and what the scan has not listed, as the
@@ -870,6 +924,26 @@ impl<'a> Concat<'a> {
     pub fn write_to(self, writer: impl io::Write) -> Result<Report, CoreError> {
         self.plan()?.write_to(writer)
     }
+}
+
+/// `true` if a document shows the project beyond the files it embeds: it has a tree,
+/// and the tree is that of the project. A run whose entries are named and whose
+/// document does not show the project has no use for a listing of all of it.
+fn shows_the_project(tree: bool, tree_scope: TreeScope) -> bool {
+    tree && tree_scope == TreeScope::Project
+}
+
+/// Adds what `more` lists to `listing`, each entry once: the two are scans of
+/// named entries of one project, which may lie inside one another.
+fn add_to_listing(listing: &mut crate::ScanListing, more: crate::ScanListing) {
+    fn add(known: &mut Vec<FileItem>, more: Vec<FileItem>) {
+        let listed: HashSet<PathBuf> = known.iter().map(|item| item.path.clone()).collect();
+        known.extend(more.into_iter().filter(|item| !listed.contains(&item.path)));
+    }
+    add(&mut listing.items, more.items);
+    add(&mut listing.too_large, more.too_large);
+    add(&mut listing.links_out_of_project, more.links_out_of_project);
+    add(&mut listing.special_files, more.special_files);
 }
 
 /// The matchers a file name has to satisfy one of: one per extension, each with the
@@ -2965,6 +3039,128 @@ mod tests {
                 output.report.bytes
             );
         }
+    }
+
+    /// A run that names its entries and does not show the project scans what is
+    /// named and no more. What it embeds, reports, leaves out and leaves aside is
+    /// what the same run makes of a scan of the whole project, whatever is named
+    /// and whatever else is asked for.
+    #[test]
+    fn a_run_of_named_entries_is_the_run_over_the_whole_project() {
+        let (dir, root) = nested_project();
+        fs::write(root.join("out.txt"), "the document of the run before\n").unwrap();
+        fs::write(dir.path().join("beside.txt"), "not of the project\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink("docs", root.join("to-docs")).unwrap();
+            symlink("../beside.txt", root.join("src/out-of-project.txt")).unwrap();
+            symlink("lib.rs", root.join("src/to-lib.rs")).unwrap();
+        }
+        // Where the file system does not tell the cases apart, a name in another
+        // case is the same file.
+        let folds_case = root.join("readme.MD").exists();
+
+        let selections: Vec<Vec<&str>> = vec![
+            vec!["src/lib.rs"],
+            vec!["src"],
+            vec!["src/app", "README.md", "docs/guide.md"],
+            vec!["src", "src/app/view", "src/app/main.rs"],
+            vec!["src/app/debug.log", "src/big.txt", "src/app/view/icon.png"],
+            vec![
+                "target",
+                "target/build/out.rs",
+                ".git",
+                "src/generated",
+                "missing.txt",
+            ],
+            vec!["to-docs", "src/to-lib.rs", "docs"],
+            vec!["src/out-of-project.txt", "README.md"],
+            vec!["out.txt", "README.md"],
+            vec!["."],
+            vec![],
+            match folds_case {
+                true => vec!["SRC/APP", "readme.MD", "Src/Lib.rs", "src/lib.rs", "DOCS"],
+                false => vec!["src/app"],
+            },
+        ];
+        type Options = fn(Concat<'static>) -> Concat<'static>;
+        let options: [(&str, Options); 9] = [
+            ("nothing else", |concat| concat),
+            ("an extension", |concat| concat.extension("rs")),
+            ("a search", |concat| concat.content_contains("fn")),
+            ("patterns", |concat| {
+                concat.include(["src/"]).ignore(["view/"])
+            }),
+            ("markers", |concat| concat.binary_markers(true)),
+            ("no ignore files", |concat| concat.ignore_files(false)),
+            ("a file left aside", |concat| {
+                concat.exclude_files(["out.txt", "src/lib.rs", "docs"])
+            }),
+            ("the tree of the selection", |concat| {
+                concat.tree(true).tree_scope(TreeScope::Selection)
+            }),
+            ("absolute paths", |concat| concat.relative_paths(false)),
+        ];
+
+        for keep_to_project in [false, true] {
+            for selection in &selections {
+                for (what, with) in &options {
+                    let run = |shows_the_project: bool| {
+                        let concat = Concat::new(&root)
+                            .header(Header::None)
+                            .max_file_size(50)
+                            .keep_to_project(keep_to_project)
+                            .only_files(selection.iter().copied())
+                            .tree(false);
+                        let concat = with(concat);
+                        match shows_the_project {
+                            true => concat.tree(true).tree_scope(TreeScope::Project),
+                            false => concat,
+                        }
+                    };
+                    let case = format!("{selection:?}, {what}, keeping to it: {keep_to_project}");
+                    let (of_the_part, of_the_project) = match (run(false).plan(), run(true).plan())
+                    {
+                        (Ok(part), Ok(project)) => (part, project),
+                        // What fails the one fails the other, the same way.
+                        (part, project) => {
+                            assert_eq!(part.err(), project.err(), "{case}");
+                            assert!(keep_to_project, "{case}");
+                            continue;
+                        }
+                    };
+                    assert_eq!(of_the_part.files(), of_the_project.files(), "{case}");
+                    assert_eq!(of_the_part.left_out(), of_the_project.left_out(), "{case}");
+                    assert_eq!(of_the_part.excluded(), of_the_project.excluded(), "{case}");
+                    assert_eq!(
+                        of_the_part.expected_files().unwrap(),
+                        of_the_project.expected_files().unwrap(),
+                        "{case}"
+                    );
+                    let (part, project) =
+                        (of_the_part.run().unwrap(), of_the_project.run().unwrap());
+                    assert_eq!(part.report.files, project.report.files, "{case}");
+                    // The document of the project is a tree, and then this one's
+                    // blocks.
+                    let blocks = match part.document.split_once("=====================\n\n") {
+                        Some((_tree, blocks)) => blocks,
+                        None => part.document.as_str(),
+                    };
+                    assert!(project.document.ends_with(blocks), "{case}");
+                    assert!(project.document.len() > part.document.len(), "{case}");
+                }
+            }
+        }
+    }
+
+    /// Only a document that shows the project needs a scan of all of it.
+    #[test]
+    fn the_project_is_scanned_as_a_whole_only_for_a_tree_of_the_project() {
+        assert!(shows_the_project(true, TreeScope::Project));
+        assert!(!shows_the_project(true, TreeScope::Selection));
+        assert!(!shows_the_project(false, TreeScope::Project));
+        assert!(!shows_the_project(false, TreeScope::Selection));
     }
 
     /// A directory without a file, and one that is not there (which nobody can
