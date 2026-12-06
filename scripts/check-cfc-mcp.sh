@@ -20,25 +20,37 @@ cd "$(dirname "$0")/.."
 
 "$server" --version
 
-# A client says this much, waits for the answers and closes its end; the server
-# ends with it. (To the server the end of its input is the end of its client: a
-# call that is still running then is cancelled. So the input stays open for many
-# times as long as the plan of a small directory takes.)
-answers=$(
-    {
-        printf '%s\n' \
-            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check-cfc-mcp","version":"0"}}}' \
-            '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
-            '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"plan","arguments":{"root":"crates/cfc-mcp","extensions":["toml"]}}}'
-        sleep 5
-    } | "$server" --root .
-)
+# How long the client waits for the last answer, in seconds.
+patience=120
+
+answers=$(mktemp)
+trap 'rm -f "$answers"' EXIT
+
+# A client says this much, waits for the answer to its last request and closes its
+# end; the server ends with it. (To the server the end of its input is the end of
+# its client: a call that is still running then is cancelled. So the client keeps
+# its end open until the answer is there, however long the machine takes.)
+{
+    printf '%s\n' \
+        '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check-cfc-mcp","version":"0"}}}' \
+        '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+        '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+        '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"plan","arguments":{"root":"crates/cfc-mcp","extensions":["toml"]}}}'
+    waited=0
+    until grep -q '"id":3' "$answers"; do
+        if [ "$waited" -ge $((patience * 5)) ]; then
+            echo "cfc-mcp has not answered within $patience seconds" >&2
+            break
+        fi
+        sleep 0.2
+        waited=$((waited + 1))
+    done
+} | "$server" --root . >"$answers"
 
 expect() {
-    if ! grep -qF -- "$2" <<<"$answers"; then
+    if ! grep -qF -- "$2" "$answers"; then
         echo "cfc-mcp did not answer with $1: $2 is missing from" >&2
-        echo "$answers" >&2
+        cat "$answers" >&2
         exit 1
     fi
 }

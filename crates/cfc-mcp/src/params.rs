@@ -212,7 +212,7 @@ macro_rules! selection_params {
                     format: self.format.0,
                     ignore: self.ignore.clone(),
                     ignore_files: self.use_ignore_files,
-                    links_out_of_project: false,
+                    keep_to_project: true,
                     include: self.include.clone(),
                     files,
                     extensions: self.extensions.clone(),
@@ -431,7 +431,7 @@ mod tests {
         let (_dir, base, roots) = served();
         let plan: PlanParams = from_value(json!({})).unwrap();
         let expected = RunOptions {
-            links_out_of_project: false,
+            keep_to_project: true,
             header: Header::None,
             ..RunOptions::new(base.join("allowed"))
         };
@@ -468,7 +468,7 @@ mod tests {
             format: Format::Xml,
             ignore: vec!["*.log".to_string()],
             ignore_files: false,
-            links_out_of_project: false,
+            keep_to_project: true,
             include: vec!["src/".to_string()],
             files: Some(vec![PathBuf::from("src/main.rs")]),
             extensions: vec!["rs".to_string()],

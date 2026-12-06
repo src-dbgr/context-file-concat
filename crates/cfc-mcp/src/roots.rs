@@ -2,155 +2,111 @@
 //! and nothing beside them.
 //!
 //! The paths of a tool call are written by a program, a language model that may
-//! have been told anything by what it has read. Whatever it names is resolved by
-//! the file system (links, `..` and all) before it is used, and has to lie below
-//! one of the roots as the file system resolves those. What is used afterwards is
-//! the resolved path, not the one that was named.
+//! have been told anything by what it has read. Whatever it names has to lie inside
+//! one of the roots, and that is decided by the rule of the core
+//! ([`Boundary`]): the path is followed step by step, links included, and the first
+//! step out of the roots refuses it, before anything out there is looked at. What
+//! is used afterwards is the path as it was resolved on the way, not the one that
+//! was named.
 //!
-//! A path that is refused is refused with the same answer whether it exists or
-//! not: the server tells nothing about what lies outside its roots.
+//! So a path outside the roots is refused with the same answer whether it exists or
+//! not, also where it would come back in (`../elsewhere/../project`): the server
+//! tells nothing about what lies outside its roots, and connects to nothing a path
+//! names (a share of another machine).
 
-use cfc_core::{resolve_path, CoreError};
+use cfc_core::{Boundary, CoreError, Place};
 use cfc_interface::error::Failure;
-use std::io;
 use std::path::{Path, PathBuf};
-
-/// A directory the server may read, as the file system resolves it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Root {
-    /// The form paths are compared in: what [`std::fs::canonicalize`] returns, on
-    /// every platform (on Windows `\\?\C:\project`).
-    canonical: PathBuf,
-    /// The same directory in the form paths are used and shown in (on Windows
-    /// `C:\project` where that names the same directory: a path of that form
-    /// takes `/` between its names, which a tool call writes).
-    path: PathBuf,
-}
 
 /// The directories the server may read. There is at least one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AllowedRoots {
-    roots: Vec<Root>,
-}
-
-/// Where a path that a tool call names lies.
-#[derive(Debug)]
-enum Place {
-    /// Below a root (or a root): the path as the file system resolves it.
-    Inside(PathBuf),
-    /// Below a root as far as it is there, and not to be resolved: it does not
-    /// exist, or it cannot be read.
-    Unreadable(io::Error),
-    /// Not below a root.
-    Outside,
+    boundary: Boundary,
 }
 
 impl AllowedRoots {
     /// The roots `directories` name; the working directory if they name none.
-    /// Every one of them has to be a directory that is there. The error is a
-    /// sentence for whoever started the server.
+    /// Every one of them has to be a directory that is there; it is resolved by
+    /// the file system now. The error is a sentence for whoever started the server.
     pub fn new(directories: &[PathBuf]) -> Result<Self, String> {
         let working_directory = [PathBuf::from(".")];
         let directories = match directories {
             [] => &working_directory[..],
             named => named,
         };
-        let mut roots: Vec<Root> = Vec::with_capacity(directories.len());
+        let mut boundary = Boundary::new();
         for directory in directories {
-            let unusable = |reason: &dyn std::fmt::Display| {
+            boundary.add(directory).map_err(|reason| {
                 format!("cannot serve the root {}: {reason}", directory.display())
-            };
-            let canonical = directory.canonicalize().map_err(|error| unusable(&error))?;
-            if !canonical.is_dir() {
-                return Err(unusable(&"not a directory"));
-            }
-            let root = Root {
-                path: dunce::simplified(&canonical).to_path_buf(),
-                canonical,
-            };
-            if !roots.contains(&root) {
-                roots.push(root);
-            }
+            })?;
         }
-        Ok(Self { roots })
+        Ok(Self { boundary })
     }
 
-    /// The roots, in the form they are shown in. The first one is what a relative
-    /// path of a tool call is relative to.
+    /// The roots, in the form they are used and shown in (on Windows `C:\project`
+    /// where that names the directory, not `\\?\C:\project`: a path of that form
+    /// takes `/` between its names, which a tool call writes). The first one is
+    /// what a relative path of a tool call is relative to.
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
-        self.roots.iter().map(|root| root.path.as_path())
+        self.boundary.directories().map(dunce::simplified)
     }
 
     /// The first root.
     fn first(&self) -> &Path {
-        &self.roots[0].path
+        self.paths().next().expect("a server has a root to serve")
     }
 
     /// The project directory a tool call names with `root` (`None`: the first
-    /// root), resolved: relative to the first root if it is relative, and below one
-    /// of the roots, or the call is refused ([`CoreError::OutsideProject`], in the
-    /// words of the core). A directory below a root that is not there is a failure
-    /// to read it.
+    /// root), resolved: relative to the first root if it is relative, and inside
+    /// one of the roots, or the call is refused ([`CoreError::OutsideProject`], in
+    /// the words of the core). A directory inside a root that is not there is a
+    /// failure to read it.
     pub fn project(&self, root: Option<&str>) -> Result<PathBuf, Failure> {
         let named = match root {
             Some(root) => self.first().join(root),
             None => self.first().to_path_buf(),
         };
-        match self.locate(&named) {
-            Place::Inside(canonical) => Ok(dunce::simplified(&canonical).to_path_buf()),
+        match self.boundary.locate(&named) {
+            Place::Inside(resolved) => Ok(dunce::simplified(&resolved).to_path_buf()),
             Place::Unreadable(error) => Err(Failure::reading(&named, &error)),
-            Place::Outside => Err(outside(&named)),
+            _ => Err(outside(&named)),
         }
     }
 
     /// The files a tool call names for the project at `project` (a path
     /// [`project`](Self::project) returned), as the facade is to be handed them:
-    /// each of them has to lie below one of the roots, also where it is a link or
+    /// each of them has to lie inside one of the roots, also where it is a link or
     /// reached through one, or the call is refused. A file that is not there is
     /// none to refuse: the document says so in its place.
     ///
     /// A path stays as it was written if it is relative to the project. An absolute
-    /// path is written with its directory as the file system resolves it, so that a
-    /// file is one of the project however the way to the project was spelled.
+    /// path is written with its directory as it was resolved, so that a file is one
+    /// of the project however the way to the project was spelled.
     pub fn files(&self, project: &Path, files: &[String]) -> Result<Vec<PathBuf>, Failure> {
         files
             .iter()
             .map(|file| {
                 let named = project.join(file);
-                match self.locate(&named) {
-                    Place::Inside(_) | Place::Unreadable(_) => {
-                        Ok(in_its_directory(Path::new(file)))
-                    }
-                    Place::Outside => Err(outside(&named)),
+                match self.boundary.locate(&named) {
+                    Place::Inside(_) | Place::Unreadable(_) => Ok(self.as_written(Path::new(file))),
+                    _ => Err(outside(&named)),
                 }
             })
             .collect()
     }
 
-    /// Where `path` (absolute) lies, as the file system resolves it.
-    ///
-    /// A path that cannot be resolved lies where it would lead if what is missing
-    /// of it were there ([`resolve_path`]: the rule the core judges the links of a
-    /// project by). So a path outside the roots gets one answer, whether there is
-    /// something at its end or not, and a path that leads nowhere is outside.
-    fn locate(&self, path: &Path) -> Place {
-        match path.canonicalize() {
-            Ok(canonical) if self.holds(&canonical) => Place::Inside(canonical),
-            Ok(_) => Place::Outside,
-            Err(error) => match resolve_path(path) {
-                Some(would_be) if self.holds(&would_be) => Place::Unreadable(error),
-                _ => Place::Outside,
-            },
-        }
-    }
-
-    /// `true` if `canonical`, a path the file system has resolved, is a root or
-    /// lies below one. Compared name by name: `/work/app-two` is not below
-    /// `/work/app`.
-    fn holds(&self, canonical: &Path) -> bool {
-        self.roots
-            .iter()
-            .any(|root| canonical.starts_with(&root.canonical))
+    /// `file`, a path inside the roots: as it is if it is relative, and with its
+    /// directory as it is resolved if it is absolute. The name of the file itself
+    /// is kept: a link stays the link it is.
+    fn as_written(&self, file: &Path) -> PathBuf {
+        let resolved = || {
+            let directory = file.parent().filter(|_| file.is_absolute())?;
+            let Place::Inside(directory) = self.boundary.locate(directory) else {
+                return None;
+            };
+            Some(dunce::simplified(&directory).join(file.file_name()?))
+        };
+        resolved().unwrap_or_else(|| file.to_path_buf())
     }
 }
 
@@ -161,21 +117,6 @@ fn outside(path: &Path) -> Failure {
         path: path.to_path_buf(),
     }
     .into()
-}
-
-/// `file` with its directory as the file system resolves it, if `file` is absolute
-/// and its directory is there; `file` as it is otherwise. The name of the file
-/// itself is kept: a link stays the link it is.
-fn in_its_directory(file: &Path) -> PathBuf {
-    let resolved = || -> io::Result<PathBuf> {
-        let directory = file.parent().ok_or(io::ErrorKind::NotFound)?;
-        let name = file.file_name().ok_or(io::ErrorKind::NotFound)?;
-        Ok(dunce::simplified(&directory.canonicalize()?).join(name))
-    };
-    match file.is_absolute() {
-        true => resolved().unwrap_or_else(|_| file.to_path_buf()),
-        false => file.to_path_buf(),
-    }
 }
 
 #[cfg(test)]
@@ -338,6 +279,58 @@ mod tests {
         assert!(missing_inside.message.starts_with("Cannot read "));
     }
 
+    /// A path that leaves the roots is refused, even if it comes back: what it
+    /// names on the way is not looked at, so the answer is the same whether that
+    /// exists or not. (Otherwise a call could ask about any path of the disk.)
+    #[test]
+    fn a_path_that_leaves_the_roots_and_comes_back_is_refused() {
+        let fixture = fixture();
+        let (base, roots) = (&fixture.base, &fixture.roots);
+        let allowed = base.join("allowed");
+        fs::create_dir(base.join("outside/sub")).unwrap();
+        let project = roots.project(Some("project")).unwrap();
+        let top = base.ancestors().last().unwrap();
+        // The way from the top of the file system down to the temporary directory.
+        let down: PathBuf = base.strip_prefix(top).unwrap().to_path_buf();
+
+        // By way of a directory that is there, one that is not, and a file.
+        for through in ["sub", "missing", "secret.txt"] {
+            let relative = format!("../outside/{through}/../../allowed/project");
+            refused(roots.project(Some(&relative)), &allowed.join(&relative));
+            let absolute = base.join(format!("outside/{through}/../../allowed/project"));
+            refused(roots.project(absolute.to_str()), &absolute);
+            // From anywhere on the disk.
+            let from_the_top = top
+                .join(format!("no-such-directory-{through}/.."))
+                .join(&down)
+                .join("allowed");
+            refused(roots.project(from_the_top.to_str()), &from_the_top);
+
+            let file = format!("../../outside/{through}/../../allowed/project/src/main.rs");
+            refused(
+                roots.files(&project, std::slice::from_ref(&file)),
+                &project.join(&file),
+            );
+            let file = base.join(format!(
+                "outside/{through}/../../allowed/project/src/main.rs"
+            ));
+            refused(
+                roots.files(&project, &[file.to_str().unwrap().to_string()]),
+                &file,
+            );
+        }
+        // Up to a directory above the roots and down again is a way inside them:
+        // nothing beside it is asked about.
+        assert_eq!(
+            roots.project(Some("../allowed/project")).unwrap(),
+            allowed.join("project")
+        );
+        assert_eq!(
+            roots.project(Some("../second")).unwrap(),
+            base.join("second")
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_link_does_not_lead_out_of_the_roots() {
@@ -357,17 +350,19 @@ mod tests {
             roots.project(Some("way-out/missing")),
             &allowed.join("way-out/missing"),
         );
-        // A link to nothing outside the roots is one out of them all the same, and
-        // so is one that leads nowhere.
+        // A link to nothing outside the roots is one out of them all the same.
         symlink(base.join("outside/gone"), allowed.join("to-nothing")).unwrap();
-        symlink("circle", allowed.join("circle")).unwrap();
-        for root in ["to-nothing", "to-nothing/below", "circle"] {
+        for root in ["to-nothing", "to-nothing/below"] {
             refused(roots.project(Some(root)), &allowed.join(root));
         }
-        // To nothing inside them: a directory that is not there.
+        // To nothing inside them, or in a circle that never leaves them: a
+        // directory that is not there.
         symlink("project/gone", allowed.join("to-nothing-inside")).unwrap();
-        let missing = roots.project(Some("to-nothing-inside")).unwrap_err();
-        assert_eq!(missing.kind, ErrorKind::Io);
+        symlink("circle", allowed.join("circle")).unwrap();
+        for root in ["to-nothing-inside", "circle"] {
+            let missing = roots.project(Some(root)).unwrap_err();
+            assert_eq!(missing.kind, ErrorKind::Io, "{root}");
+        }
         // A link to another root, or into the same one, is the directory it leads
         // to: what is used is the resolved path.
         assert_eq!(
@@ -474,6 +469,36 @@ mod tests {
                 .files(&project, &names(through_the_link.to_str().unwrap()))
                 .unwrap(),
             [project.join("src/main.rs")]
+        );
+    }
+
+    /// A path that names another machine, a device or a drive nobody serves is
+    /// refused as it is written: the server asks nothing of it (and so connects to
+    /// no server a call names).
+    #[cfg(windows)]
+    #[test]
+    fn a_path_on_a_file_system_nobody_serves_is_refused_unasked() {
+        let fixture = fixture();
+        let roots = &fixture.roots;
+        let project = roots.project(Some("project")).unwrap();
+        for path in [
+            r"\\no-such-host.invalid\share\project",
+            r"\\no-such-host.invalid\share\..\..\x",
+            r"\\?\UNC\no-such-host.invalid\share\x",
+            r"\\.\pipe\x",
+            r"\\?\GLOBALROOT\Device\x",
+            r"C:relative-to-the-drive",
+        ] {
+            let failure = roots.project(Some(path)).unwrap_err();
+            assert_eq!(failure.kind, ErrorKind::OutsideProject, "{path}");
+            let failure = roots.files(&project, &[path.to_string()]).unwrap_err();
+            assert_eq!(failure.kind, ErrorKind::OutsideProject, "{path}");
+        }
+        // The roots themselves, as Windows writes them in full.
+        let verbatim = fixture.base.join("allowed").canonicalize().unwrap();
+        assert_eq!(
+            roots.project(verbatim.to_str()).unwrap(),
+            fixture.base.join("allowed")
         );
     }
 }

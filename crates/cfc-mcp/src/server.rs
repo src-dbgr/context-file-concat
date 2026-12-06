@@ -8,7 +8,7 @@
 use crate::connection::Closed;
 use crate::params::{self, ConcatParams, CountTokensParams, PlanParams};
 use crate::progress::{self, Update, Updates};
-use crate::reply::{self, Structured};
+use crate::reply::{self, Answer};
 use crate::roots::AllowedRoots;
 use crate::run;
 use cfc_core::token_counter::count_tokens_async;
@@ -17,12 +17,13 @@ use cfc_interface::error::Failure;
 use cfc_interface::json::{ConcatOutput, PlanOutput, TokensOutput, TOKEN_ENCODING};
 use cfc_interface::summary;
 use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::schema_for_output;
 use rmcp::model::{
     CallToolResult, Implementation, JsonObject, ProgressNotificationParam, ProgressToken,
     ServerCapabilities, ServerConfig,
 };
 use rmcp::service::RequestContext;
-use rmcp::{tool, tool_handler, tool_router, ErrorData, RoleServer, ServerHandler};
+use rmcp::{tool, tool_handler, tool_router, RoleServer, ServerHandler};
 use std::future::Future;
 use std::sync::Arc;
 
@@ -71,10 +72,13 @@ impl Server {
         roots.join(" or ")
     }
 
-    /// The result of a tool that failed with `error`.
-    fn failure(&self, error: impl Into<Failure>) -> Result<CallToolResult, ErrorData> {
-        let error = error.into();
-        reply::failure(&error, reply::hint(error.kind, &self.roots_in_words()))
+    /// The result of a tool call that ended with `outcome`: its answer, or its
+    /// failure with what the caller can do about it.
+    fn result(&self, outcome: Result<Answer, Failure>) -> CallToolResult {
+        match outcome {
+            Ok(answer) => answer.into_result(),
+            Err(error) => reply::failure(&error, reply::hint(error.kind, &self.roots_in_words())),
+        }
     }
 }
 
@@ -112,7 +116,7 @@ impl Call {
         &self,
         work: impl Future<Output = Result<T, CoreError>>,
         watched: Option<Watched>,
-    ) -> Result<T, CoreError> {
+    ) -> Result<T, Failure> {
         let (token, updates) = match watched {
             Some(watched) => (Some(watched.token), Some(watched.updates)),
             None => (None, None),
@@ -133,7 +137,7 @@ impl Call {
                 self.name, self.context.id
             );
         }
-        outcome
+        Ok(outcome?)
     }
 
     /// Sends `update` to the client as the progress of the request that carried
@@ -180,15 +184,19 @@ impl Server {
     /// `plan`: what a run would embed, without generating it.
     #[tool(
         name = "plan",
+        title = "Plan a document",
         input_schema = params::schema::<PlanParams>(),
+        output_schema = schema_for_output::<PlanOutput>(),
         description = "Lists what a `concat` call with the same arguments would do, without \
             generating the document: every file of the project directory that passes the filters \
             (path, size, whether it would be in the document, and if not why: binary, too_large, \
-            link_out_of_project), and the size the document would have (`estimated_bytes`). \
-            Respects .gitignore. Reads no file content unless `content_contains` is set. Call \
-            this first: check `estimated_bytes` against the output limit of the server, and \
-            narrow the selection (include, extensions, ignore, files) until the document is as \
-            small as you need it. Read-only.",
+            link_out_of_project, special_file), and the size the document would have \
+            (`estimated_bytes`). Respects .gitignore. The scan looks at the beginning of each \
+            file to tell text from binary; files are read in full only if `content_contains` is \
+            set. Call this first: check `estimated_bytes` against the output limit of the \
+            server, and narrow the selection (include, extensions, ignore, files) until the \
+            document is as small as you need it. The list itself counts against the limit too: \
+            a project of very many files has to be narrowed down to be listed. Read-only.",
         annotations(
             title = "Plan a document",
             read_only_hint = true,
@@ -201,58 +209,48 @@ impl Server {
         &self,
         arguments: JsonObject,
         context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> CallToolResult {
         let call = self.call("plan", context);
-        let params: PlanParams = match params::read(arguments) {
-            Ok(params) => params,
-            Err(error) => return self.failure(error),
+        let planned = async {
+            let params: PlanParams = params::read(arguments)?;
+            let options = params.run_options(&self.roots)?;
+            let (run, watched) = call.watched(options.to_concat(&call.cancel));
+            let plan = call.until_done(run.plan_async(), watched).await?;
+            let limit = self.max_output;
+            // The list of a large project is as much to write, and to read, as a
+            // document.
+            run::blocking(move || {
+                let files = plan.expected_files()?;
+                let mut text = summary::of_plan(&plan);
+                if plan.estimated_size() > limit {
+                    text += &format!(
+                        ". That is more than the {limit} bytes this server returns: narrow the \
+                         selection before calling `concat`"
+                    );
+                }
+                Answer::new(text, &PlanOutput::new(&plan, &files))?.within(limit)
+            })
+            .await
         };
-        let options = match params.run_options(&self.roots) {
-            Ok(options) => options,
-            Err(error) => return self.failure(error),
-        };
-        let (run, watched) = call.watched(options.to_concat(&call.cancel));
-        let plan = match call.until_done(run.plan_async(), watched).await {
-            Ok(plan) => plan,
-            Err(error) => return self.failure(error),
-        };
-        let files = match plan.expected_files() {
-            Ok(files) => files,
-            Err(error) => return self.failure(error),
-        };
-
-        let output = PlanOutput::new(&plan, &files);
-        let structured = Structured::of(&output)?;
-        // The list of a large project is as much to read as a document.
-        if structured.len() > self.max_output {
-            return self.failure(CoreError::OutputTooLarge {
-                limit: self.max_output,
-            });
-        }
-        let mut text = summary::of_plan(&plan);
-        if plan.estimated_size() > self.max_output {
-            text += &format!(
-                ". That is more than the {} bytes this server returns as a document: narrow \
-                 the selection before calling `concat`",
-                self.max_output
-            );
-        }
-        reply::success(text, structured)
+        self.result(planned.await)
     }
 
     /// `concat`: the document.
     #[tool(
         name = "concat",
+        title = "Concatenate files into a document",
         input_schema = params::schema::<ConcatParams>(),
+        output_schema = schema_for_output::<ConcatOutput<'static>>(),
         description = "Concatenates the text files of a project directory into one document for \
             a language model and returns it: the directory tree of the project, then every \
             selected file under its path. The second text block of the result is a JSON summary \
             of the run: the files in the document, the files left out and why, its size, and its \
             token count if `count_tokens` is set. Respects .gitignore, leaves out binary files. \
-            Fails with the error kind `output_too_large` if the document would be larger than \
-            the output limit of the server (or `max_output_bytes`): call `plan` with the same \
-            arguments first to see the size and to narrow the selection. Read-only: the document \
-            is returned, nothing is written to disk.",
+            Fails with the error kind `output_too_large` if the answer (the document and the \
+            summary with its list of files) would be larger than the output limit of the server \
+            (or `max_output_bytes`): call `plan` with the same arguments first to see the size \
+            and to narrow the selection. Read-only: the document is returned, nothing is \
+            written to disk.",
         annotations(
             title = "Concatenate files into a document",
             read_only_hint = true,
@@ -265,50 +263,45 @@ impl Server {
         &self,
         arguments: JsonObject,
         context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> CallToolResult {
         let call = self.call("concat", context);
-        let params: ConcatParams = match params::read(arguments) {
-            Ok(params) => params,
-            Err(error) => return self.failure(error),
-        };
-        let mut options = match params.run_options(&self.roots) {
-            Ok(options) => options,
-            Err(error) => return self.failure(error),
-        };
-        // The caller may ask for less than the server returns, never for more.
-        let limit = params
-            .max_output_bytes
-            .map_or(self.max_output, |bytes| bytes.min(self.max_output));
-        options.max_output = Some(limit);
+        let concatenated = async {
+            let params: ConcatParams = params::read(arguments)?;
+            let mut options = params.run_options(&self.roots)?;
+            // The caller may ask for less than the server returns, never for more.
+            let limit = params
+                .max_output_bytes
+                .map_or(self.max_output, |bytes| bytes.min(self.max_output));
+            // The document alone must fit, which the run can tell before it is
+            // built; the answer as a whole is measured when it is made.
+            options.max_output = Some(limit);
 
-        let (run, watched) = call.watched(options.to_concat(&call.cancel));
-        let output = match call.until_done(run.run_async(), watched).await {
-            Ok(output) => output,
-            Err(error) => return self.failure(error),
-        };
-        let (mut document, report) = (output.document, output.report);
-        let tokens = if params.count_tokens {
-            let text = SharedText(Arc::new(document));
-            let count = count_tokens_async(text.clone(), call.cancel.clone());
-            let counted = call.until_done(count, None).await;
-            document = text.into_string();
-            match counted {
-                Ok(tokens) => Some(tokens),
-                Err(error) => return self.failure(error),
+            let (run, watched) = call.watched(options.to_concat(&call.cancel));
+            let output = call.until_done(run.run_async(), watched).await?;
+            let (mut document, report) = (output.document, output.report);
+            let mut tokens = None;
+            if params.count_tokens {
+                let text = SharedText(Arc::new(document));
+                let count = count_tokens_async(text.clone(), call.cancel.clone());
+                let counted = call.until_done(count, None).await;
+                document = text.into_string();
+                tokens = Some(counted?);
             }
-        } else {
-            None
+            // The summary of the run, without the document it is the summary of.
+            run::blocking(move || {
+                Answer::new(document, &ConcatOutput::new(&report, tokens))?.within(limit)
+            })
+            .await
         };
-
-        // The summary of the run, without the document it is the summary of.
-        let summary = ConcatOutput::new(&report, tokens);
-        reply::success(document, Structured::of(&summary)?)
+        self.result(concatenated.await)
     }
 
     /// `count_tokens`: the tokens of a text.
     #[tool(
         name = "count_tokens",
+        title = "Count tokens",
         input_schema = params::schema::<CountTokensParams>(),
+        output_schema = schema_for_output::<TokensOutput>(),
         description = "Counts the tokens of a text in the cl100k_base encoding (the tokenizer of \
             GPT-4 and GPT-3.5; for other models the count is an estimate). To count the tokens \
             of a document of `concat`, set `count_tokens` there instead of passing the document \
@@ -325,23 +318,20 @@ impl Server {
         &self,
         arguments: JsonObject,
         context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> CallToolResult {
         let call = self.call("count_tokens", context);
-        let params: CountTokensParams = match params::read(arguments) {
-            Ok(params) => params,
-            Err(error) => return self.failure(error),
+        let counted = async {
+            let params: CountTokensParams = params::read(arguments)?;
+            let bytes = params.text.len() as u64;
+            let count = count_tokens_async(params.text, call.cancel.clone());
+            let tokens = call.until_done(count, None).await?;
+            // A few numbers, whatever the text was: nothing a limit has to bound.
+            Answer::new(
+                format!("{tokens} tokens ({TOKEN_ENCODING}), {bytes} bytes"),
+                &TokensOutput::new(None, bytes, tokens),
+            )
         };
-        let bytes = params.text.len() as u64;
-        let count = count_tokens_async(params.text, call.cancel.clone());
-        let tokens = match call.until_done(count, None).await {
-            Ok(tokens) => tokens,
-            Err(error) => return self.failure(error),
-        };
-        let output = TokensOutput::new(None, bytes, tokens);
-        reply::success(
-            format!("{tokens} tokens ({TOKEN_ENCODING}), {bytes} bytes"),
-            Structured::of(&output)?,
-        )
+        self.result(counted.await)
     }
 }
 
@@ -355,7 +345,8 @@ impl ServerHandler for Server {
              call `concat` with the same arguments to get the document. `count_tokens` counts \
              the tokens of any text. The tools only read: nothing is written or changed. \
              This server reads only what lies inside {roots}; a relative `root` is relative to \
-             the first of them. A document may be at most {limit} bytes.",
+             the first of them. An answer of `plan` or `concat` may be at most {limit} bytes: \
+             the document or the summary, and the list of the files, which is sent twice.",
             roots = self.roots_in_words(),
             limit = self.max_output
         );
