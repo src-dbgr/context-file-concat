@@ -835,9 +835,27 @@ fn a_named_file_outside_the_project_is_refused() {
             assert!(!result.0.to_string().contains("not for the agent"));
         }
     }
-    // A directory is no file.
-    let result = client.call("concat", json!({"root": "project", "files": ["src"]}));
-    result.failed("not_a_file");
+    // A directory of the project is one of its paths: it stands for the files
+    // below it. One the scan does not list is reported, and stands for none.
+    for tool in ["plan", "concat"] {
+        let result = client.call(
+            tool,
+            json!({"root": "project", "files": ["src", "docs/guide.md", "target"]}),
+        );
+        let (_, summary) = result.succeeded();
+        assert_eq!(
+            files_where(summary, |file| file["in_document"] == true),
+            ["docs/guide.md", "src/lib.rs", "src/main.rs"]
+        );
+        assert_eq!(
+            files_where(summary, |file| file["skipped"]["reason"] == "ignored"),
+            ["target"]
+        );
+    }
+    // A directory outside the project is outside like a file.
+    client
+        .call("plan", json!({"root": "project", "files": [".."]}))
+        .failed("outside_project");
 }
 
 /// Links are where a project could reach beyond itself. None of them does: a root

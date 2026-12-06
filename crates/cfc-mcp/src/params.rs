@@ -98,10 +98,14 @@ macro_rules! selection_params {
             #[serde(default = "on")]
             pub use_ignore_files: bool,
 
-            /// Take only these files: paths relative to `root` with `/` between the
-            /// names (the `relative_path` of a plan), or absolute paths below
-            /// `root`. A file named here is taken even if an ignore rule hides it;
-            /// the other filters still apply. Default: every file is a candidate.
+            /// Take only these files and the files below these directories: paths
+            /// relative to `root` with `/` between the names (the `relative_path`
+            /// of a plan), or absolute paths below `root`. A directory stands for
+            /// the files below it that would be taken without this argument (the
+            /// ignore rules apply in it); one that is itself hidden by an ignore
+            /// rule stands for none and is reported (`skipped.reason`: `ignored`).
+            /// A file named here is taken even if an ignore rule hides it. The
+            /// other filters still apply. Default: every file is a candidate.
             #[serde(default)]
             pub files: Option<Vec<String>>,
 

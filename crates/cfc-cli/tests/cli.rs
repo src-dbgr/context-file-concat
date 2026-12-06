@@ -398,6 +398,72 @@ fn a_repository_is_scanned_the_way_git_sees_it() {
     assert_eq!(embedded(&backend, &named), [".env"]);
 }
 
+/// `--file` and `--files-from` take directories: each stands for the files the
+/// scan lists below it. One the scan does not list is reported, and the run goes
+/// on.
+#[test]
+fn a_directory_is_named_like_a_file_and_stands_for_the_files_below_it() {
+    let (_dir, root) = project();
+    let expected = facade(&root)
+        .only_files(["src", "docs/guide.md", "target"])
+        .run()
+        .unwrap();
+
+    let run = cfc(at(
+        &root,
+        &[
+            "--file",
+            "src",
+            "--file",
+            "docs/guide.md",
+            "--file",
+            "target",
+        ],
+    ));
+    assert_eq!(run.succeeded().stdout(), expected.document);
+
+    let listed = cfc_with_input(
+        at(&root, &["--files-from", "-", "--json"]),
+        b"src/\ndocs/guide.md\ntarget\n",
+    );
+    let result = listed.succeeded().json();
+    assert_eq!(
+        embedded(&root, &result),
+        ["docs/guide.md", "src/lib.rs", "src/main.rs"]
+    );
+    assert_eq!(
+        files_where(&root, &result, |file| file["skipped"]["reason"]
+            == "ignored"),
+        ["target"]
+    );
+    let ignored = result["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["relative_path"] == "target")
+        .unwrap();
+    assert_eq!(
+        ignored,
+        &json!({
+            "path": root.join("target"),
+            "relative_path": "target",
+            "display_path": ignored["display_path"],
+            "size": null,
+            "in_document": false,
+            "skipped": {"reason": "ignored"},
+        })
+    );
+    assert_eq!(result["counts"], json!({"embedded": 3, "skipped": 1}));
+
+    // A plan says the same, and tells a person why nothing came of the directory.
+    let mut arguments = vec!["plan".into()];
+    arguments.extend(at(&root, &["--file", "src", "--file", "target"]));
+    let plan = cfc(arguments);
+    assert_eq!(plan.succeeded().stdout().lines().count(), 2);
+    assert!(plan.stderr.contains("target"), "{}", plan.stderr);
+    assert!(plan.stderr.contains("ignored"), "{}", plan.stderr);
+}
+
 #[test]
 fn the_json_of_concat() {
     let (dir, root) = project();
@@ -791,10 +857,12 @@ fn what_the_arguments_name_and_cannot_be_ends_with_2() {
     ));
     cfc(arguments).json_error(2, "outside_project");
 
-    // A directory is no file.
+    // A directory is none of these: it stands for the files below it.
     let run = cfc(at(&root, &["--file", "src", "--json"]));
-    let error = run.json_error(2, "not_a_file");
-    assert_eq!(Path::new(error["path"].as_str().unwrap()), root.join("src"));
+    assert_eq!(
+        embedded(&root, &run.succeeded().json()),
+        ["src/lib.rs", "src/main.rs"]
+    );
 
     // For a person: one line on standard error, nothing on standard output.
     let run = cfc(at(&root, &["--file", "../other.txt"]));

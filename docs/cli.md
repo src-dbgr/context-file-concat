@@ -62,8 +62,8 @@ What it is made of (shared with `cfc plan`, so that a plan is the plan of exactl
 | `--ignore PATTERN`       | ignore what the pattern matches (gitignore syntax), on top of the ignore files: not embedded, not in the tree   |
 | `--no-ignore-files`      | do not respect `.gitignore` and `.ignore` files: build directories and the like are listed (`.git` is not, see above) |
 | `--include PATTERN`      | embed only files the patterns match (gitignore syntax, read as "take"); the tree still shows the project        |
-| `--file PATH`            | embed only this file, a path of the project relative to `ROOT` (or absolute, below it); taken as named even if the scan does not list it |
-| `--files-from FILE`      | embed only the files `FILE` names, one path per line (`-`: standard input); with `-0`, `--null` the paths end with a NUL byte instead. Adds to `--file` |
+| `--file PATH`            | embed only this file, or the files below this directory: a path of the project relative to `ROOT` (or absolute, below it). A file is taken as named even if the scan does not list it; a directory stands for the files the scan lists below it ([below](#naming-files-and-directories)) |
+| `--files-from FILE`      | embed only the files and directories `FILE` names, one path per line (`-`: standard input); with `-0`, `--null` the paths end with a NUL byte instead. Adds to `--file` |
 | `--ext EXTENSION`        | embed only files with this extension (`rs` or `.rs`)                                                            |
 | `--name TEXT`            | embed only files whose name contains the text                                                                   |
 | `--grep TEXT`            | embed only files whose content contains the text                                                                |
@@ -83,7 +83,16 @@ What it is made of (shared with `cfc plan`, so that a plan is the plan of exactl
 
 A list of `--files-from` is for a selection that does not fit on a command line. A line is a path as `--file` takes it and is taken as it is, blanks included; a line end may be `\n` or `\r\n`, empty lines are passed over. With `--null` only a NUL byte ends a path, so a name may hold a line end. The `relative_path` of the JSON is such a path. A list that names no file selects no file (which is not the same as no list).
 
-A pattern that is not a valid glob, a `--file` outside the project or behind a directory that is a symbolic link, and a `--file` that names a directory are refused before a file is read (exit code 2).
+A pattern that is not a valid glob and a `--file` outside the project or behind a directory that is a symbolic link are refused before a file is read (exit code 2).
+
+#### Naming files and directories
+
+`--file` and `--files-from` take files and directories, in any mix; `cfc version --json` names the ability (`directories_in_files`). The other filters (`--ext`, `--name`, `--grep`, `--include`, `--max-file-size`) apply to what they select.
+
+- **A file** is meant: it is embedded even if the scan does not list it (an ignore file or a pattern hides it, it is larger than `--max-file-size`, it is not there), with a marker in the document where there is no content.
+- **A directory** stands for the files the scan lists below it, at any depth: `cfc . --file src` embeds what `cfc .` embeds of `src`. The ignore files and patterns apply in it as everywhere (whoever names `src` does not mean `src/target`), and what is too large or binary below it is left out and reported as ever. A trailing separator is allowed (`src/`); `.` is the whole project.
+- **A directory the scan does not list** stands for no file: one that an ignore file or a pattern hides (`--file node_modules`), one inside such a directory, and `.git`. It is not walked because it was named (a hidden directory usually holds what nobody wants in a document), and the run does not fail for it either: it is in `files` with `in_document`: `false` and `skipped.reason`: `ignored`, and `cfc plan` says `left out (ignored)`. To embed what lies in it, name its files, run `cfc` on the directory itself (`cfc node_modules/some-package`), or switch off what hides it (`--no-ignore-files`).
+- A path that is not there is taken for a file that is not there (`unreadable`), whatever it was meant to be. A symbolic link to a directory is not followed, named or not (`directory`).
 
 The document is streamed: it is written while it is generated and never held in memory as a whole, also with `--tokens` (the tokens are counted while the document passes; the count is exactly the one of `cfc tokens` for the finished file). Only `--include-document` builds it in memory, as the JSON has to carry it.
 
@@ -138,7 +147,7 @@ Standard error has one audience at a time: a person (lines that begin with `cfc:
 | ---- | ---------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
 | 0    | success (also `--help` and `--version`)                                                              | -                                                   |
 | 1    | the run failed: something could not be read or written, a text to count is not UTF-8                 | `io`, `write`, `invalid_utf8`, `internal`           |
-| 2    | the arguments are invalid, or name what cannot be: a pattern that is no glob, a `--file` that is not a file of the project | `usage`, `invalid_pattern`, `outside_project`, `not_a_file` |
+| 2    | the arguments are invalid, or name what cannot be: a pattern that is no glob, a `--file` that is not a path of the project | `usage`, `invalid_pattern`, `outside_project`, `not_a_file` |
 | 3    | the document would be larger than `--max-output`                                                     | `output_too_large`                                  |
 | 130  | interrupted (Ctrl-C) or told to end (SIGTERM, SIGHUP)                                                | `cancelled`                                         |
 | 141  | whoever read standard output closed it before the output was complete (`cfc . \| head`)              | - (nobody is there to read it)                      |
@@ -226,6 +235,7 @@ A file:
 | `directory`  | -                                      | the entry is a symbolic link to a directory: a scan lists such a link and does not follow it, so it has no content. No block and no marker in the document (`in_document`: `false`) |
 | `link_out_of_project` | -                             | the entry is a symbolic link that leads out of the project, and the run keeps to its project. `cfc` does not report it: it reads a link to a file wherever it leads. The MCP server does (see [docs/mcp.md](./mcp.md#what-the-server-reads-the-security-model)). Nothing behind the link was read; no block and no marker (`in_document`: `false`) |
 | `special_file` | -                                    | the entry is neither a file nor a directory (a FIFO, a socket, a device, or a link to one), and the run keeps to its project. Reported by the MCP server, not by `cfc`. It was not opened; no block and no marker (`in_document`: `false`) |
+| `ignored`    | -                                      | the entry is a directory that was named with `--file` or `--files-from` and that the scan does not list: an ignore file or a pattern hides it or a directory above it, or it is `.git`. It stands for no file ([Naming files and directories](#naming-files-and-directories)). `size` is `null`; no block and no marker (`in_document`: `false`) |
 
 A warning is `{ "kind": ..., "message": ..., "path": ... }`: `kind` for a program, `message` for a person, `path` the file it is about or `null`. The one kind so far:
 
@@ -297,11 +307,11 @@ cfc version --json
   "commands": ["concat", "plan", "tokens", "version"],
   "formats": ["plain", "markdown", "xml"],
   "token_encodings": ["cl100k_base"],
-  "features": ["files_from", "progress", "include_document"]
+  "features": ["files_from", "progress", "include_document", "directories_in_files"]
 }
 ```
 
-`schema_version` is the schema this `cfc` writes. `features` names what it can do beyond the first version of this interface: `files_from` (`--files-from`, `relative_path`, `size`, `total_bytes`), `progress` (`--progress`), `include_document` (`--include-document`). A name is added with the ability and stays. A `cfc` from before the command existed takes `version` for a project and fails: it has none of them.
+`schema_version` is the schema this `cfc` writes. `features` names what it can do beyond the first version of this interface: `files_from` (`--files-from`, `relative_path`, `size`, `total_bytes`), `progress` (`--progress`), `include_document` (`--include-document`), `directories_in_files` (`--file` and `--files-from` take directories; `skipped.reason` `ignored`). A name is added with the ability and stays. A `cfc` from before the command existed takes `version` for a project and fails: it has none of them.
 
 ### Errors
 
@@ -335,7 +345,7 @@ cfc path/to/project --json --file ../elsewhere.txt     # exit code 2
 | `usage`            | 2         | the command line is invalid                                                      |
 | `invalid_pattern`  | 2         | a pattern of `--ignore`, `--include` or `--tree-ignore` is not a valid glob      |
 | `outside_project`  | 2         | a `--file` is not below `ROOT`, or lies behind a directory that is a symbolic link |
-| `not_a_file`       | 2         | a `--file` names a directory                                                     |
+| `not_a_file`       | 2         | a named path is neither a file nor a directory (a FIFO, a device), for a run that keeps to its project: the MCP server. `cfc` does not report it (before `directories_in_files`: a `--file` that names a directory) |
 | `output_too_large` | 3         | the document would exceed `--max-output`                                         |
 | `cancelled`        | 130       | the run was interrupted                                                          |
 | `io`               | 1         | something could not be read: `ROOT` is no directory, the file of `tokens` is missing |

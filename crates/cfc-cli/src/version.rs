@@ -28,8 +28,14 @@ pub struct VersionOutput {
 }
 
 /// The abilities [`VersionOutput::features`] names: `--files-from`, `--progress`,
-/// `--include-document`.
-pub const FEATURES: [&str; 3] = ["files_from", "progress", "include_document"];
+/// `--include-document`, and directories where files are named (`--file`,
+/// `--files-from`).
+pub const FEATURES: [&str; 4] = [
+    "files_from",
+    "progress",
+    "include_document",
+    "directories_in_files",
+];
 
 impl VersionOutput {
     /// The description of this build, with the commands it is told.
@@ -63,7 +69,12 @@ mod tests {
                 "commands": ["concat"],
                 "formats": ["plain", "markdown", "xml"],
                 "token_encodings": ["cl100k_base"],
-                "features": ["files_from", "progress", "include_document"],
+                "features": [
+                    "files_from",
+                    "progress",
+                    "include_document",
+                    "directories_in_files"
+                ],
             })
         );
     }

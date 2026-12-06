@@ -49,7 +49,7 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
           "type": "array"
         },
         "files": {
-          "description": "Take only these files: paths relative to `root` with `/` between the names (the `relative_path` of a plan), or absolute paths below `root`. A file named here is taken even if an ignore rule hides it; the other filters still apply. Default: every file is a candidate.",
+          "description": "Take only these files and the files below these directories: paths relative to `root` with `/` between the names (the `relative_path` of a plan), or absolute paths below `root`. A directory stands for the files below it that would be taken without this argument (the ignore rules apply in it); one that is itself hidden by an ignore rule stands for none and is reported (`skipped.reason`: `ignored`). A file named here is taken even if an ignore rule hides it. The other filters still apply. Default: every file is a candidate.",
           "items": {
             "type": "string"
           },
@@ -408,7 +408,7 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
       "readOnlyHint": true,
       "title": "Plan a document"
     },
-    "description": "Lists what a `concat` call with the same arguments would do, without generating the document: every file of the project directory that passes the filters (path, size, whether it would be in the document, and if not why: binary, too_large, link_out_of_project, special_file), and the size the document would have (`estimated_bytes`). Respects .gitignore. The scan looks at the beginning of each file to tell text from binary; files are read in full only if `content_contains` is set. Call this first: check `estimated_bytes` against the output limit of the server, and narrow the selection (include, extensions, ignore, files) until the document is as small as you need it. The list itself counts against the limit too: a project of very many files has to be narrowed down to be listed. Read-only.",
+    "description": "Lists what a `concat` call with the same arguments would do, without generating the document: every file of the project directory that passes the filters (path, size, whether it would be in the document, and if not why: binary, too_large, link_out_of_project, special_file, ignored), and the size the document would have (`estimated_bytes`). Respects .gitignore. The scan looks at the beginning of each file to tell text from binary; files are read in full only if `content_contains` is set. Call this first: check `estimated_bytes` against the output limit of the server, and narrow the selection (include, extensions, ignore, files) until the document is as small as you need it. The list itself counts against the limit too: a project of very many files has to be narrowed down to be listed. Read-only.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -441,7 +441,7 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
           "type": "array"
         },
         "files": {
-          "description": "Take only these files: paths relative to `root` with `/` between the names (the `relative_path` of a plan), or absolute paths below `root`. A file named here is taken even if an ignore rule hides it; the other filters still apply. Default: every file is a candidate.",
+          "description": "Take only these files and the files below these directories: paths relative to `root` with `/` between the names (the `relative_path` of a plan), or absolute paths below `root`. A directory stands for the files below it that would be taken without this argument (the ignore rules apply in it); one that is itself hidden by an ignore rule stands for none and is reported (`skipped.reason`: `ignored`). A file named here is taken even if an ignore rule hides it. The other filters still apply. Default: every file is a candidate.",
           "items": {
             "type": "string"
           },

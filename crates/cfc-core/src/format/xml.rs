@@ -69,7 +69,8 @@ impl Renderer for Xml {
             SkipReason::Binary
             | SkipReason::Directory
             | SkipReason::LinkOutOfProject
-            | SkipReason::SpecialFile => String::new(),
+            | SkipReason::SpecialFile
+            | SkipReason::Ignored => String::new(),
             SkipReason::TooLarge { size } => format!(" size=\"{size}\""),
             SkipReason::Unreadable { message } => {
                 format!(" reason=\"{}\"", attribute(message))
