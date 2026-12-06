@@ -16,6 +16,10 @@
 
 - **A run of named files does not walk the project.** A run that is given its entries by name (`cfc --file`, `--files-from`, `Concat::only_files`, `files` of the MCP tools) scanned the whole project to embed one file of it. It now scans what is named (`ScanRequest::entries`): the named directories and the directories that lead to what is named, unless the document shows the project (a tree that is not left out and not that of the selection), which still takes a scan of all of it. One file of the Linux kernel (97,000 files) with `--no-tree`: 1.2 s → 14 ms; a list of 2,400 of its files: 1.23 s → 0.32 s; one file of VS Code: 311 ms → 15 ms. What such a run embeds, reports, leaves out and leaves aside is what it made of a scan of the whole project, byte for byte (a test holds the two against each other for selections and options of every kind). A run without named files, and the scan of the application, are untouched.
 
+### Documentation
+
+- docs/cli.md, for tools on Windows: a run is cancelled by Ctrl-C or by Ctrl-Break, and `cfc` handles both alike. The section named Ctrl-Break alone; the graceful stop of JVM tooling (the IntelliJ Platform) sends Ctrl-C. It now says which of the two a tool can send (Ctrl-Break for a child in a process group of its own), and that `Process.destroy()` on Windows sends neither.
+
 ### Fixed
 
 - **A file name with a line feed no longer breaks the directory tree.** A name may hold any character but `/` and NUL; written into the tree as it was, `sub/new\nline.txt` became two lines, the second of which looked like an entry of its own, in the plain format as in the code block of Markdown and the CDATA section of XML. A control character in a name is now shown escaped in the tree (`new\nline.txt`, `\r`, `\t`, `\u{1b}` for an escape character that would speak to a terminal), and so are the Unicode line and paragraph separators, so that every entry is one line. The estimate of a plan counts a name as the tree shows it. Trees of names without such characters are unchanged, byte for byte; the paths of the files (the headings of their blocks, the JSON) are untouched.
