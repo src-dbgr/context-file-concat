@@ -473,7 +473,7 @@ fn a_plan_lists_the_files_of_the_document_and_says_what_is_left_out() {
         "{stderr}"
     );
     assert!(
-        stderr.contains("cfc: 5 files selected, 1 left out, about "),
+        stderr.contains("cfc: 5 files selected (75 bytes), 1 left out, about "),
         "{stderr}"
     );
 
@@ -890,6 +890,460 @@ fn a_name_that_is_not_unicode_does_not_break_the_json() {
     }
 }
 
+// --- the output file in the project ------------------------------------------
+
+/// A document that is written into the project is no part of the project: the next
+/// run does not embed the one before, so a document does not grow from run to run,
+/// and what is being written beside it is not embedded either.
+#[test]
+fn an_output_file_in_the_project_is_left_out_of_the_document() {
+    let (_dir, root) = project();
+    let expected = facade(&root).run().unwrap().document;
+    let output = root.join("out.txt");
+    let arguments = at(&root, &["-o", output.to_str().unwrap()]);
+
+    // The first run: nothing to leave out, nothing to say.
+    let run = cfc(&arguments);
+    run.succeeded();
+    assert_eq!(fs::read_to_string(&output).unwrap(), expected);
+    assert!(
+        run.stderr.starts_with("cfc: 5 files embedded"),
+        "{}",
+        run.stderr
+    );
+
+    // The runs after it: the same document, and a word about why.
+    for _ in 0..2 {
+        let run = cfc(&arguments);
+        run.succeeded();
+        assert_eq!(fs::read_to_string(&output).unwrap(), expected);
+        assert!(
+            run.stderr.starts_with(
+                "cfc: The output file is a file of the project and was left out of the document: "
+            ),
+            "{}",
+            run.stderr
+        );
+        assert!(
+            run.stderr.contains("\ncfc: 5 files embedded"),
+            "{}",
+            run.stderr
+        );
+    }
+
+    let run = cfc(arguments.iter().cloned().chain(["--json".into()]));
+    run.succeeded();
+    let result = run.json();
+    assert_eq!(fs::read_to_string(&output).unwrap(), expected);
+    assert_eq!(embedded(&root, &result).len(), 5);
+    let warnings = result["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0]["kind"], "output_in_project");
+    assert_eq!(Path::new(warnings[0]["path"].as_str().unwrap()), output);
+
+    // Nothing is left beside the document, and a run that writes elsewhere takes
+    // the file for what it is then: a file of the project.
+    assert!(names_in(&root).contains(&"out.txt".to_string()));
+    assert!(names_in(&root).iter().all(|name| !name.ends_with(".tmp")));
+    let run = cfc(at(&root, &["--json"]));
+    let result = run.json();
+    assert!(embedded(&root, &result).contains(&"out.txt".to_string()));
+    assert_eq!(result["warnings"], json!([]));
+}
+
+/// A link to a file that does not exist yet leads to that file: the file is
+/// written, the link stays a link.
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_file_that_is_not_there_is_followed() {
+    let (dir, root) = project();
+    let link = dir.path().join("link.txt");
+    std::os::unix::fs::symlink("real.txt", &link).unwrap();
+
+    cfc(at(&root, &["-o", link.to_str().unwrap()])).succeeded();
+
+    assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    let expected = facade(&root).run().unwrap().document;
+    assert_eq!(
+        fs::read_to_string(dir.path().join("real.txt")).unwrap(),
+        expected
+    );
+    assert_eq!(names_in(dir.path()), ["link.txt", "project", "real.txt"]);
+}
+
+/// The permissions of a file that is replaced are those of the new one.
+#[cfg(unix)]
+#[test]
+fn a_file_that_is_replaced_keeps_its_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, root) = project();
+    let output = dir.path().join("out.txt");
+    fs::write(&output, "before").unwrap();
+    fs::set_permissions(&output, fs::Permissions::from_mode(0o600)).unwrap();
+
+    cfc(at(&root, &["-o", output.to_str().unwrap()])).succeeded();
+
+    assert_eq!(
+        fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_ne!(fs::read_to_string(&output).unwrap(), "before");
+}
+
+// --- lists of files, sizes, progress, version --------------------------------
+
+#[test]
+fn the_files_of_a_run_can_be_listed_in_a_file_or_on_standard_input() {
+    let (dir, root) = project();
+    let selected = |more: &[&str], input: &[u8]| {
+        let mut arguments = at(&root, more);
+        arguments.push("--json".into());
+        let run = cfc_with_input(arguments, input);
+        run.succeeded();
+        embedded(&root, &run.json())
+    };
+
+    // One path per line, with either line end; a path as `--file` takes it.
+    let list = dir.path().join("list.txt");
+    let absolute = root.join("notes.txt");
+    fs::write(&list, format!("src/lib.rs\r\n\n{}\n", absolute.display())).unwrap();
+    let from_file = ["--files-from", list.to_str().unwrap()];
+    assert_eq!(selected(&from_file, b""), ["notes.txt", "src/lib.rs"]);
+
+    // From standard input, ended by NUL bytes or by line ends; on top of --file.
+    assert_eq!(
+        selected(
+            &["--files-from", "-", "-0"],
+            b"src/main.rs\0docs/guide.md\0"
+        ),
+        ["docs/guide.md", "src/main.rs"]
+    );
+    assert_eq!(
+        selected(
+            &["--files-from", "-", "--file", "notes.txt"],
+            b"src/main.rs\n"
+        ),
+        ["notes.txt", "src/main.rs"]
+    );
+    // The other filters still apply to what is listed.
+    assert_eq!(
+        selected(
+            &["--files-from", "-", "--ext", "rs"],
+            b"src/main.rs\nnotes.txt\n"
+        ),
+        ["src/main.rs"]
+    );
+    // A list that names nothing selects nothing, which is not "everything".
+    assert_eq!(selected(&["--files-from", "-"], b""), [""; 0]);
+
+    // A plan takes the same list; what it reports can be fed back as one.
+    let mut arguments = vec!["plan".into()];
+    arguments.extend(at(&root, &["--json", "--files-from", "-"]));
+    let planned = cfc_with_input(&arguments, b"src/lib.rs\nsrc/main.rs\n").json();
+    let relative: Vec<&str> = planned["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["relative_path"].as_str().unwrap())
+        .collect();
+    assert_eq!(relative, ["src/lib.rs", "src/main.rs"]);
+    let again = cfc_with_input(&arguments, relative.join("\n").as_bytes()).json();
+    assert_eq!(again["files"], planned["files"]);
+
+    // What cannot be: a list that is not there, a path that is not of the project.
+    let missing = dir.path().join("missing.txt");
+    let run = cfc(at(
+        &root,
+        &["--json", "--files-from", missing.to_str().unwrap()],
+    ));
+    let error = run.json_error(1, "io");
+    assert_eq!(Path::new(error["path"].as_str().unwrap()), missing);
+    let run = cfc_with_input(
+        at(&root, &["--json", "--files-from", "-"]),
+        b"../other.txt\n",
+    );
+    run.json_error(2, "outside_project");
+}
+
+#[test]
+fn files_are_reported_with_their_path_from_the_root_and_their_size() {
+    let (_dir, root) = project();
+    let result = cfc(at(&root, &["--json"])).json();
+    let files: Vec<(&str, u64, bool)> = result["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| {
+            (
+                file["relative_path"].as_str().unwrap(),
+                file["size"].as_u64().unwrap(),
+                file["in_document"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    // With `/` on every platform, and the sizes of the files on disk.
+    assert_eq!(
+        files,
+        [
+            (".gitignore", 8, true),
+            ("docs/guide.md", 18, true),
+            ("logo.png", 7, false),
+            ("notes.txt", 12, true),
+            ("src/lib.rs", 16, true),
+            ("src/main.rs", 21, true),
+        ]
+    );
+
+    // A plan adds them up for the files of the document.
+    let planned = cfc(["plan".as_ref(), root.as_os_str(), "--json".as_ref()]).json();
+    assert_eq!(planned["total_bytes"], 8 + 18 + 12 + 16 + 21);
+    // A file that is named and not there has no size.
+    let run = cfc(at(&root, &["--json", "--file", "gone.txt"]));
+    assert!(run.json()["files"][0]["size"].is_null());
+}
+
+/// The lines `--progress` writes to standard error.
+fn events_of(stderr: &str) -> Vec<Value> {
+    stderr
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|_| panic!("an event: {line:?}")))
+        .collect()
+}
+
+#[test]
+fn progress_is_reported_as_events_on_standard_error() {
+    let (dir, root) = project();
+    let output = dir.path().join("out.txt");
+
+    // With the result as JSON: two streams, each for a program.
+    let run = cfc(at(
+        &root,
+        &["--progress", "--json", "-o", output.to_str().unwrap()],
+    ));
+    run.succeeded();
+    let result = run.json();
+    let events = events_of(&run.stderr);
+    assert!(events.iter().all(|event| event["event"].is_string()));
+    let files: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["event"] == "file")
+        .collect();
+    assert_eq!(files.len(), 5);
+    for (position, file) in files.iter().enumerate() {
+        assert_eq!(file["index"], position as u64 + 1);
+        assert_eq!(file["total"], 5);
+        assert!(file["skipped"].is_null());
+    }
+    let shown: Vec<String> = files
+        .iter()
+        .map(|file| file["display_path"].as_str().unwrap().replace('\\', "/"))
+        .collect();
+    assert_eq!(shown[0], "project/.gitignore");
+    assert_eq!(shown[4], "project/src/main.rs");
+    // The document grows to what the result says it weighs, less what closes it.
+    let last = files[4]["bytes"].as_u64().unwrap();
+    assert!(last <= result["bytes"].as_u64().unwrap() && last > 600);
+
+    // Without --json the document is where it was asked for, and standard error
+    // holds events only: no summary.
+    let run = cfc(at(&root, &["--progress"]));
+    run.succeeded();
+    assert_eq!(run.stdout(), facade(&root).run().unwrap().document);
+    assert_eq!(
+        events_of(&run.stderr)
+            .iter()
+            .filter(|e| e["event"] == "file")
+            .count(),
+        5
+    );
+
+    // A marker is named, a plan has no files to report, a failure is the last event.
+    let run = cfc(at(&root, &["--progress", "-q", "--json"]));
+    assert_eq!(
+        run.code,
+        Some(2),
+        "--progress and --quiet exclude each other"
+    );
+    let run = cfc(at(&root, &["--progress", "--json", "--file", "gone.txt"]));
+    let marker = events_of(&run.stderr);
+    assert_eq!(marker.last().unwrap()["skipped"], "unreadable");
+    let run = cfc(["plan".as_ref(), root.as_os_str(), "--progress".as_ref()]);
+    run.succeeded();
+    assert!(events_of(&run.stderr)
+        .iter()
+        .all(|event| event["event"] == "scan"));
+
+    let missing = dir.path().join("missing");
+    let run = cfc([missing.as_os_str(), "--progress".as_ref()]);
+    assert_eq!(run.code, Some(1));
+    let failed = events_of(&run.stderr);
+    let error = failed.last().unwrap();
+    assert_eq!(error["event"], "error");
+    assert_eq!(error["kind"], "io");
+    assert_eq!(Path::new(error["path"].as_str().unwrap()), missing);
+    // And with --json the same failure is the result as well.
+    let run = cfc([
+        missing.as_os_str(),
+        "--progress".as_ref(),
+        "--json".as_ref(),
+    ]);
+    assert_eq!(run.code, Some(1));
+    assert_eq!(run.json()["error"]["kind"], "io");
+    assert_eq!(events_of(&run.stderr).last().unwrap()["event"], "error");
+}
+
+#[test]
+fn the_version_and_what_this_cfc_can_do() {
+    let run = cfc(["version"]);
+    run.succeeded();
+    assert_eq!(run.stdout(), format!("cfc {}\n", env!("CARGO_PKG_VERSION")));
+
+    let run = cfc(["version", "--json"]);
+    run.succeeded();
+    let mut result = run.json();
+    assert_eq!(result["version"], env!("CARGO_PKG_VERSION"));
+    result["version"] = json!("[VERSION]");
+    insta::assert_snapshot!("version", serde_json::to_string_pretty(&result).unwrap());
+}
+
+// --- details of failures -----------------------------------------------------
+
+/// What is wrong with a command line is one line in the JSON, and a path is
+/// absolute however it was named.
+#[test]
+fn an_error_is_one_line_and_names_an_absolute_path() {
+    let (dir, root) = project();
+    let run = cfc([root.to_str().unwrap(), "--bogus", "--json"]);
+    let error = run.json_error(2, "usage");
+    let message = error["message"].as_str().unwrap();
+    assert_eq!(message, "unexpected argument '--bogus' found");
+
+    // Named relative to the working directory of the run.
+    let relative = |arguments: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_cfc"))
+            .args(arguments)
+            .current_dir(dir.path())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code(), value["error"].clone())
+    };
+    let ends_in_the_directory = |path: &Value, name: &str| {
+        let path = Path::new(path.as_str().unwrap());
+        assert!(path.is_absolute(), "{path:?}");
+        assert!(path.ends_with(name), "{path:?}");
+    };
+    let (code, error) = relative(&["missing", "--json"]);
+    assert_eq!((code, error["kind"].as_str()), (Some(1), Some("io")));
+    ends_in_the_directory(&error["path"], "missing");
+    let (code, error) = relative(&["tokens", "missing.txt", "--json"]);
+    assert_eq!((code, error["kind"].as_str()), (Some(1), Some("io")));
+    ends_in_the_directory(&error["path"], "missing.txt");
+    let (code, error) = relative(&["project", "--json", "-o", "no/such/out.txt"]);
+    assert_eq!((code, error["kind"].as_str()), (Some(1), Some("write")));
+    ends_in_the_directory(&error["path"], "out.txt");
+}
+
+// --- a reader that goes away, a run that is told to end ----------------------
+
+/// A project whose document is far larger than a pipe and the buffers in front of
+/// it hold: a run that writes it into a pipe nobody reads does not get to its end.
+fn large_project(dir: &Path) -> PathBuf {
+    let root = dir.join("big");
+    fs::create_dir(&root).unwrap();
+    let content = "a line of text that fills the pipe\n".repeat(4096);
+    for file in 0..200 {
+        fs::write(root.join(format!("file{file:03}.txt")), &content).unwrap();
+    }
+    root
+}
+
+/// The size of a file of [`large_project`].
+#[cfg(unix)]
+const LARGE_FILE: usize = 35 * 4096;
+
+/// `cfc . | head`: the reader has what it wanted and goes. That is no failure to
+/// report: the run ends quietly, with the code of a process the pipe ended.
+#[test]
+fn a_reader_that_closes_the_pipe_ends_the_run_quietly() {
+    use std::io::Read;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = large_project(dir.path());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cfc"))
+        .arg(&root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The reader takes the beginning of the document and leaves. The run is held
+    // by the pipe until then, and finds it closed at its next write.
+    let mut stdout = child.stdout.take().unwrap();
+    let mut first = [0u8; 1];
+    stdout.read_exact(&mut first).unwrap();
+    drop(stdout);
+    let output = child.wait_with_output().unwrap();
+
+    assert_eq!(output.status.code(), Some(141));
+    assert_eq!(String::from_utf8(output.stderr).unwrap(), "");
+}
+
+/// The same for every command and for the JSON: whatever was to be written, a
+/// reader that is gone is not told about it.
+///
+/// Each of these runs reads standard input to its end before it writes, so the
+/// reader is certain to be gone by then.
+#[test]
+fn every_command_ends_quietly_when_its_reader_is_gone() {
+    let (_dir, root) = project();
+    let root = root.to_str().unwrap();
+    let runs: [(&[&str], &[u8]); 5] = [
+        (&["tokens"], b"some text\n"),
+        (&["tokens", "--json"], b"some text\n"),
+        (&["plan", root, "--files-from", "-"], b"notes.txt\n"),
+        (
+            &["plan", root, "--files-from", "-", "--json"],
+            b"notes.txt\n",
+        ),
+        (&[root, "--files-from", "-", "--json"], b"notes.txt\n"),
+    ];
+    for (arguments, input) in runs {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_cfc"))
+            .args(arguments)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdout.take());
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input).unwrap();
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+
+        assert_eq!(output.status.code(), Some(141), "{arguments:?}");
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            "",
+            "{arguments:?}"
+        );
+    }
+}
+
+/// Sends `signal` to `child`.
+#[cfg(unix)]
+fn send(child: &std::process::Child, signal: libc::c_int) {
+    // SAFETY: a signal for the child of this test, which is alive: it has not been
+    // waited for.
+    let sent = unsafe { libc::kill(child.id() as libc::pid_t, signal) };
+    assert_eq!(sent, 0);
+}
+
 /// Ctrl-C cancels the run: it ends with 130, and says so.
 ///
 /// No waiting for a moment: the run is held where it is by its own output (the pipe
@@ -901,14 +1355,7 @@ fn an_interrupt_cancels_the_run_and_ends_it_with_130() {
     use std::io::{BufRead, BufReader, Read};
 
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("big");
-    fs::create_dir(&root).unwrap();
-    // Far more than a pipe and the buffers in front of it hold.
-    let content = "a line of text that fills the pipe\n".repeat(4096);
-    for file in 0..200 {
-        fs::write(root.join(format!("file{file:03}.txt")), &content).unwrap();
-    }
-
+    let root = large_project(dir.path());
     let mut child = Command::new(env!("CARGO_BIN_EXE_cfc"))
         .arg(&root)
         .stdin(Stdio::null())
@@ -923,10 +1370,7 @@ fn an_interrupt_cancels_the_run_and_ends_it_with_130() {
     // for the interrupt, and it will not get far, as nobody takes what it writes.
     let mut first = [0u8; 1];
     stdout.read_exact(&mut first).unwrap();
-    // SAFETY: a signal for the child of this test, which is alive: it has not been
-    // waited for.
-    let sent = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
-    assert_eq!(sent, 0);
+    send(&child, libc::SIGINT);
     // It has noticed, and its run is cancelled.
     let mut noticed = String::new();
     stderr.read_line(&mut noticed).unwrap();
@@ -942,9 +1386,87 @@ fn an_interrupt_cancels_the_run_and_ends_it_with_130() {
     assert_eq!(status.code(), Some(130), "{rest}");
     assert_eq!(rest, "cfc: Operation was cancelled by the user\n");
     // It ended early, with whole files only.
-    assert!(
-        written.len() < 100 * content.len(),
-        "{} bytes",
-        written.len()
-    );
+    assert!(written.len() < 100 * LARGE_FILE, "{} bytes", written.len());
+}
+
+/// A run that is told to end (SIGTERM is what `kill` sends, and what a tool sends
+/// that stops its child; SIGHUP what a terminal sends that goes away) ends like one
+/// that is interrupted: with 130, and without the temporary file it was writing.
+///
+/// The run is held by its own progress report: nobody reads standard error after
+/// the first file, so it stops with the document half written, and is let go once
+/// the signal is on its way.
+#[cfg(unix)]
+#[test]
+fn a_run_that_is_told_to_end_removes_what_it_was_writing() {
+    use std::io::{BufRead, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("many");
+    fs::create_dir(&root).unwrap();
+    // More files than a pipe holds events for.
+    for file in 0..4000 {
+        let name = format!("a-file-with-a-name-that-takes-some-room-in-an-event-{file:04}.txt");
+        fs::write(root.join(name), "text\n").unwrap();
+    }
+    let output = dir.path().join("out.txt");
+
+    for signal in [libc::SIGTERM, libc::SIGHUP] {
+        fs::write(&output, "the document of a run before").unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_cfc"))
+            .arg(&root)
+            .args(["--progress", "--json", "-o"])
+            .arg(&output)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+
+        // Up to the first file of the document: the temporary file is there, and
+        // the document in it is far from complete.
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(stderr.read_line(&mut line).unwrap(), 0, "the run goes on");
+            let event: Value = serde_json::from_str(&line).unwrap();
+            if event["event"] == "file" {
+                assert_eq!(event["total"], 4000);
+                break;
+            }
+        }
+        let beside = names_in(dir.path());
+        assert!(
+            beside
+                .iter()
+                .any(|name| name.starts_with(".out.txt.") && name.ends_with(".tmp")),
+            "{beside:?}"
+        );
+        send(&child, signal);
+
+        // It says that it is ending, and how it ended.
+        let rest: Vec<Value> = stderr
+            .lines()
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .collect();
+        assert!(rest.iter().any(|event| event["event"] == "cancelling"));
+        assert!(rest.iter().filter(|event| event["event"] == "file").count() < 3999);
+        let last = rest.last().unwrap();
+        assert_eq!(
+            (last["event"].as_str(), last["kind"].as_str()),
+            (Some("error"), Some("cancelled"))
+        );
+        let result = child.wait_with_output().unwrap();
+        assert_eq!(result.status.code(), Some(130));
+        let error: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(error["error"]["kind"], "cancelled");
+
+        // Nothing of it is left, and the document of the run before is untouched.
+        assert_eq!(names_in(dir.path()), ["many", "out.txt"]);
+        assert_eq!(
+            fs::read_to_string(&output).unwrap(),
+            "the document of a run before"
+        );
+    }
 }

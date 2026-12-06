@@ -1,0 +1,28 @@
+---
+source: crates/cfc-cli/tests/cli.rs
+expression: "serde_json::to_string_pretty(&result).unwrap()"
+---
+{
+  "command": "version",
+  "commands": [
+    "concat",
+    "plan",
+    "tokens",
+    "version"
+  ],
+  "features": [
+    "files_from",
+    "progress",
+    "include_document"
+  ],
+  "formats": [
+    "plain",
+    "markdown",
+    "xml"
+  ],
+  "schema_version": 1,
+  "token_encodings": [
+    "cl100k_base"
+  ],
+  "version": "[VERSION]"
+}
