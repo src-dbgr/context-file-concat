@@ -214,7 +214,10 @@ impl<'a> Concat<'a> {
     /// [`SkipReason::LinkOutOfProject`]. Naming such a link with
     /// [`only_files`](Self::only_files) fails the run with
     /// [`CoreError::OutsideProject`]. (Links to directories are never followed,
-    /// whatever is set here.)
+    /// whatever is set here.) A link that leads to nothing is judged by where it
+    /// would lead, so the answer for a link out of the project is the same whether
+    /// its target exists or not; a broken link inside the project is an entry that
+    /// cannot be read, as before.
     ///
     /// This is for a caller that reads a project on behalf of somebody who must not
     /// read anything else, such as a server that answers the requests of a program.
@@ -2587,6 +2590,7 @@ mod tests {
     /// project/src/hop.txt    -> ../out.txt        (out of the project in two steps)
     /// project/inside.txt     -> notes.txt
     /// project/broken.txt     -> missing
+    /// project/gone.txt       -> ../outside/missing.txt
     /// ```
     #[cfg(unix)]
     fn project_with_links() -> (TempDir, PathBuf) {
@@ -2603,6 +2607,7 @@ mod tests {
         symlink("../out.txt", root.join("src/hop.txt")).unwrap();
         symlink("notes.txt", root.join("inside.txt")).unwrap();
         symlink("missing", root.join("broken.txt")).unwrap();
+        symlink(outside.join("missing.txt"), root.join("gone.txt")).unwrap();
         (dir, root)
     }
 
@@ -2621,7 +2626,7 @@ mod tests {
 
         let kept = concat(&root).links_out_of_project(false).run().unwrap();
         assert!(!kept.document.contains("not of this project"));
-        for name in ["out.txt", "out.bin", "out-dir", "hop.txt"] {
+        for name in ["out.txt", "out.bin", "out-dir", "hop.txt", "gone.txt"] {
             assert!(!kept.document.contains(name), "{name}\n{}", kept.document);
         }
         let reported: Vec<(String, bool, Option<&SkipReason>)> = kept
@@ -2646,6 +2651,8 @@ mod tests {
             [
                 (".gitignore".to_string(), true, None),
                 ("broken.txt".to_string(), true, unreadable),
+                // Out of the project, whether there is something at its end or not.
+                ("gone.txt".to_string(), false, out),
                 ("inside.txt".to_string(), true, None),
                 ("logo.png".to_string(), false, Some(&SkipReason::Binary)),
                 ("notes.txt".to_string(), true, None),
@@ -2680,11 +2687,12 @@ mod tests {
         assert_eq!(
             left_out,
             [
+                ("gone.txt".to_string(), &SkipReason::LinkOutOfProject),
                 ("out.txt".to_string(), &SkipReason::LinkOutOfProject),
                 ("src/hop.txt".to_string(), &SkipReason::LinkOutOfProject),
             ]
         );
-        assert_eq!(plan.expected_files().unwrap().len(), plan.files().len() + 2);
+        assert_eq!(plan.expected_files().unwrap().len(), plan.files().len() + 3);
 
         // What such a link leads to is no content to search: the search finds the
         // text where the links are followed, and nothing where they are not.
@@ -2709,7 +2717,13 @@ mod tests {
         )
         .unwrap();
 
-        for named in ["out.txt", "src/hop.txt", "out-dir", "target/hidden.txt"] {
+        for named in [
+            "out.txt",
+            "src/hop.txt",
+            "out-dir",
+            "target/hidden.txt",
+            "gone.txt",
+        ] {
             let error = concat(&root)
                 .links_out_of_project(false)
                 .only_files([named])
@@ -2756,6 +2770,6 @@ mod tests {
             .iter()
             .filter(|file| file.skipped == Some(SkipReason::LinkOutOfProject))
             .count();
-        assert_eq!(left_out, 4);
+        assert_eq!(left_out, 5);
     }
 }

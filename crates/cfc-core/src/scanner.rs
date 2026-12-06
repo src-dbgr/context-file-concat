@@ -2,6 +2,7 @@
 
 use crate::cancellation::Cancellation;
 use crate::file_detection::is_text_file;
+use crate::resolve::resolve_path;
 use crate::{CancellationToken, CoreError, FileItem, IgnoreRules, DEFAULT_MAX_FILE_SIZE};
 use std::collections::{BTreeMap, HashSet};
 use std::io;
@@ -218,15 +219,19 @@ impl LinkBoundary {
         }
     }
 
-    /// `true` if `link`, a symbolic link, leads to something that is not below the
-    /// root. A link that leads nowhere (it is broken, or it leads to itself) leads
-    /// to nothing outside: there is nothing to read behind it, which is what the
-    /// document says in its place.
+    /// `true` if `link`, a symbolic link, leads out of the project: to where
+    /// something is not, or would not be, below the root ([`resolve_path`]). A link
+    /// out of the project is one whether its target exists or not, so what a run
+    /// says about it tells nothing about what is on the disk beside the project.
+    ///
+    /// A link that leads to nothing inside the project is none that leads out, and
+    /// neither is one that leads nowhere (in a circle): there is nothing to read
+    /// behind it, which is what the document says in its place.
     fn excludes(&self, link: &Path) -> bool {
-        match (link.canonicalize(), &self.root) {
-            (Ok(target), Some(root)) => !target.starts_with(root),
-            (Ok(_), None) => true,
-            (Err(_), _) => false,
+        match (&self.root, resolve_path(link)) {
+            (Some(root), Some(target)) => !target.starts_with(root),
+            (Some(_), None) => false,
+            (None, _) => true,
         }
     }
 
@@ -816,7 +821,9 @@ impl DirectoryScanner {
     /// same way) is not listed, and nothing of what it leads to is read, not even
     /// to tell text from binary; the result names it
     /// ([`ScanListing::links_out_of_project`]). A link that leads into the project
-    /// stays an entry, and so does one that leads nowhere.
+    /// stays an entry, and so does one that leads to nothing inside it. A link that
+    /// leads to nothing outside the project is left aside like one that leads to
+    /// something there: whether its target exists makes no difference.
     ///
     /// This is for a caller that reads a project on behalf of somebody who must not
     /// read anything else. It says where a link leads when the scan passes it: it
@@ -2632,7 +2639,12 @@ mod tests {
         symlink("../../outside/binary", root.join("sub/relative")).unwrap();
         symlink("../to_binary", root.join("sub/hop")).unwrap();
         symlink("../text", root.join("sub/inside")).unwrap();
-        symlink(outside.join("missing"), root.join("broken")).unwrap();
+        // To nothing: inside the project, outside of it (directly, behind a
+        // directory that is a link, and by way of another link), and to itself.
+        symlink("missing", root.join("broken")).unwrap();
+        symlink(outside.join("missing"), root.join("broken_out")).unwrap();
+        symlink("../to_directory/missing", root.join("sub/broken_behind")).unwrap();
+        symlink("../broken_out", root.join("sub/broken_hop")).unwrap();
         symlink(root.join("loop"), root.join("loop")).unwrap();
 
         let scan = |scanner: DirectoryScanner| {
@@ -2659,7 +2671,7 @@ mod tests {
         let entry = |name: &str, is_binary: bool| (name.to_string(), is_binary);
 
         let (items, left_aside) = scan(DirectoryScanner::new(HashSet::new()));
-        assert_eq!(items.len(), 9);
+        assert_eq!(items.len(), 12);
         assert!(items.contains(&entry("to_binary", true)));
         assert!(left_aside.is_empty());
 
@@ -2676,15 +2688,26 @@ mod tests {
             ]
         );
         // What they lead to was not looked at: none of them is known to be binary.
+        // A link out of the project is one whether there is something at its end
+        // or not.
         assert_eq!(
             left_aside,
             [
+                entry("broken_out", false),
+                entry("sub/broken_behind", false),
+                entry("sub/broken_hop", false),
                 entry("sub/hop", false),
                 entry("sub/relative", false),
                 entry("to_binary", false),
                 entry("to_directory", false),
             ]
         );
+
+        // The answer does not change when the target appears.
+        fs::write(outside.join("missing"), "now it is there").unwrap();
+        let (again, left_aside_again) =
+            scan(DirectoryScanner::new(HashSet::new()).with_links_out_of_project(false));
+        assert_eq!((again, left_aside_again), (items, left_aside));
     }
 
     /// The boundary is the root as the file system resolves it, so a project that
@@ -2710,6 +2733,14 @@ mod tests {
         // No link, nothing that leads anywhere.
         assert!(!boundary.excludes_entry(&link.join("text")));
         assert!(!boundary.excludes_entry(&link.join("missing")));
+        // A link that leads to nothing: where it would lead decides.
+        symlink("not-there", root.join("broken")).unwrap();
+        symlink("../not-there", root.join("broken-out")).unwrap();
+        assert!(!boundary.excludes_entry(&link.join("broken")));
+        assert!(boundary.excludes_entry(&link.join("broken-out")));
+        // In a circle: nowhere, so not out of the project either.
+        symlink("circle", root.join("circle")).unwrap();
+        assert!(!boundary.excludes_entry(&link.join("circle")));
         // A root that is not there has nothing below it.
         let nowhere = LinkBoundary::of(&temp_dir.path().join("missing"));
         assert!(nowhere.excludes_entry(&link.join("inside")));

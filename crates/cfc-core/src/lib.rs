@@ -91,6 +91,7 @@
 //! | Generate  | [`FileHandler`], [`GenerationRequest`], [`Format`], [`Header`], [`AppendedFile`], [`SkipReason`], [`TreeGenerator`] |
 //! | Count     | [`token_counter`] (`cl100k_base`)                                     |
 //! | Text or binary | [`file_detection`], the one rule all of the above apply          |
+//! | Paths     | [`resolve_path`]: where a path leads, also when nothing is there       |
 //!
 //! Scan a project, select its text files, build the document:
 //!
@@ -185,6 +186,7 @@ mod format;
 mod header;
 mod ignore_rules;
 mod read_ahead;
+mod resolve;
 mod scanner;
 mod search;
 pub mod token_counter;
@@ -230,6 +232,7 @@ pub use file_handler::{AppendedFile, FileHandler, GenerationRequest, SkipReason}
 pub use format::{Format, UnknownFormat};
 pub use header::Header;
 pub use ignore_rules::IgnoreRules;
+pub use resolve::resolve_path;
 pub use scanner::{DirectoryScanner, ScanListing, ScanProgress, ScanRequest, ScanSummary};
 pub use search::{
     is_blank, select_files, ContentSearch, ContentSearchRequest, FileNameMatcher, SearchEngine,

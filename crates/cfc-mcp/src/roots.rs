@@ -11,7 +11,7 @@
 //! not: the server tells nothing about what lies outside its roots.
 
 use cfc_cli::error::CliError;
-use cfc_core::CoreError;
+use cfc_core::{resolve_path, CoreError};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -129,16 +129,16 @@ impl AllowedRoots {
 
     /// Where `path` (absolute) lies, as the file system resolves it.
     ///
-    /// Of a path that cannot be resolved, the part that can be decides: if what is
-    /// there of it leaves the roots, the path is outside like one that is there. So
-    /// a path outside the roots gets one answer, whether there is something at its
-    /// end or not.
+    /// A path that cannot be resolved lies where it would lead if what is missing
+    /// of it were there ([`resolve_path`]: the rule the core judges the links of a
+    /// project by). So a path outside the roots gets one answer, whether there is
+    /// something at its end or not, and a path that leads nowhere is outside.
     fn locate(&self, path: &Path) -> Place {
         match path.canonicalize() {
             Ok(canonical) if self.holds(&canonical) => Place::Inside(canonical),
             Ok(_) => Place::Outside,
-            Err(error) => match existing_part(path) {
-                Some(existing) if self.holds(&existing) => Place::Unreadable(error),
+            Err(error) => match resolve_path(path) {
+                Some(would_be) if self.holds(&would_be) => Place::Unreadable(error),
                 _ => Place::Outside,
             },
         }
@@ -161,13 +161,6 @@ fn outside(path: &Path) -> CliError {
         path: path.to_path_buf(),
     }
     .into()
-}
-
-/// The longest beginning of `path` that the file system can resolve, resolved.
-fn existing_part(path: &Path) -> Option<PathBuf> {
-    path.ancestors()
-        .skip(1)
-        .find_map(|ancestor| ancestor.canonicalize().ok())
 }
 
 /// `file` with its directory as the file system resolves it, if `file` is absolute
@@ -364,6 +357,17 @@ mod tests {
             roots.project(Some("way-out/missing")),
             &allowed.join("way-out/missing"),
         );
+        // A link to nothing outside the roots is one out of them all the same, and
+        // so is one that leads nowhere.
+        symlink(base.join("outside/gone"), allowed.join("to-nothing")).unwrap();
+        symlink("circle", allowed.join("circle")).unwrap();
+        for root in ["to-nothing", "to-nothing/below", "circle"] {
+            refused(roots.project(Some(root)), &allowed.join(root));
+        }
+        // To nothing inside them: a directory that is not there.
+        symlink("project/gone", allowed.join("to-nothing-inside")).unwrap();
+        let missing = roots.project(Some("to-nothing-inside")).unwrap_err();
+        assert_eq!(missing.kind, ErrorKind::Io);
         // A link to another root, or into the same one, is the directory it leads
         // to: what is used is the resolved path.
         assert_eq!(
