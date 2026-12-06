@@ -334,27 +334,26 @@ impl ProjectArgs {
             (Some(timestamp), false) => Header::Timestamp(timestamp.clone()),
             (None, false) => Header::default(),
         };
-        RunOptions {
-            format: self.format,
-            ignore: self.ignore.clone(),
-            ignore_files: !self.no_ignore_files,
-            include: self.include.clone(),
-            files,
-            extensions: self.ext.clone(),
-            name_contains: self.name.clone(),
-            content_contains: self.grep.clone(),
-            case_sensitive: self.case_sensitive,
-            max_file_size: self.max_file_size,
-            binary_markers: self.binary_markers,
-            tree: !self.no_tree,
-            tree_scope: self.tree,
-            tree_ignore: self.tree_ignore.clone(),
-            prune_empty_dirs: self.prune_empty_dirs,
-            relative_paths: !self.absolute,
-            header,
-            max_output: self.max_output,
-            ..RunOptions::new(&self.root)
-        }
+        let mut options = RunOptions::new(&self.root);
+        options.format = self.format;
+        options.ignore = self.ignore.clone();
+        options.ignore_files = !self.no_ignore_files;
+        options.include = self.include.clone();
+        options.files = files;
+        options.extensions = self.ext.clone();
+        options.name_contains = self.name.clone();
+        options.content_contains = self.grep.clone();
+        options.case_sensitive = self.case_sensitive;
+        options.max_file_size = self.max_file_size;
+        options.binary_markers = self.binary_markers;
+        options.tree = !self.no_tree;
+        options.tree_scope = self.tree;
+        options.tree_ignore = self.tree_ignore.clone();
+        options.prune_empty_dirs = self.prune_empty_dirs;
+        options.relative_paths = !self.absolute;
+        options.header = header;
+        options.max_output = self.max_output;
+        options
     }
 }
 
@@ -573,30 +572,28 @@ mod tests {
             "2M",
         ])
         .run_options(Some(vec![PathBuf::from("b.txt")]));
-        assert_eq!(
-            options,
-            RunOptions {
-                format: Format::Xml,
-                ignore: vec!["*.log".to_string()],
-                ignore_files: false,
-                keep_to_project: false,
-                include: vec!["src/".to_string()],
-                files: Some(vec![PathBuf::from("a.txt"), PathBuf::from("b.txt")]),
-                extensions: vec!["rs".to_string()],
-                name_contains: Some("main".to_string()),
-                content_contains: Some("fn".to_string()),
-                case_sensitive: true,
-                max_file_size: Some(1024),
-                binary_markers: true,
-                tree: false,
-                tree_ignore: vec!["docs/".to_string()],
-                prune_empty_dirs: true,
-                relative_paths: false,
-                header: Header::Timestamp("then".to_string()),
-                max_output: Some(2 << 20),
-                ..RunOptions::new("p")
-            }
-        );
+        assert_eq!(options, {
+            let mut options = RunOptions::new("p");
+            options.format = Format::Xml;
+            options.ignore = vec!["*.log".to_string()];
+            options.ignore_files = false;
+            options.keep_to_project = false;
+            options.include = vec!["src/".to_string()];
+            options.files = Some(vec![PathBuf::from("a.txt"), PathBuf::from("b.txt")]);
+            options.extensions = vec!["rs".to_string()];
+            options.name_contains = Some("main".to_string());
+            options.content_contains = Some("fn".to_string());
+            options.case_sensitive = true;
+            options.max_file_size = Some(1024);
+            options.binary_markers = true;
+            options.tree = false;
+            options.tree_ignore = vec!["docs/".to_string()];
+            options.prune_empty_dirs = true;
+            options.relative_paths = false;
+            options.header = Header::Timestamp("then".to_string());
+            options.max_output = Some(2 << 20);
+            options
+        });
 
         assert_eq!(
             project(&["p", "--no-header"]).run_options(None).header,

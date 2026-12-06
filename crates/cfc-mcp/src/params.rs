@@ -172,32 +172,33 @@ macro_rules! selection_params {
                     Some(files) => Some(roots.files(&root, files)?),
                     None => None,
                 };
-                Ok(RunOptions {
-                    format: self.format.0,
-                    ignore: self.ignore.clone(),
-                    ignore_files: self.use_ignore_files,
-                    keep_to_project: true,
-                    parent_ignore_files_within: Some(roots.boundary().clone()),
-                    include: self.include.clone(),
-                    files,
-                    extensions: self.extensions.clone(),
-                    name_contains: self.name_contains.clone(),
-                    content_contains: self.content_contains.clone(),
-                    case_sensitive: self.case_sensitive,
-                    max_file_size: self.max_file_size,
-                    binary_markers: self.binary_markers,
-                    tree: self.tree,
-                    tree_scope: self.tree_scope.0,
-                    tree_ignore: self.tree_ignore.clone(),
-                    prune_empty_dirs: self.prune_empty_dirs,
-                    relative_paths: !self.absolute_paths,
-                    header: match self.header {
+                Ok({
+ let mut options = RunOptions::new(root);
+options.format = self.format.0;
+options.ignore = self.ignore.clone();
+options.ignore_files = self.use_ignore_files;
+options.keep_to_project = true;
+options.parent_ignore_files_within = Some(roots.boundary().clone());
+options.include = self.include.clone();
+options.files = files;
+options.extensions = self.extensions.clone();
+options.name_contains = self.name_contains.clone();
+options.content_contains = self.content_contains.clone();
+options.case_sensitive = self.case_sensitive;
+options.max_file_size = self.max_file_size;
+options.binary_markers = self.binary_markers;
+options.tree = self.tree;
+options.tree_scope = self.tree_scope.0;
+options.tree_ignore = self.tree_ignore.clone();
+options.prune_empty_dirs = self.prune_empty_dirs;
+options.relative_paths = !self.absolute_paths;
+options.header = match self.header {
                         true => Header::Now,
                         false => Header::None,
-                    },
-                    max_output: None,
-                    ..RunOptions::new(root)
-                })
+                    };
+options.max_output = None;
+options
+})
             }
         }
     };
@@ -370,11 +371,12 @@ mod tests {
     fn a_call_without_arguments_is_a_run_with_the_defaults() {
         let (_dir, base, roots) = served();
         let plan: PlanParams = from_value(json!({})).unwrap();
-        let expected = RunOptions {
-            keep_to_project: true,
-            parent_ignore_files_within: Some(roots.boundary().clone()),
-            header: Header::None,
-            ..RunOptions::new(base.join("allowed"))
+        let expected = {
+            let mut options = RunOptions::new(base.join("allowed"));
+            options.keep_to_project = true;
+            options.parent_ignore_files_within = Some(roots.boundary().clone());
+            options.header = Header::None;
+            options
         };
         assert_eq!(plan.run_options(&roots).unwrap(), expected);
 
@@ -406,28 +408,29 @@ mod tests {
             "absolute_paths": true,
             "header": true,
         });
-        let expected = RunOptions {
-            format: Format::Xml,
-            ignore: vec!["*.log".to_string()],
-            ignore_files: false,
-            keep_to_project: true,
-            parent_ignore_files_within: Some(roots.boundary().clone()),
-            include: vec!["src/".to_string()],
-            files: Some(vec![PathBuf::from("src/main.rs")]),
-            extensions: vec!["rs".to_string()],
-            name_contains: Some("main".to_string()),
-            content_contains: Some("fn".to_string()),
-            case_sensitive: true,
-            max_file_size: Some(1024),
-            binary_markers: true,
-            tree: false,
-            tree_scope: TreeScope::Selection,
-            tree_ignore: vec!["docs/".to_string()],
-            prune_empty_dirs: true,
-            relative_paths: false,
-            header: Header::Now,
-            max_output: None,
-            ..RunOptions::new(base.join("allowed/project"))
+        let expected = {
+            let mut options = RunOptions::new(base.join("allowed/project"));
+            options.format = Format::Xml;
+            options.ignore = vec!["*.log".to_string()];
+            options.ignore_files = false;
+            options.keep_to_project = true;
+            options.parent_ignore_files_within = Some(roots.boundary().clone());
+            options.include = vec!["src/".to_string()];
+            options.files = Some(vec![PathBuf::from("src/main.rs")]);
+            options.extensions = vec!["rs".to_string()];
+            options.name_contains = Some("main".to_string());
+            options.content_contains = Some("fn".to_string());
+            options.case_sensitive = true;
+            options.max_file_size = Some(1024);
+            options.binary_markers = true;
+            options.tree = false;
+            options.tree_scope = TreeScope::Selection;
+            options.tree_ignore = vec!["docs/".to_string()];
+            options.prune_empty_dirs = true;
+            options.relative_paths = false;
+            options.header = Header::Now;
+            options.max_output = None;
+            options
         };
         let plan: PlanParams = from_value(arguments.clone()).unwrap();
         assert_eq!(plan.run_options(&roots).unwrap(), expected);

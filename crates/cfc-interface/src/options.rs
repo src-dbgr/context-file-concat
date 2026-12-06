@@ -12,7 +12,11 @@ use std::path::PathBuf;
 
 /// The options of a run. A plan and a run that are made of the same options are a
 /// plan of exactly that run.
+///
+/// More options may follow: a front end begins with [`RunOptions::new`] and sets
+/// what its caller asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RunOptions {
     /// The directory of the project.
     pub root: PathBuf,
