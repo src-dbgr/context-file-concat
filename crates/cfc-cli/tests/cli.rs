@@ -511,6 +511,10 @@ fn the_json_of_plan() {
         (bytes..bytes + 1024).contains(&estimated),
         "{estimated} for {bytes}"
     );
+    // The estimate counts the root as the XML names it, so it depends on where the
+    // temporary directory is; it is checked against the document above.
+    let mut result = result;
+    result["estimated_bytes"] = Value::String("[checked above]".into());
     insta::assert_snapshot!("plan", portable(&result, dir.path()));
 }
 

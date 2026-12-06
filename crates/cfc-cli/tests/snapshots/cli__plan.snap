@@ -8,7 +8,7 @@ expression: "portable(&result, dir.path())"
     "left_out": 1,
     "selected": 5
   },
-  "estimated_bytes": 1082,
+  "estimated_bytes": "[checked above]",
   "files": [
     {
       "display_path": "project/.gitignore",
