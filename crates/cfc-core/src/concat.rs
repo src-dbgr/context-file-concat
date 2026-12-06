@@ -248,6 +248,16 @@ impl<'a> Concat<'a> {
     ///   The [`Report`] names it, with [`SkipReason::SpecialFile`]; named with
     ///   [`only_files`](Self::only_files) it fails the run with
     ///   [`CoreError::NotAFile`].
+    /// - What a version control system keeps for itself (`.git`, `.hg`, `.svn`,
+    ///   `.jj`, at any depth; the `.git` file of a worktree as well) is not read,
+    ///   also where [`only_files`](Self::only_files) names it, a file or a
+    ///   directory, and a link that leads there is not followed. No scan lists
+    ///   such an entry, and other runs read one that is named; this run is given
+    ///   its names by a program, which may have been told to name `.git/config`
+    ///   (with the credentials in the addresses of its remotes). The run does not
+    ///   fail: the [`Report`] names the entry with [`SkipReason::VcsMetadata`],
+    ///   and nothing of it has been opened. Every other file is as it was: one
+    ///   that is named is embedded, whatever it is called.
     /// - Of the ignore files ([`ignore_files`](Self::ignore_files)) only the
     ///   `.gitignore` and `.ignore` files inside the project decide, and none of
     ///   them through a link that leads out of it. The global gitignore of the user
@@ -618,6 +628,24 @@ impl<'a> Concat<'a> {
             files
         });
 
+        // A run that keeps to its project does not look at what a version control
+        // system keeps for itself, whoever names it. What is named there is set
+        // aside by its name, before anything is asked about it: it is no entry to
+        // scan for, and none to ask the file system the spelling of.
+        let mut named_vcs_metadata = Vec::new();
+        let only_files = only_files.map(|mut files| {
+            if keep_to_project {
+                files.retain(|file| {
+                    let aside = lies_in_vcs_metadata(&root, file);
+                    if aside {
+                        named_vcs_metadata.push(file.clone());
+                    }
+                    !aside
+                });
+            }
+            files
+        });
+
         // 1. Scan. A scan that is cancelled returns what it has; a document of a
         //    part of the project is not what was asked for.
         let mut scanner = DirectoryScanner::new(ignore_patterns)
@@ -697,6 +725,7 @@ impl<'a> Concat<'a> {
                 &mut listing.too_large,
                 &mut listing.links_out_of_project,
                 &mut listing.special_files,
+                &mut listing.links_into_vcs_metadata,
             ] {
                 left_out.retain(|item| {
                     let aside = excluded_files.contains(&item.path);
@@ -717,7 +746,10 @@ impl<'a> Concat<'a> {
             Some(paths) => {
                 // The rule of the scan, for what the scan has not listed.
                 let project = keep_to_project.then(|| Project::at(&root));
-                Some(Named::among(&root, paths, &items, project.as_ref())?)
+                let mut named = Named::among(&root, paths, &items, project.as_ref())?;
+                named.vcs_metadata.append(&mut named_vcs_metadata);
+                named.vcs_metadata.sort();
+                Some(named)
             }
             None => None,
         };
@@ -812,24 +844,39 @@ impl<'a> Concat<'a> {
         let links_out_of_project =
             kept_out(&listing.links_out_of_project, SkipReason::LinkOutOfProject);
         let special_files = kept_out(&listing.special_files, SkipReason::SpecialFile);
+        let links_into_vcs_metadata =
+            kept_out(&listing.links_into_vcs_metadata, SkipReason::VcsMetadata);
         // A directory that was named and that the scan does not list stands for no
         // file. It is reported whatever the filters say: they are about files.
-        let not_listed = named
-            .iter()
-            .flat_map(|named| &named.directories_not_listed)
-            .map(|path| {
-                Ok(ReportedFile {
-                    display_path: display_path(path, &root, relative_paths)?,
-                    path: path.clone(),
-                    size: None,
-                    in_document: false,
-                    skipped: Some(SkipReason::Ignored),
+        // So does what was named in the metadata of a version control system,
+        // which a run that keeps to its project does not look at.
+        let named_for_nothing = |paths: &[PathBuf], reason: SkipReason| {
+            paths
+                .iter()
+                .map(|path| {
+                    Ok(ReportedFile {
+                        display_path: display_path(path, &root, relative_paths)?,
+                        path: path.clone(),
+                        size: None,
+                        in_document: false,
+                        skipped: Some(reason.clone()),
+                    })
                 })
-            });
+                .collect::<Vec<Result<ReportedFile, CoreError>>>()
+        };
+        let not_listed = named.iter().flat_map(|named| {
+            named_for_nothing(&named.directories_not_listed, SkipReason::Ignored)
+                .into_iter()
+                .chain(named_for_nothing(
+                    &named.vcs_metadata,
+                    SkipReason::VcsMetadata,
+                ))
+        });
         let mut left_out = binary
             .chain(too_large)
             .chain(links_out_of_project)
             .chain(special_files)
+            .chain(links_into_vcs_metadata)
             .chain(not_listed)
             .collect::<Result<Vec<_>, CoreError>>()?;
         left_out.sort_by(|a, b| a.path.cmp(&b.path));
@@ -926,6 +973,14 @@ impl<'a> Concat<'a> {
     }
 }
 
+/// `true` if `path`, a path of the project at `root`, names what a version control
+/// system keeps for itself, or something inside it. The names decide
+/// ([`vcs`](crate::vcs)): nothing is asked of the file system.
+fn lies_in_vcs_metadata(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root)
+        .is_ok_and(crate::vcs::lies_in_metadata)
+}
+
 /// `true` if a document shows the project beyond the files it embeds: it has a tree,
 /// and the tree is that of the project. A run whose entries are named and whose
 /// document does not show the project has no use for a listing of all of it.
@@ -944,6 +999,10 @@ fn add_to_listing(listing: &mut crate::ScanListing, more: crate::ScanListing) {
     add(&mut listing.too_large, more.too_large);
     add(&mut listing.links_out_of_project, more.links_out_of_project);
     add(&mut listing.special_files, more.special_files);
+    add(
+        &mut listing.links_into_vcs_metadata,
+        more.links_into_vcs_metadata,
+    );
 }
 
 /// The matchers a file name has to satisfy one of: one per extension, each with the
@@ -1020,6 +1079,10 @@ struct Named {
     directories: HashSet<PathBuf>,
     /// The named directories the scan has not listed: each stands for no file.
     directories_not_listed: Vec<PathBuf>,
+    /// The named paths a run that keeps to its project does not look at: what
+    /// lies in the metadata of a version control system, and links that lead
+    /// there.
+    vcs_metadata: Vec<PathBuf>,
     /// The files of `files` the scan has not listed, as items with the size the
     /// file system reports for them now: taken on the word of the caller.
     beside_the_listing: Vec<FileItem>,
@@ -1061,6 +1124,7 @@ impl Named {
             files: HashSet::new(),
             directories: HashSet::new(),
             directories_not_listed: Vec::new(),
+            vcs_metadata: Vec::new(),
             beside_the_listing: Vec::new(),
             sizes_unknown: HashSet::new(),
         };
@@ -1081,7 +1145,19 @@ impl Named {
                 }
                 None => {}
             }
+            // What a version control system keeps for itself is not looked at by
+            // a run that keeps to its project. What was named there as it is
+            // written was set aside before the scan; this is a path the disk
+            // spells that way (the short name Windows keeps for `.git`).
+            if project.is_some() && lies_in_vcs_metadata(root, path) {
+                sorted.vcs_metadata.push(path.clone());
+                continue;
+            }
             let entry = project.map_or(Entry::Ordinary, |project| project.named_entry(path));
+            if entry == Entry::LinkIntoVcsMetadata && linked_directory_above(root, path).is_none() {
+                sorted.vcs_metadata.push(path.clone());
+                continue;
+            }
             if linked_directory_above(root, path).is_some() || entry == Entry::LinkOutOfProject {
                 return Err(CoreError::OutsideProject { path: path.clone() });
             }
@@ -2615,6 +2691,224 @@ mod tests {
             reported(&root, concat(&root).include(["# a comment", "", "*.md"])),
             ["docs/guide.md"]
         );
+    }
+
+    /// A repository with a secret in its `.git/config`, a worktree-like directory
+    /// (whose `.git` is a file), a Mercurial directory and an `.env`.
+    fn repository_with_secrets() -> (TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        for (file, content) in [
+            (
+                ".git/config",
+                "url = https://user:hunter2@example.com/x.git\n",
+            ),
+            (".git/hooks/pre-push", "#!/bin/sh\n# hunter2\n"),
+            ("sub/.git", "gitdir: /elsewhere/hunter2\n"),
+            (
+                "legacy/.hg/hgrc",
+                "default = https://user:hunter2@example.com/hg\n",
+            ),
+            (".env", "TOKEN=in-the-env\n"),
+            (".gitignore", ".env\n"),
+            ("src/main.rs", "fn main() {}\n"),
+        ] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        (dir, root)
+    }
+
+    /// The files of a report as `path` or `path (reason)`.
+    fn told(root: &Path, report: &Report) -> Vec<String> {
+        report
+            .files
+            .iter()
+            .map(|file| {
+                let name = names(root, [&file.path]).remove(0);
+                match &file.skipped {
+                    None => name,
+                    Some(reason) => format!("{name} ({})", reason.name()),
+                }
+            })
+            .collect()
+    }
+
+    /// A run that keeps to its project does not read what a version control
+    /// system keeps for itself, whoever names it: it reports the entry and goes
+    /// on. A run that does not keep to its project reads a file that is named, as
+    /// before. Every other file is embedded if it is named, by either.
+    #[test]
+    fn named_vcs_metadata_is_not_read_by_a_run_that_keeps_to_its_project() {
+        let (_dir, root) = repository_with_secrets();
+        let run = |keep: bool, named: &[&str]| {
+            concat(&root)
+                .keep_to_project(keep)
+                .only_files(named.iter().copied())
+                .run()
+                .unwrap()
+        };
+
+        for named in [
+            &[".git/config"][..],
+            &[".git/hooks/pre-push"],
+            &["sub/.git"],
+            &["legacy/.hg/hgrc"],
+            &[
+                ".git/config",
+                "sub/.git",
+                "legacy/.hg/hgrc",
+                "src/main.rs",
+                ".env",
+            ],
+        ] {
+            // On the word of a person: read.
+            let free = run(false, named);
+            assert!(free.document.contains("hunter2"), "{named:?}");
+            assert!(free.report.files.iter().all(|file| file.skipped.is_none()));
+
+            // On the word of a program: named, reported, not read.
+            let kept = run(true, named);
+            assert!(!kept.document.contains("hunter2"), "{named:?}");
+            for file in &kept.report.files {
+                let metadata = named.contains(&names(&root, [&file.path])[0].as_str())
+                    && !matches!(
+                        names(&root, [&file.path])[0].as_str(),
+                        "src/main.rs" | ".env"
+                    );
+                match metadata {
+                    true => {
+                        assert_eq!(file.skipped, Some(SkipReason::VcsMetadata));
+                        assert!(!file.in_document && file.size.is_none());
+                    }
+                    false => assert!(file.skipped.is_none() && file.in_document),
+                }
+            }
+            assert_eq!(kept.report.files.len(), named.len());
+        }
+        assert_eq!(
+            told(
+                &root,
+                &run(true, &[".git/config", "sub/.git", "src/main.rs", ".env"]).report
+            ),
+            [
+                ".env",
+                ".git/config (vcs_metadata)",
+                "src/main.rs",
+                "sub/.git (vcs_metadata)",
+            ]
+        );
+        // The rest of the document is that of the run without those names.
+        assert_eq!(
+            run(true, &[".git/config", "src/main.rs", ".env"]).document,
+            run(true, &["src/main.rs", ".env"]).document
+        );
+
+        // A directory: the scan does not list it for anybody; the run that keeps
+        // to its project says what it is.
+        for directory in [".git", ".git/hooks", "legacy/.hg"] {
+            assert_eq!(
+                told(&root, &run(false, &[directory]).report),
+                [format!("{directory} (ignored)")]
+            );
+            assert_eq!(
+                told(&root, &run(true, &[directory]).report),
+                [format!("{directory} (vcs_metadata)")]
+            );
+        }
+
+        // The names decide, in any case and whether the entry is there or not:
+        // nothing is asked about it.
+        for named in [
+            ".GIT/config",
+            ".Git/Config",
+            ".git/missing",
+            "nowhere/.svn/wc.db",
+        ] {
+            let kept = run(true, &[named]);
+            assert_eq!(
+                told(&root, &kept.report),
+                [format!("{named} (vcs_metadata)")],
+            );
+            assert!(!kept.document.contains("hunter2"));
+        }
+
+        // A plan says what its run reports, and no search reads what is not read.
+        let plan = concat(&root)
+            .keep_to_project(true)
+            .only_files([".git/config", "src/main.rs"])
+            .plan()
+            .unwrap();
+        assert_eq!(names(&root, plan.files()), ["src/main.rs"]);
+        assert_eq!(plan.left_out().len(), 1);
+        let expected = plan.expected_files().unwrap();
+        assert_eq!(plan.run().unwrap().report.files, expected);
+        let searched = concat(&root)
+            .keep_to_project(true)
+            .only_files([".git/config", "src/main.rs"])
+            .content_contains("hunter2")
+            .run()
+            .unwrap();
+        assert_eq!(
+            told(&root, &searched.report),
+            [".git/config (vcs_metadata)"]
+        );
+    }
+
+    /// A link is another name for what it leads to. A run that keeps to its
+    /// project does not read `.git/config` under another name either, named or
+    /// found by the scan; a link to any other file of the project is a file.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_into_vcs_metadata_is_not_followed_by_a_run_that_keeps_to_its_project() {
+        use std::os::unix::fs::symlink;
+
+        let (_dir, root) = repository_with_secrets();
+        symlink(".git/config", root.join("notes.txt")).unwrap();
+        symlink("../.git/hooks/pre-push", root.join("src/hook.sh")).unwrap();
+        symlink("main.rs", root.join("src/again.rs")).unwrap();
+
+        let free = concat(&root).run().unwrap();
+        assert!(free.document.contains("hunter2"));
+
+        let kept = concat(&root).keep_to_project(true).run().unwrap();
+        assert!(!kept.document.contains("hunter2"));
+        assert_eq!(
+            told(&root, &kept.report),
+            [
+                ".gitignore",
+                "notes.txt (vcs_metadata)",
+                "src/again.rs",
+                "src/hook.sh (vcs_metadata)",
+                "src/main.rs",
+            ]
+        );
+        // Named, found below a named directory, and searched.
+        for named in [&["notes.txt"][..], &["notes.txt", "src"]] {
+            let kept = concat(&root)
+                .keep_to_project(true)
+                .only_files(named.iter().copied())
+                .tree(false)
+                .run()
+                .unwrap();
+            assert!(!kept.document.contains("hunter2"));
+            let told = told(&root, &kept.report);
+            assert!(
+                told.contains(&"notes.txt (vcs_metadata)".to_string()),
+                "{told:?}"
+            );
+            assert_eq!(
+                told.contains(&"src/hook.sh (vcs_metadata)".to_string()),
+                named.len() == 2
+            );
+        }
+        let searched = concat(&root)
+            .keep_to_project(true)
+            .content_contains("hunter2")
+            .run()
+            .unwrap();
+        assert!(searched.report.embedded().next().is_none());
     }
 
     /// A project with directories inside one another, and in them what a scan

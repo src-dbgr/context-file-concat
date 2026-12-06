@@ -812,6 +812,96 @@ fn the_ignore_files_above_a_project_are_read_inside_the_served_directories() {
     assert_eq!(listed(&mut client), unruled);
 }
 
+/// What git keeps for itself is not read on the word of a model: a call that
+/// names it gets the rest of its document, and is told what was left aside.
+/// Every other file that is named is embedded.
+#[test]
+fn named_vcs_metadata_is_reported_and_not_read() {
+    let fixture = Fixture::new();
+    let project = fixture.project();
+    fs::create_dir_all(project.join(".git/hooks")).unwrap();
+    fs::create_dir_all(project.join("vendor")).unwrap();
+    fs::write(
+        project.join(".git/config"),
+        "url = https://user:hunter2@example.com/x.git\n",
+    )
+    .unwrap();
+    fs::write(project.join(".git/hooks/pre-push"), "# hunter2\n").unwrap();
+    fs::write(project.join("vendor/.git"), "gitdir: /elsewhere/hunter2\n").unwrap();
+    fs::write(project.join(".env"), "TOKEN=in-the-env\n").unwrap();
+    fs::write(project.join(".gitignore"), "target/\n.env\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(".git/config", project.join("alias.txt")).unwrap();
+    let mut client = fixture.client();
+
+    let named = json!([
+        ".git/config",
+        ".GIT/config",
+        ".git",
+        ".git/hooks",
+        "vendor/.git",
+        project.join(".git/config"),
+        "src/main.rs",
+        ".env",
+    ]);
+    let arguments = [
+        json!({"root": "project", "files": named}),
+        json!({"root": "project", "files": named, "use_ignore_files": false}),
+        json!({"root": "project", "files": named, "content_contains": "hunter2"}),
+        json!({"root": "project", "files": named, "tree_scope": "selection"}),
+    ];
+    for tool in ["plan", "concat"] {
+        for arguments in &arguments {
+            let result = client.call(tool, arguments.clone());
+            let (_, summary) = result.succeeded();
+            assert!(!result.0.to_string().contains("hunter2"), "{arguments}");
+            let left_aside = files_where(summary, |file| {
+                file["skipped"]["reason"] == "vcs_metadata"
+                    && file["in_document"] == false
+                    && file["size"].is_null()
+            });
+            assert_eq!(
+                left_aside,
+                [
+                    ".GIT/config",
+                    ".git",
+                    ".git/config",
+                    ".git/hooks",
+                    "vendor/.git"
+                ],
+                "{arguments}"
+            );
+            if arguments.get("content_contains").is_none() {
+                assert_eq!(
+                    files_where(summary, |file| file["in_document"] == true),
+                    [".env", "src/main.rs"],
+                    "{arguments}"
+                );
+            }
+        }
+    }
+    // A link to it is another name for it, named or found.
+    #[cfg(unix)]
+    for arguments in [
+        json!({"root": "project"}),
+        json!({"root": "project", "files": ["alias.txt"]}),
+        json!({"root": "project", "content_contains": "hunter2"}),
+    ] {
+        let result = client.call("concat", arguments.clone());
+        let (_, summary) = result.succeeded();
+        assert!(!result.0.to_string().contains("hunter2"), "{arguments}");
+        if arguments.get("content_contains").is_none() {
+            assert_eq!(
+                files_where(summary, |file| file["skipped"]["reason"] == "vcs_metadata"),
+                ["alias.txt"],
+                "{arguments}"
+            );
+        }
+    }
+    let ended = client.close();
+    assert!(ended.status.success(), "{}", ended.stderr);
+}
+
 /// The tree of a document is that of the project unless a call asks for the tree
 /// of its selection: the facade draws both.
 #[test]

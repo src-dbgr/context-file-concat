@@ -87,11 +87,18 @@ pub enum SkipReason {
     /// and has no block in the document; the reason is for the
     /// [`Report`](crate::Report) of a run.
     Ignored,
+    /// The entry lies in what a version control system keeps for itself (`.git`,
+    /// `.hg`, `.svn`, `.jj`), or is a link that leads there, and the run keeps to
+    /// its project ([`Concat::keep_to_project`](crate::Concat::keep_to_project)).
+    /// No scan lists such an entry; this one was named, or is the link. It was
+    /// not opened and has no block in the document; the reason is for the
+    /// [`Report`](crate::Report) of a run.
+    VcsMetadata,
 }
 
 impl SkipReason {
     /// The name of the reason: `binary`, `too_large`, `unreadable`, `directory`,
-    /// `link_out_of_project`, `special_file` or `ignored`.
+    /// `link_out_of_project`, `special_file`, `ignored` or `vcs_metadata`.
     /// It is what the format [`Xml`](Format::Xml) writes and what the feature
     /// `serde` writes.
     pub fn name(&self) -> &'static str {
@@ -103,6 +110,7 @@ impl SkipReason {
             SkipReason::LinkOutOfProject => "link_out_of_project",
             SkipReason::SpecialFile => "special_file",
             SkipReason::Ignored => "ignored",
+            SkipReason::VcsMetadata => "vcs_metadata",
         }
     }
 
@@ -124,6 +132,8 @@ impl SkipReason {
             SkipReason::SpecialFile => "[NOT A FILE - CONTENT SKIPPED]".to_string(),
             // Nor this: a directory has no block.
             SkipReason::Ignored => "[IGNORED DIRECTORY - NO CONTENT]".to_string(),
+            // Nor this: it is not read.
+            SkipReason::VcsMetadata => "[VERSION CONTROL METADATA - CONTENT SKIPPED]".to_string(),
         }
     }
 }

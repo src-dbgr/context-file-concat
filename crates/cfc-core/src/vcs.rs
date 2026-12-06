@@ -11,6 +11,12 @@
 //! ignore rule is a preference of the project and can be switched off, this is what
 //! a project is not.
 //!
+//! A scan is what nobody named. A file in there that a caller names is read like
+//! any file a scan does not list, unless the run keeps to its project
+//! ([`confinement`](crate::confinement)): its names are written by a program,
+//! and it looks at nothing with one of these names in its path, nor at a link that
+//! leads there.
+//!
 //! The names are the ones a tool reserves for itself at every depth, so that an
 //! entry of that name can be nothing else:
 //!
@@ -42,6 +48,15 @@ pub(crate) fn is_metadata(name: &OsStr) -> bool {
         .any(|metadata| name.eq_ignore_ascii_case(metadata))
 }
 
+/// `true` if `below`, a path from the root of a project down to an entry, names
+/// metadata of a version control system or something inside it: one of its names
+/// is one of the names ([`is_metadata`]). Nothing is asked of the file system.
+pub(crate) fn lies_in_metadata(below: &Path) -> bool {
+    below
+        .components()
+        .any(|component| is_metadata(component.as_os_str()))
+}
+
 /// The entry that makes a directory the root of a Git repository.
 const GIT: &str = ".git";
 
@@ -69,6 +84,19 @@ mod tests {
     fn the_names_of_metadata_are_told_from_the_names_of_content() {
         for name in [".git", ".hg", ".svn", ".jj", ".GIT", ".Git", ".HG"] {
             assert!(is_metadata(OsStr::new(name)), "{name}");
+        }
+        for (path, inside) in [
+            (".git", true),
+            (".git/config", true),
+            ("vendor/module/.git", true),
+            ("legacy/.HG/hgrc", true),
+            ("a/.jj/repo/store/git/config", true),
+            ("", false),
+            ("src/main.rs", false),
+            (".github/workflows/ci.yml", false),
+            ("docs/git/.gitignore", false),
+        ] {
+            assert_eq!(lies_in_metadata(Path::new(path)), inside, "{path}");
         }
         for name in [
             ".gitignore",
