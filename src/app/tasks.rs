@@ -11,7 +11,6 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -32,8 +31,9 @@ use crate::config::{AppConfig, ConfigSnapshot};
 
 use crate::utils::language::language_of;
 use cfc_core::{
-    is_blank, token_counter, ContentSearch, ContentSearchRequest, CoreError, DirectoryScanner,
-    FileHandler, FileItem, GenerationRequest, ScanProgress, ScanRequest, SearchEngine,
+    is_blank, token_counter, CancellationToken, ContentSearch, ContentSearchRequest, CoreError,
+    DirectoryScanner, FileHandler, FileItem, Format, GenerationRequest, Header, ScanProgress,
+    ScanRequest, SearchEngine,
 };
 
 //================================================================================================//
@@ -108,7 +108,7 @@ pub trait FileSearcher: Send + Sync {
     /// the search from coming to an end (a failed search is not a search without
     /// matches).
     ///
-    /// Once the cancellation flag of the request is raised the result is no longer
+    /// Once the cancellation token of the request is cancelled the result is no longer
     /// needed; an implementation should then stop and may return anything.
     fn search(
         &self,
@@ -122,7 +122,7 @@ pub trait FileSearcher: Send + Sync {
 //================================================================================================//
 
 pub struct RealContentGenerator {
-    pub cancel_flag: Arc<AtomicBool>,
+    pub cancellation: CancellationToken,
     /// Files larger than this many bytes are not inlined into the output.
     pub max_file_size: u64,
     /// A document larger than this many bytes is not built ([`MAX_OUTPUT_SIZE`]).
@@ -141,21 +141,22 @@ impl ContentGenerator for RealContentGenerator {
         use_relative_paths: bool,
     ) -> Result<String, CoreError> {
         // The generation runs on a blocking thread, so it gets a request of its own.
+        let mut request = GenerationRequest::new(root_path, selected_files.to_vec())
+            .with_relative_paths(use_relative_paths)
+            .with_max_file_size(self.max_file_size)
+            .with_max_output_size(self.max_output_size)
+            .with_expected_output_size(self.expected_output_size)
+            .with_format(OUTPUT_FORMAT)
+            // The local time, read now: the generation begins with this call.
+            .with_header(Header::local_now());
+        if include_tree {
+            request = request.with_tree(items_for_tree, tree_ignore_patterns);
+        }
         FileHandler::generate_async(
-            GenerationRequest {
-                selected_files: selected_files.to_vec(),
-                root_path: root_path.to_path_buf(),
-                include_tree,
-                items_for_tree,
-                tree_ignore_patterns,
-                use_relative_paths,
-                max_file_size: self.max_file_size,
-                max_output_size: self.max_output_size,
-                expected_output_size: self.expected_output_size,
-            },
-            self.cancel_flag.clone(),
+            request,
+            self.cancellation.clone(),
             // Nobody follows the progress of a generation (yet).
-            (),
+            |_| {},
         )
         .await
     }
@@ -165,7 +166,7 @@ pub struct RealScanner {
     pub ignore_patterns: HashSet<String>,
     /// Files larger than this many bytes are not listed.
     pub max_file_size: u64,
-    pub cancel_flag: Arc<AtomicBool>,
+    pub cancellation: CancellationToken,
 }
 impl Scanner for RealScanner {
     async fn scan(
@@ -176,7 +177,7 @@ impl Scanner for RealScanner {
         let scanner = DirectoryScanner::new(self.ignore_patterns.clone())
             .with_max_file_size(self.max_file_size);
         scanner
-            .scan_async(request, self.cancel_flag.clone(), progress_callback)
+            .scan_async(request, self.cancellation.clone(), progress_callback)
             .await
             .map(|listing| (listing.items, listing.active_ignore_patterns))
     }
@@ -192,11 +193,12 @@ impl Scanner for RealScanner {
         scanner
             .scan_in_batches_async(
                 request,
-                self.cancel_flag.clone(),
+                self.cancellation.clone(),
                 progress_callback,
                 on_batch,
             )
             .await
+            .map(|summary| summary.active_ignore_patterns)
     }
 }
 
@@ -204,12 +206,12 @@ impl Scanner for RealScanner {
 pub struct RealTokenizer {
     /// Raised when the generation the count belongs to is cancelled or superseded.
     /// Aborting the task does not reach the blocking thread; this flag does.
-    pub cancel_flag: Arc<AtomicBool>,
+    pub cancellation: CancellationToken,
 }
 impl Tokenizer for RealTokenizer {
     async fn count_tokens(&self, text: Arc<String>) -> Option<usize> {
-        let cancel_flag = self.cancel_flag.clone();
-        tokio::task::spawn_blocking(move || token_counter::count_tokens(&text, &cancel_flag))
+        let cancellation = self.cancellation.clone();
+        tokio::task::spawn_blocking(move || token_counter::count_tokens(&text, &cancellation))
             .await
             .unwrap_or_else(|e| {
                 // The document is worth showing without its count.
@@ -237,6 +239,9 @@ impl FileSearcher for RealFileSearcher {
 //================================================================================================//
 //|                                   TASK IMPLEMENTATIONS                                       |//
 //================================================================================================//
+
+/// The layout of the documents the application generates.
+pub const OUTPUT_FORMAT: Format = Format::Plain;
 
 /// An output of more than this many bytes (estimated) is still generated, but the
 /// user is told that it is large (`OutputSizeNotice::Large`): 20 MiB.
@@ -304,6 +309,7 @@ impl GenerationPlan {
                 .filter(|item| state.selected_files.contains(&item.path)),
             include_tree.then_some(items),
             config.max_file_size_bytes(),
+            OUTPUT_FORMAT,
         );
 
         Self {
@@ -392,6 +398,22 @@ pub async fn generation_task<P, G, T>(
     publish_generation_outcome(outcome, &proxy, &state, &token);
 }
 
+/// What the user is told when a generation has failed.
+///
+/// The core says what went wrong; what to do about it is the application's to say.
+/// A document beyond the limit is the one failure with an advice of its own: the
+/// limit is [`MAX_OUTPUT_SIZE`], a whole number of mebibytes, and the way out is a
+/// smaller selection.
+fn generation_error_message(error: &CoreError) -> String {
+    match error {
+        CoreError::OutputTooLarge { limit } => format!(
+            "The output would be larger than {} MiB. Select fewer files.",
+            limit / (1024 * 1024)
+        ),
+        other => other.to_string(),
+    }
+}
+
 /// Ends the generation identified by `token` and reports its outcome to the UI.
 ///
 /// The outcome of a generation that is no longer the current one (superseded or
@@ -418,8 +440,8 @@ fn publish_generation_outcome<P: EventProxy>(
                 token_count,
             });
         }
-        // A cancelled generation never gets past the check: cancelling is what raises
-        // the cancel flag, and it releases the generating state first, so the outcome
+        // A cancelled generation never gets past the check: cancelling is what cancels
+        // its token, and it releases the generating state first, so the outcome
         // of the cancelled run (`CoreError::Cancelled`) is discarded here.
         Err(e) => {
             if !state_guard.finish_generation(token) {
@@ -427,7 +449,7 @@ fn publish_generation_outcome<P: EventProxy>(
                 return;
             }
             tracing::error!("Generation failed: {}", e);
-            proxy.send_event(UserEvent::ShowError(e.to_string()));
+            proxy.send_event(UserEvent::ShowError(generation_error_message(&e)));
         }
     }
     send_snapshot(proxy, &state_guard);
@@ -1048,7 +1070,7 @@ async fn locate_scan_root<P: EventProxy>(
             let scanner = RealScanner {
                 ignore_patterns: state_guard.config().ignore_patterns.clone(),
                 max_file_size: state_guard.config().max_file_size_bytes(),
-                cancel_flag: token.cancel_flag(),
+                cancellation: token.cancellation(),
             };
             Some((directory, scanner))
         }
@@ -1203,13 +1225,13 @@ pub fn start_lazy_load_scan<P: EventProxy>(
     )))
 }
 
-/// Creates the scanner for a lazy load. It shares the cancellation flag of `token`, so
+/// Creates the scanner for a lazy load. It shares the cancellation token of `token`, so
 /// the scan stops as soon as the file list it was started for is replaced.
 fn lazy_load_scanner(config: &AppConfig, token: &LazyLoadToken) -> RealScanner {
     RealScanner {
         ignore_patterns: config.ignore_patterns.clone(),
         max_file_size: config.max_file_size_bytes(),
-        cancel_flag: token.cancel_flag(),
+        cancellation: token.cancellation(),
     }
 }
 
@@ -1497,14 +1519,14 @@ async fn run_content_search<P: EventProxy, S: FileSearcher>(
             filtering::apply_filter_texts(&mut state_guard);
             send_snapshot(&proxy, &state_guard);
         }
-        let request = ContentSearchRequest {
-            query: state_guard.content_search_query.clone(),
-            case_sensitive: state_guard.config().case_sensitive_search,
-            max_file_size: state_guard.config().max_file_size_bytes(),
-            // Superseding or clearing the search raises the flag, so the searcher
-            // stops reading files nobody is waiting for.
-            cancel_flag: token.cancel_flag(),
-        };
+        let request = ContentSearchRequest::new(
+            state_guard.content_search_query.clone(),
+            state_guard.config().case_sensitive_search,
+        )
+        .with_max_file_size(state_guard.config().max_file_size_bytes())
+        // Superseding or clearing the search cancels the token, so the searcher
+        // stops reading files nobody is waiting for.
+        .with_cancellation(token.cancellation());
         (token, state_guard.shared_full_file_list(), request)
     };
     let query = request.query.clone();

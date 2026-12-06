@@ -49,12 +49,12 @@ async fn test_content_search_is_told_to_stop_when_superseded_or_cleared() {
     let mut state = AppState::default();
 
     let first = state.begin_content_search();
-    let first_flag = first.cancel_flag();
+    let first_flag = first.cancellation();
     assert!(!first.is_cancelled());
 
     let second = state.begin_content_search();
     assert!(first.is_cancelled(), "A newer search stops the older one");
-    assert!(first_flag.load(Ordering::SeqCst));
+    assert!(first_flag.is_cancelled());
     assert!(!second.is_cancelled());
 
     state.clear_content_search();

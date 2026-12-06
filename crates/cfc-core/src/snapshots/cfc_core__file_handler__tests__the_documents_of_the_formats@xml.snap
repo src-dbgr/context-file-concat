@@ -1,0 +1,30 @@
+---
+source: crates/cfc-core/src/file_handler.rs
+expression: portable_paths(&document)
+---
+<?xml version="1.0" encoding="UTF-8"?>
+<cfc_output generated="2026-01-02 03:04:05" total_files="8">
+<directory_tree><![CDATA[[PROJECT_NAME]/
+├── 📁 assets
+│   └── 📄 data.bin
+├── 📁 docs
+│   └── 📄 fences.md
+├── 📁 src
+│   ├── 📄 cdata.rs
+│   └── 📄 main.rs
+└── 📄 README.md
+]]></directory_tree>
+<file path="[PROJECT_NAME]/README.md"><![CDATA[This is the main readme.]]></file>
+<file path="[PROJECT_NAME]/src/main.rs"><![CDATA[fn main() {
+    println!("Hello, world!");
+}]]></file>
+<file path="[PROJECT_NAME]/src/cdata.rs"><![CDATA[let a = b[c[0]]]]><![CDATA[>d; // ]]]]><![CDATA[>]]></file>
+<file path="[PROJECT_NAME]/docs/fences.md"><![CDATA[```rust
+fn a() {}
+```
+````
+]]></file>
+<file path="[PROJECT_NAME]/assets/data.bin" skipped="binary"/>
+<file path="[PROJECT_NAME]/huge_file.log" skipped="too_large" size="22020096"/>
+<file path="[PROJECT_NAME]/missing.txt" skipped="unreadable" reason="[OS ERROR]"/>
+</cfc_output>

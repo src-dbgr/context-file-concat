@@ -1,0 +1,59 @@
+---
+source: crates/cfc-core/src/file_handler.rs
+expression: portable_paths(&document)
+---
+# CFC Output - Generated: 2026-01-02 03:04:05
+# Total files: 8
+
+# DIRECTORY TREE
+=====================
+[PROJECT_NAME]/
+├── 📁 assets
+│   └── 📄 data.bin
+├── 📁 docs
+│   └── 📄 fences.md
+├── 📁 src
+│   ├── 📄 cdata.rs
+│   └── 📄 main.rs
+└── 📄 README.md
+=====================
+
+[PROJECT_NAME]/README.md
+===FILE-START===
+This is the main readme.
+---FILE-END-----
+
+[PROJECT_NAME]/src/main.rs
+===FILE-START===
+fn main() {
+    println!("Hello, world!");
+}
+---FILE-END-----
+
+[PROJECT_NAME]/src/cdata.rs
+===FILE-START===
+let a = b[c[0]]>d; // ]]>
+---FILE-END-----
+
+[PROJECT_NAME]/docs/fences.md
+===FILE-START===
+```rust
+fn a() {}
+```
+````
+---FILE-END-----
+
+[PROJECT_NAME]/assets/data.bin
+===FILE-START===
+[BINARY OR NON-UTF8 FILE - CONTENT SKIPPED]
+---FILE-END-----
+
+[PROJECT_NAME]/huge_file.log
+===FILE-START===
+[FILE TOO LARGE: 22020096 bytes - CONTENT SKIPPED]
+---FILE-END-----
+
+[PROJECT_NAME]/missing.txt
+===FILE-START===
+[FILE UNREADABLE: [OS ERROR] - CONTENT SKIPPED]
+---FILE-END-----

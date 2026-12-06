@@ -108,8 +108,10 @@ jobs:
         env:
           INSTA_UPDATE: "no"
         run: cargo test --locked --workspace
-      # The core alone, without the feature the application switches on (`tokio`): it
-      # has to build, pass its tests and its example without an async runtime.
+      # The core alone, without the features the application switches on (`tokio`,
+      # `serde`, `local-time`): it has to build, pass its tests and its example without
+      # an async runtime and without naming serde or chrono among its dependencies
+      # (serde stays in the tree through `bpe`, hence `--depth 1`).
       - name: Clippy of cfc-core without features
         if: runner.os == 'Linux'
         run: cargo clippy -p cfc-core --no-default-features --all-targets --locked -- -D warnings
@@ -118,7 +120,7 @@ jobs:
         env:
           INSTA_UPDATE: "no"
         run: cargo test -p cfc-core --no-default-features --locked
-      - name: cfc-core without features does not depend on Tokio
+      - name: cfc-core without features names neither Tokio, serde nor chrono
         if: runner.os == 'Linux'
         run: |
           tree="$(cargo tree -p cfc-core --no-default-features -e normal --locked)"
@@ -126,6 +128,23 @@ jobs:
             echo "::error::cfc-core depends on tokio without its feature"
             exit 1
           fi
+          direct="$(cargo tree -p cfc-core --no-default-features -e normal --depth 1 --locked)"
+          for crate in serde chrono; do
+            if grep -E "(^|[^[:alnum:]_-])${crate} v" <<<"$direct"; then
+              echo "::error::cfc-core depends on ${crate} without its feature"
+              exit 1
+            fi
+          done
+      # And with all of them: what the application does not use of a feature is
+      # tested here (the serialized report, for one).
+      - name: Clippy of cfc-core with all features
+        if: runner.os == 'Linux'
+        run: cargo clippy -p cfc-core --all-features --all-targets --locked -- -D warnings
+      - name: Tests of cfc-core with all features
+        if: runner.os == 'Linux'
+        env:
+          INSTA_UPDATE: "no"
+        run: cargo test -p cfc-core --all-features --locked
       # The documentation of the core is its API description: no broken or private links.
       - name: Documentation of cfc-core (warnings are errors)
         if: runner.os == 'Linux'

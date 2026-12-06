@@ -32,13 +32,13 @@ async fn test_lazy_load_token_goes_stale_when_file_list_is_replaced() {
 async fn test_lazy_load_is_cancelled_when_a_new_scan_begins() {
     let mut state = AppState::default();
     let lazy = state.begin_lazy_load();
-    let scanner_flag = lazy.cancel_flag();
+    let scanner_flag = lazy.cancellation();
     assert!(!lazy.is_cancelled());
 
     let scan = state.begin_scan();
 
     assert!(lazy.is_cancelled(), "Superseded lazy load must stop");
-    assert!(scanner_flag.load(Ordering::SeqCst));
+    assert!(scanner_flag.is_cancelled());
     assert!(
         !scan.is_cancelled(),
         "The new scan itself must keep running"
