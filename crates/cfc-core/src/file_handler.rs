@@ -18,6 +18,7 @@ use crate::cancellation::Cancellation;
 use crate::file_detection::{self, has_binary_extension};
 use crate::format::{Part, Summary};
 use crate::read_ahead::{read_ahead, Limits, Probed, Source};
+use crate::tree_generator::shown_name_len;
 use crate::{
     CancellationToken, CoreError, FileItem, Format, Header, TreeGenerator, DEFAULT_MAX_FILE_SIZE,
 };
@@ -78,11 +79,27 @@ pub enum SkipReason {
     /// link out of the project it is not listed by such a scan and has no block in
     /// the document; the reason is for the [`Report`](crate::Report) of a run.
     SpecialFile,
+    /// The entry is a directory that was named for a run
+    /// ([`Concat::only_files`](crate::Concat::only_files)) and that the scan does
+    /// not list: an ignore file or a pattern hides it or a directory above it, or
+    /// it is what a version control system keeps for itself. A named directory
+    /// stands for the files the scan lists below it, so this one stands for none
+    /// and has no block in the document; the reason is for the
+    /// [`Report`](crate::Report) of a run.
+    Ignored,
+    /// The entry is a link that leads into what a version control system keeps
+    /// for itself (`.git`, `.hg`, `.svn`, `.jj`), which no scan lists, under its
+    /// own name or under another. Or, for a run that keeps to its project
+    /// ([`Concat::keep_to_project`](crate::Concat::keep_to_project)): it was
+    /// named and lies in there, or is such a link. It was not opened and has no
+    /// block in the document; the reason is for the [`Report`](crate::Report) of
+    /// a run.
+    VcsMetadata,
 }
 
 impl SkipReason {
     /// The name of the reason: `binary`, `too_large`, `unreadable`, `directory`,
-    /// `link_out_of_project` or `special_file`.
+    /// `link_out_of_project`, `special_file`, `ignored` or `vcs_metadata`.
     /// It is what the format [`Xml`](Format::Xml) writes and what the feature
     /// `serde` writes.
     pub fn name(&self) -> &'static str {
@@ -93,6 +110,8 @@ impl SkipReason {
             SkipReason::Directory => "directory",
             SkipReason::LinkOutOfProject => "link_out_of_project",
             SkipReason::SpecialFile => "special_file",
+            SkipReason::Ignored => "ignored",
+            SkipReason::VcsMetadata => "vcs_metadata",
         }
     }
 
@@ -112,6 +131,10 @@ impl SkipReason {
             // Never shown either: such a link has no block.
             SkipReason::LinkOutOfProject => "[LINK OUT OF PROJECT - CONTENT SKIPPED]".to_string(),
             SkipReason::SpecialFile => "[NOT A FILE - CONTENT SKIPPED]".to_string(),
+            // Nor this: a directory has no block.
+            SkipReason::Ignored => "[IGNORED DIRECTORY - NO CONTENT]".to_string(),
+            // Nor this: it is not read.
+            SkipReason::VcsMetadata => "[VERSION CONTROL METADATA - CONTENT SKIPPED]".to_string(),
         }
     }
 }
@@ -897,13 +920,16 @@ impl FileHandler {
             .fold(0, u64::saturating_add);
 
         // A line of the tree: per level of depth an indentation ("│   ", 6 bytes at
-        // most), then the connector (10 bytes), the icon (5 bytes), the name and the
-        // line end.
+        // most), then the connector (10 bytes), the icon (5 bytes), the name as the
+        // tree shows it and the line end.
         let tree = tree_items.map_or(0, |items| {
             items
                 .iter()
                 .map(|item| {
-                    let name = item.path.file_name().map_or(0, |name| name.len() as u64);
+                    let name = item
+                        .path
+                        .file_name()
+                        .map_or(0, |name| shown_name_len(name) as u64);
                     (item.depth as u64).saturating_mul(6) + 16 + name
                 })
                 .fold(overhead.tree, u64::saturating_add)

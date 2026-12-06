@@ -14,7 +14,7 @@
 //! protocol's to answer.)
 
 use crate::roots::AllowedRoots;
-use cfc_core::{Format, Header};
+use cfc_core::{Format, Header, TreeScope};
 use cfc_interface::error::Failure;
 use cfc_interface::options::RunOptions;
 use rmcp::model::JsonObject;
@@ -89,16 +89,24 @@ macro_rules! selection_params {
             #[serde(default)]
             pub case_sensitive: bool,
 
-            /// Whether .gitignore and .ignore files decide what is listed. With
-            /// `false` everything on disk is, build directories and the content of
-            /// `.git` included.
+            /// Whether .gitignore and .ignore files decide what is listed: those
+            /// of the project and, where it lies below the root of its git
+            /// repository, those of the directories above it (as far as the server
+            /// serves them). With
+            /// `false` everything on disk is, build directories included. The
+            /// content of `.git` is never listed.
             #[serde(default = "on")]
             pub use_ignore_files: bool,
 
-            /// Take only these files: paths relative to `root` with `/` between the
-            /// names (the `relative_path` of a plan), or absolute paths below
-            /// `root`. A file named here is taken even if an ignore rule hides it;
-            /// the other filters still apply. Default: every file is a candidate.
+            /// Take only these files and the files below these directories: paths
+            /// relative to `root` with `/` between the names (the `relative_path`
+            /// of a plan), or absolute paths below `root`. A directory stands for
+            /// the files below it that would be taken without this argument (the
+            /// ignore rules apply in it); one that is itself hidden by an ignore
+            /// rule stands for none and is reported (`skipped.reason`: `ignored`).
+            /// A file named here is taken even if an ignore rule hides it; what
+            /// lies in `.git` is not read, named or not, and is reported
+            /// (`vcs_metadata`). The other filters still apply. Default: every file is a candidate.
             #[serde(default)]
             pub files: Option<Vec<String>>,
 
@@ -112,10 +120,17 @@ macro_rules! selection_params {
             #[serde(default)]
             pub format: FormatParam,
 
-            /// Whether the document begins with the directory tree of the project
-            /// (of all of it, not only of the selected files).
+            /// Whether the document begins with a directory tree.
             #[serde(default = "on")]
             pub tree: bool,
+
+            /// What the directory tree shows: `project` (the default: every entry
+            /// of the project, whatever is selected, so the tree is as large as
+            /// the project) or `selection` (only the files of the document and the
+            /// directories that lead to them). Ask for `selection` when you name a
+            /// few files of a large project.
+            #[serde(default)]
+            pub tree_scope: TreeScopeParam,
 
             /// Hide what these patterns match (gitignore syntax) from the directory
             /// tree, and from the tree only: a file they match is still embedded.
@@ -149,37 +164,41 @@ macro_rules! selection_params {
             /// The run these arguments describe, with the paths among them resolved
             /// and checked against the directories the server serves (`roots`). A
             /// run of this server keeps to its project: it reads no link that leads
-            /// out of it.
+            /// out of it. The ignore files above the project it reads where the
+            /// server may read: inside the roots.
             pub fn run_options(&self, roots: &AllowedRoots) -> Result<RunOptions, Failure> {
                 let root = roots.project(self.root.as_deref())?;
                 let files = match &self.files {
                     Some(files) => Some(roots.files(&root, files)?),
                     None => None,
                 };
-                Ok(RunOptions {
-                    format: self.format.0,
-                    ignore: self.ignore.clone(),
-                    ignore_files: self.use_ignore_files,
-                    keep_to_project: true,
-                    include: self.include.clone(),
-                    files,
-                    extensions: self.extensions.clone(),
-                    name_contains: self.name_contains.clone(),
-                    content_contains: self.content_contains.clone(),
-                    case_sensitive: self.case_sensitive,
-                    max_file_size: self.max_file_size,
-                    binary_markers: self.binary_markers,
-                    tree: self.tree,
-                    tree_ignore: self.tree_ignore.clone(),
-                    prune_empty_dirs: self.prune_empty_dirs,
-                    relative_paths: !self.absolute_paths,
-                    header: match self.header {
+                Ok({
+ let mut options = RunOptions::new(root);
+options.format = self.format.0;
+options.ignore = self.ignore.clone();
+options.ignore_files = self.use_ignore_files;
+options.keep_to_project = true;
+options.parent_ignore_files_within = Some(roots.boundary().clone());
+options.include = self.include.clone();
+options.files = files;
+options.extensions = self.extensions.clone();
+options.name_contains = self.name_contains.clone();
+options.content_contains = self.content_contains.clone();
+options.case_sensitive = self.case_sensitive;
+options.max_file_size = self.max_file_size;
+options.binary_markers = self.binary_markers;
+options.tree = self.tree;
+options.tree_scope = self.tree_scope.0;
+options.tree_ignore = self.tree_ignore.clone();
+options.prune_empty_dirs = self.prune_empty_dirs;
+options.relative_paths = !self.absolute_paths;
+options.header = match self.header {
                         true => Header::Now,
                         false => Header::None,
-                    },
-                    max_output: None,
-                    ..RunOptions::new(root)
-                })
+                    };
+options.max_output = None;
+options
+})
             }
         }
     };
@@ -242,6 +261,37 @@ impl JsonSchema for FormatParam {
             "type": "string",
             "enum": names,
             "default": Format::default().name(),
+        })
+    }
+}
+
+/// What the directory tree shows, by the names the core gives the scopes: what the
+/// core reads is what is accepted, and what it lists is what the schema names.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TreeScopeParam(pub TreeScope);
+
+impl<'de> Deserialize<'de> for TreeScopeParam {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        name.parse().map(Self).map_err(serde::de::Error::custom)
+    }
+}
+
+impl JsonSchema for TreeScopeParam {
+    fn schema_name() -> Cow<'static, str> {
+        "TreeScope".into()
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        let names: Vec<&str> = TreeScope::ALL.iter().map(|scope| scope.name()).collect();
+        json_schema!({
+            "type": "string",
+            "enum": names,
+            "default": TreeScope::default().name(),
         })
     }
 }
@@ -314,16 +364,19 @@ mod tests {
     }
 
     /// A call that names nothing is a run over the first root with the defaults
-    /// of the facade, apart from what a server does differently: no header, and no
-    /// link out of the project.
+    /// of the facade, apart from what a server does differently: no header, no
+    /// link out of the project, and the ignore files above the project read where
+    /// the server serves.
     #[test]
     fn a_call_without_arguments_is_a_run_with_the_defaults() {
         let (_dir, base, roots) = served();
         let plan: PlanParams = from_value(json!({})).unwrap();
-        let expected = RunOptions {
-            keep_to_project: true,
-            header: Header::None,
-            ..RunOptions::new(base.join("allowed"))
+        let expected = {
+            let mut options = RunOptions::new(base.join("allowed"));
+            options.keep_to_project = true;
+            options.parent_ignore_files_within = Some(roots.boundary().clone());
+            options.header = Header::None;
+            options
         };
         assert_eq!(plan.run_options(&roots).unwrap(), expected);
 
@@ -348,32 +401,36 @@ mod tests {
             "max_file_size": 1024,
             "format": "xml",
             "tree": false,
+            "tree_scope": "selection",
             "tree_ignore": ["docs/"],
             "prune_empty_dirs": true,
             "binary_markers": true,
             "absolute_paths": true,
             "header": true,
         });
-        let expected = RunOptions {
-            format: Format::Xml,
-            ignore: vec!["*.log".to_string()],
-            ignore_files: false,
-            keep_to_project: true,
-            include: vec!["src/".to_string()],
-            files: Some(vec![PathBuf::from("src/main.rs")]),
-            extensions: vec!["rs".to_string()],
-            name_contains: Some("main".to_string()),
-            content_contains: Some("fn".to_string()),
-            case_sensitive: true,
-            max_file_size: Some(1024),
-            binary_markers: true,
-            tree: false,
-            tree_ignore: vec!["docs/".to_string()],
-            prune_empty_dirs: true,
-            relative_paths: false,
-            header: Header::Now,
-            max_output: None,
-            ..RunOptions::new(base.join("allowed/project"))
+        let expected = {
+            let mut options = RunOptions::new(base.join("allowed/project"));
+            options.format = Format::Xml;
+            options.ignore = vec!["*.log".to_string()];
+            options.ignore_files = false;
+            options.keep_to_project = true;
+            options.parent_ignore_files_within = Some(roots.boundary().clone());
+            options.include = vec!["src/".to_string()];
+            options.files = Some(vec![PathBuf::from("src/main.rs")]);
+            options.extensions = vec!["rs".to_string()];
+            options.name_contains = Some("main".to_string());
+            options.content_contains = Some("fn".to_string());
+            options.case_sensitive = true;
+            options.max_file_size = Some(1024);
+            options.binary_markers = true;
+            options.tree = false;
+            options.tree_scope = TreeScope::Selection;
+            options.tree_ignore = vec!["docs/".to_string()];
+            options.prune_empty_dirs = true;
+            options.relative_paths = false;
+            options.header = Header::Now;
+            options.max_output = None;
+            options
         };
         let plan: PlanParams = from_value(arguments.clone()).unwrap();
         assert_eq!(plan.run_options(&roots).unwrap(), expected);

@@ -36,9 +36,18 @@ impl AllowedRoots {
         };
         let mut boundary = Boundary::new();
         for directory in directories {
-            boundary.add(directory).map_err(|reason| {
+            let resolved = boundary.add(directory).map_err(|reason| {
                 format!("cannot serve the root {}: {reason}", directory.display())
             })?;
+            // The server reads nothing of what a version control system keeps for
+            // itself: a root in there could serve nothing, and is a mistake.
+            if cfc_core::lies_in_vcs_metadata(resolved) {
+                return Err(format!(
+                    "cannot serve the root {}: it lies in the metadata of a version control \
+                     system, which this server does not read",
+                    directory.display()
+                ));
+            }
         }
         Ok(Self { boundary })
     }
@@ -51,6 +60,14 @@ impl AllowedRoots {
         self.boundary.directories().map(dunce::simplified)
     }
 
+    /// The roots as the boundary they are: what the server may read, for a run
+    /// that is to be told so ([`RunOptions::parent_ignore_files_within`]).
+    ///
+    /// [`RunOptions::parent_ignore_files_within`]: cfc_interface::options::RunOptions::parent_ignore_files_within
+    pub fn boundary(&self) -> &Boundary {
+        &self.boundary
+    }
+
     /// The first root.
     fn first(&self) -> &Path {
         self.paths().next().expect("a server has a root to serve")
@@ -60,14 +77,31 @@ impl AllowedRoots {
     /// root), resolved: relative to the first root if it is relative, and inside
     /// one of the roots, or the call is refused ([`CoreError::OutsideProject`], in
     /// the words of the core). A directory inside a root that is not there is a
-    /// failure to read it.
+    /// failure to read it. A directory inside a root that lies in what a version
+    /// control system keeps for itself is refused as well
+    /// ([`CoreError::VcsMetadata`]), by its names or by where it leads, whether
+    /// it is there or not.
     pub fn project(&self, root: Option<&str>) -> Result<PathBuf, Failure> {
         let named = match root {
             Some(root) => self.first().join(root),
             None => self.first().to_path_buf(),
         };
+        // Inside the roots, a directory that a version control system keeps for
+        // itself is no project (the rule of the core, for a run that keeps to its
+        // project). It is said here as well, so that a root in there that is not
+        // there gets the same answer as one that is. What lies outside the roots
+        // was refused before anything was asked about it.
+        let in_vcs_metadata = || CoreError::VcsMetadata {
+            path: named.clone(),
+        };
         match self.boundary.locate(&named) {
+            Place::Inside(resolved) if cfc_core::lies_in_vcs_metadata(&resolved) => {
+                Err(in_vcs_metadata().into())
+            }
             Place::Inside(resolved) => Ok(dunce::simplified(&resolved).to_path_buf()),
+            Place::Unreadable(_) if cfc_core::lies_in_vcs_metadata(&named) => {
+                Err(in_vcs_metadata().into())
+            }
             Place::Unreadable(error) => Err(Failure::reading(&named, &error)),
             _ => Err(outside(&named)),
         }

@@ -28,8 +28,18 @@ pub struct VersionOutput {
 }
 
 /// The abilities [`VersionOutput::features`] names: `--files-from`, `--progress`,
-/// `--include-document`.
-pub const FEATURES: [&str; 3] = ["files_from", "progress", "include_document"];
+/// `--include-document`, directories where files are named (`--file`,
+/// `--files-from`), a tree of the selection (`--tree selection`), and a scan that
+/// applies the ignore files above the root up to the root of its repository and
+/// never lists the metadata of a version control system.
+pub const FEATURES: [&str; 6] = [
+    "files_from",
+    "progress",
+    "include_document",
+    "directories_in_files",
+    "tree_selection",
+    "ignore_files_above",
+];
 
 impl VersionOutput {
     /// The description of this build, with the commands it is told.
@@ -63,7 +73,14 @@ mod tests {
                 "commands": ["concat"],
                 "formats": ["plain", "markdown", "xml"],
                 "token_encodings": ["cl100k_base"],
-                "features": ["files_from", "progress", "include_document"],
+                "features": [
+                    "files_from",
+                    "progress",
+                    "include_document",
+                    "directories_in_files",
+                    "tree_selection",
+                    "ignore_files_above"
+                ],
             })
         );
     }

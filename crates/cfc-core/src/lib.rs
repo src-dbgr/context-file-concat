@@ -186,6 +186,7 @@ pub mod file_detection;
 mod file_handler;
 mod format;
 mod header;
+mod ignore_files;
 mod ignore_rules;
 mod read_ahead;
 mod scanner;
@@ -194,6 +195,7 @@ pub mod token_counter;
 #[cfg(feature = "tokio")]
 mod tokio_api;
 mod tree_generator;
+mod vcs;
 
 use std::path::PathBuf;
 
@@ -233,9 +235,11 @@ pub use error::CoreError;
 pub use file_handler::{AppendedFile, FileHandler, GenerationRequest, SkipReason};
 pub use format::{Format, UnknownFormat};
 pub use header::Header;
+pub use ignore_files::HiddenFromAbove;
 pub use ignore_rules::IgnoreRules;
 pub use scanner::{DirectoryScanner, ScanListing, ScanProgress, ScanRequest, ScanSummary};
 pub use search::{
     is_blank, select_files, ContentSearch, ContentSearchRequest, FileNameMatcher, SearchEngine,
 };
-pub use tree_generator::TreeGenerator;
+pub use tree_generator::{TreeGenerator, TreeScope, UnknownTreeScope};
+pub use vcs::lies_in_vcs_metadata;

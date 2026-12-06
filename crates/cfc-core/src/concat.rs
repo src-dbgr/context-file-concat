@@ -6,13 +6,16 @@
 //! order the desktop application uses them,
 //! and adds what a caller wants to know afterwards ([`Report`]).
 
+use crate::boundary::Boundary;
 use crate::confinement::{Entry, Project};
 use crate::file_handler::display_path;
 use crate::scanner::{linked_directory_above, path_below};
+use crate::tree_generator::items_of_selection;
 use crate::{
     is_blank, select_files, AppendedFile, CancellationToken, ContentSearch, CoreError,
     DirectoryScanner, FileHandler, FileItem, FileNameMatcher, Format, GenerationRequest, Header,
-    IgnoreRules, ScanProgress, ScanRequest, SearchEngine, SkipReason, DEFAULT_MAX_FILE_SIZE,
+    IgnoreRules, ScanProgress, ScanRequest, SearchEngine, SkipReason, TreeScope,
+    DEFAULT_MAX_FILE_SIZE,
 };
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -89,15 +92,18 @@ type ProgressCallback<'a> = Box<dyn FnMut(Progress<'_>) + Send + 'a>;
 /// 1. **Scan** the directory the way git sees it: `.gitignore` files are respected
 ///    (unless [`ignore_files`](Self::ignore_files) says otherwise), and
 ///    [`ignore`](Self::ignore) adds patterns of the same syntax. Files larger than
-///    [`max_file_size`](Self::max_file_size) are left out.
+///    [`max_file_size`](Self::max_file_size) are left out. A run that is given its
+///    files by name scans no more of the project than it shows
+///    ([`only_files`](Self::only_files)).
 /// 2. **Select** every file that passes all of the filters that are set
 ///    ([`include`](Self::include), [`only_files`](Self::only_files),
 ///    [`extension`](Self::extension), [`name_contains`](Self::name_contains),
 ///    [`content_contains`](Self::content_contains)); without filters, every file.
 ///    Binary files are not embedded.
 /// 3. **Generate** the document: a header, the directory tree of the project (of all
-///    of it, not only of the selected files), and the selected files, sorted by
-///    path.
+///    of it, not only of the selected files, unless
+///    [`tree_scope`](Self::tree_scope) says otherwise), and the selected files,
+///    sorted by path.
 ///
 /// [`run`](Self::run) returns the document as a `String`, with a [`Report`];
 /// [`write_to`](Self::write_to) streams it into a writer instead and returns the
@@ -114,6 +120,7 @@ pub struct Concat<'a> {
     ignore_patterns: HashSet<String>,
     ignore_files: bool,
     keep_to_project: bool,
+    parent_ignore_files_within: Option<Boundary>,
     include_patterns: HashSet<String>,
     only_files: Option<Vec<PathBuf>>,
     excluded_files: Vec<PathBuf>,
@@ -123,6 +130,7 @@ pub struct Concat<'a> {
     case_sensitive: bool,
     binary_markers: bool,
     tree: bool,
+    tree_scope: TreeScope,
     tree_ignore_patterns: HashSet<String>,
     prune_empty_directories: bool,
     relative_paths: bool,
@@ -152,6 +160,7 @@ impl<'a> Concat<'a> {
             ignore_patterns: HashSet::new(),
             ignore_files: true,
             keep_to_project: false,
+            parent_ignore_files_within: None,
             include_patterns: HashSet::new(),
             only_files: None,
             excluded_files: Vec::new(),
@@ -161,6 +170,7 @@ impl<'a> Concat<'a> {
             case_sensitive: false,
             binary_markers: false,
             tree: true,
+            tree_scope: TreeScope::default(),
             tree_ignore_patterns: HashSet::new(),
             prune_empty_directories: false,
             relative_paths: true,
@@ -196,9 +206,22 @@ impl<'a> Concat<'a> {
 
     /// Whether the ignore files decide what the scan lists: the `.gitignore` and
     /// `.ignore` files of the project, `.git/info/exclude` and the global gitignore
-    /// of the user. Default: `true`. With `false` only the patterns of
+    /// of the user. Default: `true`.
+    ///
+    /// They are the files git reads for the project: where the root is a directory
+    /// below the root of a Git repository, also the `.gitignore` and `.ignore`
+    /// files of the directories above it, up to the repository and not beyond, and
+    /// the `.git/info/exclude` of the repository. They decide about the entries of
+    /// the project, not about its root: a root the repository ignores is scanned
+    /// all the same. See [`DirectoryScanner::with_ignore_files`]. Where they hide
+    /// every entry of the project, so that a run has nothing to embed, the plan and
+    /// the report name them ([`ConcatPlan::hidden_by_ignore_files_above`]).
+    ///
+    /// With `false` only the patterns of
     /// [`ignore`](Self::ignore) hide anything, so the run sees what is on disk,
-    /// build directories and the content of `.git` included.
+    /// build directories included. What a version control system keeps for itself
+    /// (`.git`, `.hg`, `.svn`, `.jj`) is no part of a project and is not listed
+    /// either way ([`DirectoryScanner`]).
     pub fn ignore_files(mut self, respect: bool) -> Self {
         self.ignore_files = respect;
         self
@@ -227,10 +250,26 @@ impl<'a> Concat<'a> {
     ///   The [`Report`] names it, with [`SkipReason::SpecialFile`]; named with
     ///   [`only_files`](Self::only_files) it fails the run with
     ///   [`CoreError::NotAFile`].
+    /// - What a version control system keeps for itself (`.git`, `.hg`, `.svn`,
+    ///   `.jj`, at any depth; the `.git` file of a worktree as well) is not read,
+    ///   also where [`only_files`](Self::only_files) names it, a file or a
+    ///   directory, and a link that leads there is not followed. No scan lists
+    ///   such an entry, and other runs read one that is named; this run is given
+    ///   its names by a program, which may have been told to name `.git/config`
+    ///   (with the credentials in the addresses of its remotes). The run does not
+    ///   fail: the [`Report`] names the entry with [`SkipReason::VcsMetadata`],
+    ///   and nothing of it has been opened. Every other file is as it was: one
+    ///   that is named is embedded, whatever it is called.
+    ///   The root is no way around it: a run whose root is such a directory, lies
+    ///   in one or leads into one fails with [`CoreError::VcsMetadata`], whether
+    ///   the root exists or not.
     /// - Of the ignore files ([`ignore_files`](Self::ignore_files)) only the
     ///   `.gitignore` and `.ignore` files inside the project decide, and none of
     ///   them through a link that leads out of it. The global gitignore of the user
-    ///   and `.git/info/exclude` are not read.
+    ///   and `.git/info/exclude` are not read, and neither are the ignore files of
+    ///   the directories above the project, unless
+    ///   [`parent_ignore_files_within`](Self::parent_ignore_files_within) says
+    ///   where the run may read them.
     ///
     /// This is for a caller that reads a project on behalf of somebody who must not
     /// read anything else, such as a server that answers the requests of a program.
@@ -238,6 +277,23 @@ impl<'a> Concat<'a> {
     /// project that is changed while the run reads it.
     pub fn keep_to_project(mut self, keep: bool) -> Self {
         self.keep_to_project = keep;
+        self
+    }
+
+    /// Where a run that keeps to its project
+    /// ([`keep_to_project`](Self::keep_to_project)) may read the ignore files of the
+    /// directories above the project: inside the directories of `readable`, and
+    /// nowhere else. Default: nowhere. A run that does not keep to its project
+    /// reads them as git does, whatever is set here.
+    ///
+    /// A caller that serves a set of directories and runs on projects inside them
+    /// passes those directories: a project below the root of its repository is then
+    /// seen as git sees it, as far as the repository lies inside them. Nothing
+    /// outside of them is looked at, not even to learn where the repository
+    /// begins; see [`DirectoryScanner::with_parent_ignore_files_within`] for what
+    /// that means where it begins outside.
+    pub fn parent_ignore_files_within(mut self, readable: Boundary) -> Self {
+        self.parent_ignore_files_within = Some(readable);
         self
     }
 
@@ -253,38 +309,72 @@ impl<'a> Concat<'a> {
     /// line, a blank one, a name no file has) take nothing, so nothing is embedded.
     ///
     /// Unlike [`ignore`](Self::ignore) this does not touch the scan: the directory
-    /// tree still shows the whole project.
+    /// tree still shows the whole project (unless it is to show the selection,
+    /// [`tree_scope`](Self::tree_scope)).
     pub fn include<P: Into<String>>(mut self, patterns: impl IntoIterator<Item = P>) -> Self {
         self.include_patterns
             .extend(patterns.into_iter().map(Into::into));
         self
     }
 
-    /// Embeds only these files. Several calls add up.
-    /// A file that is named more than once is embedded once, also where the names
-    /// differ and the file system takes them for the same (another case).
+    /// Embeds only these files, and the files below these directories. Several
+    /// calls add up. A file that is named more than once (by itself, in a directory
+    /// that is named, or in another spelling the file system takes for the same:
+    /// another case) is embedded once.
     ///
     /// A path is relative to the root, or absolute and then below the root as the
     /// run sees it (see [`new`](Self::new)); the rule is that of the scan
     /// ([`ScanRequest::directory_level`]): the root followed by names, nothing
     /// that leaves the project on its way. A run with a path that is not one of the
-    /// project fails with [`CoreError::OutsideProject`], before it scans; with a
-    /// path that names a directory it fails with [`CoreError::NotAFile`].
+    /// project fails with [`CoreError::OutsideProject`], before it scans.
     ///
-    /// A file that is named here is embedded even if the scan does not list it
+    /// **A file** that is named here is embedded even if the scan does not list it
     /// (an ignore file or a pattern hides it, it is beyond the size limit, it does
     /// not exist): the generation then says what became of it, with a marker where
     /// there is no content ([`SkipReason`]). The other filters still apply to the
     /// files named; under [`content_contains`](Self::content_contains) only files
     /// the scan has listed can match.
     ///
+    /// **A directory** that is named here stands for the files the scan lists
+    /// below it, at any depth: naming `src` is naming every file of `src` the run
+    /// would embed without this filter, and none it would not. The ignore files
+    /// and the patterns decide below a named directory as everywhere (whoever
+    /// names `src` does not mean `src/target`), files beyond the size limit are
+    /// left out and reported, and the other filters apply. Nothing below a named
+    /// directory is "named" in the sense of the paragraph above.
+    ///
+    /// A directory the scan does not list stands for no file: one that an ignore
+    /// file or a pattern hides, one that lies in such a directory, and what a
+    /// version control system keeps for itself (`.git`). It is not walked on the
+    /// word of the caller, as a file is read on it: a file is one thing and meant,
+    /// a directory is whatever lies in it, and a hidden one usually holds what
+    /// nobody wants in a document (`node_modules`, a build directory). The run
+    /// does not fail; the [`Report`] and the plan name the directory with
+    /// [`SkipReason::Ignored`]. To embed what lies in such a directory, name its
+    /// files, make it the root of a run, or switch off what hides it
+    /// ([`ignore_files`](Self::ignore_files)). The root itself may be named: it
+    /// stands for every file of the project.
+    ///
     /// A scan does not follow links to directories, so what lies behind one is no
-    /// part of a project, and naming it does not make it one: a file below a
+    /// part of a project, and naming it does not make it one: a path below a
     /// directory that is a symbolic link is refused with
-    /// [`CoreError::OutsideProject`], wherever the link leads. A file that is
-    /// itself a link is read through the link, as the scan lists and every run
+    /// [`CoreError::OutsideProject`], wherever the link leads, and a link to a
+    /// directory that is named itself is an entry without content
+    /// ([`SkipReason::Directory`]), as every run reports such a link. A file that
+    /// is itself a link is read through the link, as the scan lists and every run
     /// embeds such a file (unless the run keeps to its project and the link leads
     /// out of it, see [`keep_to_project`](Self::keep_to_project)).
+    ///
+    /// # What such a run costs
+    ///
+    /// A run that names its entries walks the named directories and the
+    /// directories that lead to what is named, and nothing else of the project
+    /// ([`ScanRequest::entries`]): one file of a large project costs the way to
+    /// it. What it embeds and reports is what it would with a scan of the whole
+    /// project, as the scan of a part lists that part of the whole. Only a
+    /// document that shows the project needs all of it: the tree, unless it is
+    /// left out ([`tree`](Self::tree)) or is that of the selection
+    /// ([`tree_scope`](Self::tree_scope)), is drawn from a scan of everything.
     pub fn only_files<P: Into<PathBuf>>(mut self, files: impl IntoIterator<Item = P>) -> Self {
         self.only_files
             .get_or_insert_with(Vec::new)
@@ -355,10 +445,31 @@ impl<'a> Concat<'a> {
         self
     }
 
-    /// Whether the document starts with the directory tree of the project.
-    /// Default: `true`.
+    /// Whether the document starts with a directory tree. Default: `true`. What
+    /// the tree shows is [`tree_scope`](Self::tree_scope).
     pub fn tree(mut self, tree: bool) -> Self {
         self.tree = tree;
+        self
+    }
+
+    /// What the directory tree shows, if the document has one
+    /// ([`tree`](Self::tree)). Default: [`TreeScope::Project`], every entry the
+    /// scan lists, whatever is selected: the tree tells a reader what else there
+    /// is, and is as large as the project.
+    ///
+    /// With [`TreeScope::Selection`] it shows the files the document has a block
+    /// for and the directories that lead to them, and nothing else: a table of
+    /// contents, as small as the selection, whatever narrowed the selection down
+    /// (a list of files, a pattern, an extension, a search). A file without content
+    /// that has a block (a marker) is in it; one that is left out of the document
+    /// is not. [`tree_ignore`](Self::tree_ignore) hides from it as from the other,
+    /// and there is no directory without a file in it to prune.
+    ///
+    /// A run that is given its entries by name and does not show the project
+    /// (this scope, or no tree) does not walk the project either: see
+    /// [`only_files`](Self::only_files).
+    pub fn tree_scope(mut self, scope: TreeScope) -> Self {
+        self.tree_scope = scope;
         self
     }
 
@@ -442,16 +553,21 @@ impl<'a> Concat<'a> {
     /// the document on request.
     ///
     /// Fails with [`CoreError::Io`] if the root is not a directory, with
+    /// [`CoreError::VcsMetadata`] if the run keeps to its project and the root
+    /// lies in the metadata of a version control system, with
     /// [`CoreError::InvalidPattern`] if a pattern is not a valid glob, with
-    /// [`CoreError::OutsideProject`] or [`CoreError::NotAFile`] if a path of
-    /// [`only_files`](Self::only_files) is not a file of the project, and with
-    /// [`CoreError::Cancelled`] if the run was cancelled.
+    /// [`CoreError::OutsideProject`] if a path of
+    /// [`only_files`](Self::only_files) is not one of the project (or, for a run
+    /// that keeps to its project, with [`CoreError::NotAFile`] if it is neither a
+    /// file nor a directory), and with [`CoreError::Cancelled`] if the run was
+    /// cancelled.
     pub fn plan(self) -> Result<ConcatPlan<'a>, CoreError> {
         let Self {
             root,
             ignore_patterns,
             ignore_files,
             keep_to_project,
+            parent_ignore_files_within,
             include_patterns,
             only_files,
             excluded_files,
@@ -461,6 +577,7 @@ impl<'a> Concat<'a> {
             case_sensitive,
             binary_markers,
             tree,
+            tree_scope,
             tree_ignore_patterns,
             prune_empty_directories,
             relative_paths,
@@ -479,6 +596,13 @@ impl<'a> Concat<'a> {
             }
         };
 
+        // A run that keeps to its project reads nothing of what a version control
+        // system keeps for itself, so such a directory is no project of its own
+        // either. Said before the root is looked at: the answer is no way to tell
+        // what is in there.
+        if keep_to_project && crate::vcs::lies_in_vcs_metadata(&root) {
+            return Err(CoreError::VcsMetadata { path: root });
+        }
         // Absolute and without `.` or `..`: the tree is headed by the name of the
         // directory, and the paths of the files are shown relative to its parent.
         let root = resolve_root(&root)?;
@@ -518,22 +642,110 @@ impl<'a> Concat<'a> {
             files
         });
 
+        // A run that keeps to its project does not look at what a version control
+        // system keeps for itself, whoever names it. What is named there is set
+        // aside by its name, before anything is asked about it: it is no entry to
+        // scan for, and none to ask the file system the spelling of.
+        let mut named_vcs_metadata = Vec::new();
+        let only_files = only_files.map(|mut files| {
+            if keep_to_project {
+                files.retain(|file| {
+                    let aside = lies_in_vcs_metadata(&root, file);
+                    if aside {
+                        named_vcs_metadata.push(file.clone());
+                    }
+                    !aside
+                });
+            }
+            files
+        });
+
         // 1. Scan. A scan that is cancelled returns what it has; a document of a
         //    part of the project is not what was asked for.
-        let mut listing = DirectoryScanner::new(ignore_patterns)
+        let mut scanner = DirectoryScanner::new(ignore_patterns)
             .with_ignore_files(ignore_files)
             .with_keep_to_project(keep_to_project)
-            .with_max_file_size(max_file_size)
-            .scan(
-                &ScanRequest::project(&root, None),
-                &cancellation,
-                |progress| {
-                    if let Some(on_progress) = on_progress.as_mut() {
-                        on_progress(Progress::Scanning(&progress));
-                    }
-                },
-            )?;
-        cancelled()?;
+            .with_max_file_size(max_file_size);
+        if let Some(readable) = parent_ignore_files_within {
+            scanner = scanner.with_parent_ignore_files_within(readable);
+        }
+        let mut scan = |request: &ScanRequest| {
+            let listing = scanner.scan(request, &cancellation, |progress| {
+                if let Some(on_progress) = on_progress.as_mut() {
+                    on_progress(Progress::Scanning(&progress));
+                }
+            })?;
+            cancelled().map(|()| listing)
+        };
+        // The whole project, unless the run is given its entries by name and shows
+        // nothing else of the project: then what is named, which a scan of it lists
+        // as the scan of the project does.
+        let named_alone = match &only_files {
+            Some(named) if !shows_the_project(tree, tree_scope) => Some(named.clone()),
+            _ => None,
+        };
+        let mut listing = match &named_alone {
+            // With what is to be left aside, to tell whether it is a file of the
+            // project. (A directory is not left aside, and would be walked.)
+            Some(named) => scan(&ScanRequest::entries(
+                &root,
+                named.iter().chain(
+                    excluded_files
+                        .iter()
+                        .filter(|path| !path.symlink_metadata().is_ok_and(|entry| entry.is_dir())),
+                ),
+            )?)?,
+            None => scan(&ScanRequest::project(&root, None))?,
+        };
+
+        // A file may be named in another spelling than the disk has for it (another
+        // case, where the file system does not tell the cases apart). It is one
+        // file, under the name the scan lists it by, however often it is named.
+        let only_files =
+            only_files.map(|files| as_the_disk_spells_them(&root, files, &listing.items));
+        // A scan of the named entries has looked for them as they were written:
+        // what the disk spells otherwise it has yet to list.
+        if let (Some(written), Some(spelled)) = (&named_alone, &only_files) {
+            let listed: HashSet<&Path> = listing
+                .items
+                .iter()
+                .map(|item| item.path.as_path())
+                .collect();
+            let respelled: Vec<&PathBuf> = spelled
+                .difference(written)
+                .filter(|path| !listed.contains(path.as_path()))
+                .collect();
+            if !respelled.is_empty() {
+                let more = scan(&ScanRequest::entries(&root, respelled)?)?;
+                add_to_listing(&mut listing, more);
+            }
+        }
+        let only_files = only_files.map(|mut files| {
+            files.retain(|file| !excluded_files.contains(file));
+            files
+        });
+
+        // A scan that lists nothing because the ignore files above the project
+        // hide every entry of it is one its caller cannot make sense of by looking
+        // at the project: the files are remembered, to be named.
+        let nothing_listed = [
+            &listing.items,
+            &listing.too_large,
+            &listing.links_out_of_project,
+            &listing.special_files,
+            &listing.links_into_vcs_metadata,
+        ]
+        .iter()
+        .all(|entries| entries.is_empty());
+        let mut hidden_by_ignore_files_above: Vec<PathBuf> = match nothing_listed {
+            true => listing
+                .hidden_from_above
+                .iter()
+                .map(|hidden| hidden.ignore_file.clone())
+                .collect(),
+            false => Vec::new(),
+        };
+
         // What is left aside is no part of the run from here on.
         let mut excluded = Vec::new();
         if !excluded_files.is_empty() {
@@ -548,6 +760,7 @@ impl<'a> Concat<'a> {
                 &mut listing.too_large,
                 &mut listing.links_out_of_project,
                 &mut listing.special_files,
+                &mut listing.links_into_vcs_metadata,
             ] {
                 left_out.retain(|item| {
                     let aside = excluded_files.contains(&item.path);
@@ -561,24 +774,19 @@ impl<'a> Concat<'a> {
         }
         let mut items = listing.items;
 
-        // A file may be named in another spelling than the disk has for it (another
-        // case, where the file system does not tell the cases apart). It is one
-        // file, under the name the scan lists it by, however often it is named.
-        let only_files = only_files.map(|files| {
-            let mut files = as_the_disk_spells_them(&root, files, &items);
-            files.retain(|file| !excluded_files.contains(file));
-            files
-        });
-
-        // The files that were named and that the scan has not listed, as the file
-        // system shows them now.
-        let (named_beside_the_listing, sizes_unknown) = match &only_files {
-            Some(files) => {
+        // What was named, by what the scan has made of it: files, directories that
+        // stand for the files below them, and what the scan has not listed, as the
+        // file system shows it now.
+        let named = match &only_files {
+            Some(paths) => {
                 // The rule of the scan, for what the scan has not listed.
                 let project = keep_to_project.then(|| Project::at(&root));
-                named_files_beside_the_listing(&root, files, &items, project.as_ref())?
+                let mut named = Named::among(&root, paths, &items, project.as_ref())?;
+                named.vcs_metadata.append(&mut named_vcs_metadata);
+                named.vcs_metadata.sort();
+                Some(named)
             }
-            None => (Vec::new(), HashSet::new()),
+            None => None,
         };
 
         // 2. Select: by path first, which costs nothing, then by content.
@@ -590,7 +798,7 @@ impl<'a> Concat<'a> {
                 && included
                     .as_ref()
                     .is_none_or(|included| included.is_ignored(path, false))
-                && only_files.as_ref().is_none_or(|files| files.contains(path))
+                && named.as_ref().is_none_or(|named| named.takes(&root, path))
         };
         let content_matches = if is_blank(&content_query) {
             None
@@ -620,8 +828,9 @@ impl<'a> Concat<'a> {
         // A file that was asked for by name is taken as named, listed or not; what
         // it is turns out when it is read. Its content has not been searched, so
         // under a content filter it is no match.
-        let named_and_selected: Vec<&FileItem> = named_beside_the_listing
+        let named_and_selected: Vec<&FileItem> = named
             .iter()
+            .flat_map(|named| &named.beside_the_listing)
             .filter(|item| content_matches.is_none() && passes_path_filters(&item.path))
             .collect();
         if !named_and_selected.is_empty() {
@@ -651,7 +860,11 @@ impl<'a> Concat<'a> {
             .iter()
             // Named explicitly, such a file is in the document, with a marker.
             .filter(|item| {
-                content_matches.is_none() && only_files.is_none() && passes_path_filters(&item.path)
+                content_matches.is_none()
+                    && named
+                        .as_ref()
+                        .is_none_or(|named| !named.files.contains(&item.path))
+                    && passes_path_filters(&item.path)
             })
             .map(|item| not_in_document(item, SkipReason::TooLarge { size: item.size }));
         // What a scan that keeps to its project has left aside has no content the
@@ -666,10 +879,52 @@ impl<'a> Concat<'a> {
         let links_out_of_project =
             kept_out(&listing.links_out_of_project, SkipReason::LinkOutOfProject);
         let special_files = kept_out(&listing.special_files, SkipReason::SpecialFile);
+        // A link into the metadata of a version control system that was named
+        // itself is no entry the scan has left out: it is what its run makes of a
+        // name (embedded, or set aside with the others that were named).
+        let unnamed_links: Vec<FileItem> = listing
+            .links_into_vcs_metadata
+            .iter()
+            .filter(|item| {
+                named
+                    .as_ref()
+                    .is_none_or(|named| !named.files.contains(&item.path))
+            })
+            .cloned()
+            .collect();
+        let links_into_vcs_metadata = kept_out(&unnamed_links, SkipReason::VcsMetadata);
+        // A directory that was named and that the scan does not list stands for no
+        // file. It is reported whatever the filters say: they are about files.
+        // So does what was named in the metadata of a version control system,
+        // which a run that keeps to its project does not look at.
+        let named_for_nothing = |paths: &[PathBuf], reason: SkipReason| {
+            paths
+                .iter()
+                .map(|path| {
+                    Ok(ReportedFile {
+                        display_path: display_path(path, &root, relative_paths)?,
+                        path: path.clone(),
+                        size: None,
+                        in_document: false,
+                        skipped: Some(reason.clone()),
+                    })
+                })
+                .collect::<Vec<Result<ReportedFile, CoreError>>>()
+        };
+        let not_listed = named.iter().flat_map(|named| {
+            named_for_nothing(&named.directories_not_listed, SkipReason::Ignored)
+                .into_iter()
+                .chain(named_for_nothing(
+                    &named.vcs_metadata,
+                    SkipReason::VcsMetadata,
+                ))
+        });
         let mut left_out = binary
             .chain(too_large)
             .chain(links_out_of_project)
             .chain(special_files)
+            .chain(links_into_vcs_metadata)
+            .chain(not_listed)
             .collect::<Result<Vec<_>, CoreError>>()?;
         left_out.sort_by(|a, b| a.path.cmp(&b.path));
 
@@ -681,12 +936,13 @@ impl<'a> Concat<'a> {
                 .iter()
                 .filter(|item| !item.is_directory)
                 .map(|item| (item.path.as_path(), item.size))
-                .chain(
-                    named_beside_the_listing
+                .chain(named.iter().flat_map(|named| {
+                    named
+                        .beside_the_listing
                         .iter()
-                        .filter(|item| !sizes_unknown.contains(&item.path))
-                        .map(|item| (item.path.as_path(), item.size)),
-                )
+                        .filter(|item| !named.sizes_unknown.contains(&item.path))
+                        .map(|item| (item.path.as_path(), item.size))
+                }))
                 .collect();
             selected_files
                 .iter()
@@ -694,18 +950,32 @@ impl<'a> Concat<'a> {
                 .collect::<Vec<Option<u64>>>()
         };
 
+        // A file that was named is in the document whatever hides it: the document
+        // is not empty then, and there is nothing to explain.
+        if !selected_files.is_empty() {
+            hidden_by_ignore_files_above.clear();
+        }
+
+        // What the tree is drawn from, if it is not the listing of the scan.
+        let tree_of_the_selection = (tree && tree_scope == TreeScope::Selection)
+            .then(|| items_of_selection(&root, &selected_files));
+
         // The size of the document, from the sizes the scan has recorded.
         let expected_output_size = FileHandler::estimate_output_size(
             items
                 .iter()
                 .filter(|item| is_selected(item))
                 .chain(named_and_selected),
-            tree.then_some(items.as_slice()),
+            match &tree_of_the_selection {
+                Some(selection) => Some(selection.as_slice()),
+                None => tree.then_some(items.as_slice()),
+            },
             max_file_size,
             format,
         );
 
-        // 3. What is to be generated. The tree shows the project, not the selection.
+        // 3. What is to be generated. The tree shows the project, unless it is to
+        //    show the selection.
         let mut request = GenerationRequest::new(&root, selected_files)
             .with_relative_paths(relative_paths)
             .with_max_file_size(max_file_size)
@@ -714,10 +984,13 @@ impl<'a> Concat<'a> {
             .with_format(format)
             .with_header(header);
         if tree {
-            if prune_empty_directories {
-                SearchEngine::retain_directories_with_files(&mut items);
-            }
-            request = request.with_tree(items, tree_ignore_patterns);
+            let tree_items = tree_of_the_selection.unwrap_or_else(|| {
+                if prune_empty_directories {
+                    SearchEngine::retain_directories_with_files(&mut items);
+                }
+                items
+            });
+            request = request.with_tree(tree_items, tree_ignore_patterns);
         }
 
         Ok(ConcatPlan {
@@ -725,6 +998,7 @@ impl<'a> Concat<'a> {
             selected_sizes,
             left_out,
             excluded,
+            hidden_by_ignore_files_above,
             cancellation,
             on_progress,
         })
@@ -750,6 +1024,48 @@ impl<'a> Concat<'a> {
     /// [`estimated_size`](ConcatPlan::estimated_size).
     pub fn write_to(self, writer: impl io::Write) -> Result<Report, CoreError> {
         self.plan()?.write_to(writer)
+    }
+}
+
+/// `true` if `path`, a path of the project at `root`, names what a version control
+/// system keeps for itself, or something inside it. The names decide
+/// ([`vcs`](crate::vcs)): nothing is asked of the file system.
+fn lies_in_vcs_metadata(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root)
+        .is_ok_and(crate::vcs::lies_in_metadata)
+}
+
+/// `true` if a document shows the project beyond the files it embeds: it has a tree,
+/// and the tree is that of the project. A run whose entries are named and whose
+/// document does not show the project has no use for a listing of all of it.
+fn shows_the_project(tree: bool, tree_scope: TreeScope) -> bool {
+    tree && tree_scope == TreeScope::Project
+}
+
+/// Adds what `more` lists to `listing`, each entry once: the two are scans of
+/// named entries of one project, which may lie inside one another.
+fn add_to_listing(listing: &mut crate::ScanListing, more: crate::ScanListing) {
+    fn add(known: &mut Vec<FileItem>, more: Vec<FileItem>) {
+        let listed: HashSet<PathBuf> = known.iter().map(|item| item.path.clone()).collect();
+        known.extend(more.into_iter().filter(|item| !listed.contains(&item.path)));
+    }
+    add(&mut listing.items, more.items);
+    add(&mut listing.too_large, more.too_large);
+    add(&mut listing.links_out_of_project, more.links_out_of_project);
+    add(&mut listing.special_files, more.special_files);
+    add(
+        &mut listing.links_into_vcs_metadata,
+        more.links_into_vcs_metadata,
+    );
+    for hidden in more.hidden_from_above {
+        let known = listing
+            .hidden_from_above
+            .iter_mut()
+            .find(|known| known.ignore_file == hidden.ignore_file);
+        match known {
+            Some(known) => known.entries += hidden.entries,
+            None => listing.hidden_from_above.push(hidden),
+        }
     }
 }
 
@@ -816,68 +1132,144 @@ fn as_the_disk_spells_them(
 /// at: room for the marker that will stand in for it.
 const UNREADABLE_SIZE_ESTIMATE: u64 = 160;
 
-/// The files of `named` (paths of the project, see [`path_below`]) that are not
-/// among `items`, as items with the size the file system reports for them now.
-///
-/// These are the files a run takes on the word of its caller instead of from the
-/// scan, so what the scan guarantees for its listing is checked for each of them
-/// here: it is not reached through a linked directory
-/// ([`CoreError::OutsideProject`]), and it is no directory
-/// ([`CoreError::NotAFile`], also for a named path the scan has listed as one).
-/// Where the run keeps to its `project`, it is no link that leads out of it (the
-/// first error) and nothing but a file (the second). A file that does not exist is
-/// no error: the document says so in its place.
-fn named_files_beside_the_listing(
-    root: &Path,
-    named: &HashSet<PathBuf>,
-    items: &[FileItem],
-    project: Option<&Project>,
-) -> Result<(Vec<FileItem>, HashSet<PathBuf>), CoreError> {
-    let listed: HashMap<&Path, &FileItem> = items
-        .iter()
-        .map(|item| (item.path.as_path(), item))
-        .collect();
-    // In the order of the paths, so that the same error is reported every time.
-    let mut named: Vec<&PathBuf> = named.iter().collect();
-    named.sort();
+/// What a caller named with [`Concat::only_files`], by what the scan has made of
+/// it.
+struct Named {
+    /// The named paths that stand for themselves: files (and links, which a scan
+    /// lists as files), listed by the scan or not.
+    files: HashSet<PathBuf>,
+    /// The named directories the scan has listed: each stands for the files the
+    /// scan lists below it.
+    directories: HashSet<PathBuf>,
+    /// The named directories the scan has not listed: each stands for no file.
+    directories_not_listed: Vec<PathBuf>,
+    /// The named paths a run that keeps to its project does not look at: what
+    /// lies in the metadata of a version control system, and links that lead
+    /// there.
+    vcs_metadata: Vec<PathBuf>,
+    /// The files of `files` the scan has not listed, as items with the size the
+    /// file system reports for them now: taken on the word of the caller.
+    beside_the_listing: Vec<FileItem>,
+    /// The files of `beside_the_listing` whose size is an estimate, not a size.
+    sizes_unknown: HashSet<PathBuf>,
+}
 
-    let mut beside = Vec::new();
-    // The files whose size is an estimate, not a size.
-    let mut sizes_unknown = HashSet::new();
-    for path in named {
-        let not_a_file = || CoreError::NotAFile { path: path.clone() };
-        if let Some(item) = listed.get(path.as_path()) {
-            if item.is_directory {
-                return Err(not_a_file());
-            }
-            continue;
-        }
-        let entry = project.map_or(Entry::Ordinary, |project| project.named_entry(path));
-        if linked_directory_above(root, path).is_some() || entry == Entry::LinkOutOfProject {
-            return Err(CoreError::OutsideProject { path: path.clone() });
-        }
-        if entry == Entry::Special {
-            return Err(not_a_file());
-        }
-        let size = match std::fs::metadata(path) {
-            Ok(metadata) if metadata.is_dir() => return Err(not_a_file()),
-            Ok(metadata) => metadata.len(),
-            Err(_) => {
-                sizes_unknown.insert(path.clone());
-                UNREADABLE_SIZE_ESTIMATE
-            }
+impl Named {
+    /// Sorts out `named` (paths of the project at `root`, see [`path_below`]) by
+    /// the listing `items` of the scan.
+    ///
+    /// A path the scan has listed is what the scan says it is: a file, or a
+    /// directory, which stands for what is listed below it. Any other path is one
+    /// a run takes on the word of its caller instead of from the scan, so what
+    /// the scan guarantees for its listing is checked for it here: it is not
+    /// reached through a linked directory ([`CoreError::OutsideProject`]), and
+    /// where the run keeps to its `project`, it is no link that leads out of it
+    /// (the same error) and nothing but a file or a directory
+    /// ([`CoreError::NotAFile`]). Of these paths a directory is one the scan does
+    /// not enter (an ignore rule hides it or a directory above it, or a version
+    /// control system keeps it for itself): it is noted, and stands for nothing.
+    /// Everything else is a file, also one that does not exist: the document says
+    /// so in its place.
+    fn among(
+        root: &Path,
+        named: &HashSet<PathBuf>,
+        items: &[FileItem],
+        project: Option<&Project>,
+    ) -> Result<Self, CoreError> {
+        let listed: HashMap<&Path, &FileItem> = items
+            .iter()
+            .map(|item| (item.path.as_path(), item))
+            .collect();
+        // In the order of the paths, so that the same error is reported every time.
+        let mut named: Vec<&PathBuf> = named.iter().collect();
+        named.sort();
+
+        let mut sorted = Self {
+            files: HashSet::new(),
+            directories: HashSet::new(),
+            directories_not_listed: Vec::new(),
+            vcs_metadata: Vec::new(),
+            beside_the_listing: Vec::new(),
+            sizes_unknown: HashSet::new(),
         };
-        beside.push(FileItem {
-            path: path.clone(),
-            size,
-            depth: path
-                .strip_prefix(root)
-                .map_or(0, |below| below.components().count()),
-            parent: path.parent().map(Path::to_path_buf),
-            ..Default::default()
-        });
+        for path in named {
+            // The root is the directory every scan is of.
+            let listed_as_directory = match listed.get(path.as_path()) {
+                Some(item) => Some(item.is_directory),
+                None => (path == root).then_some(true),
+            };
+            match listed_as_directory {
+                Some(true) => {
+                    sorted.directories.insert(path.clone());
+                    continue;
+                }
+                Some(false) => {
+                    sorted.files.insert(path.clone());
+                    continue;
+                }
+                None => {}
+            }
+            // What a version control system keeps for itself is not looked at by
+            // a run that keeps to its project. What was named there as it is
+            // written was set aside before the scan; this is a path the disk
+            // spells that way (the short name Windows keeps for `.git`).
+            if project.is_some() && lies_in_vcs_metadata(root, path) {
+                sorted.vcs_metadata.push(path.clone());
+                continue;
+            }
+            let entry = project.map_or(Entry::Ordinary, |project| project.named_entry(path));
+            if entry == Entry::LinkIntoVcsMetadata && linked_directory_above(root, path).is_none() {
+                sorted.vcs_metadata.push(path.clone());
+                continue;
+            }
+            if linked_directory_above(root, path).is_some() || entry == Entry::LinkOutOfProject {
+                return Err(CoreError::OutsideProject { path: path.clone() });
+            }
+            if entry == Entry::Special {
+                return Err(CoreError::NotAFile { path: path.clone() });
+            }
+            // Of the entry itself: a link to a directory is an entry of its own,
+            // which a scan lists like a file and a document passes over.
+            let own = path.symlink_metadata();
+            if own.as_ref().is_ok_and(|metadata| metadata.is_dir()) {
+                sorted.directories_not_listed.push(path.clone());
+                continue;
+            }
+            let size = match (std::fs::metadata(path), own) {
+                // The size a scan would list for the link.
+                (Ok(target), Ok(own)) if target.is_dir() => own.len(),
+                (Ok(target), _) => target.len(),
+                (Err(_), _) => {
+                    sorted.sizes_unknown.insert(path.clone());
+                    UNREADABLE_SIZE_ESTIMATE
+                }
+            };
+            sorted.files.insert(path.clone());
+            sorted.beside_the_listing.push(FileItem {
+                path: path.clone(),
+                size,
+                depth: path
+                    .strip_prefix(root)
+                    .map_or(0, |below| below.components().count()),
+                parent: path.parent().map(Path::to_path_buf),
+                ..Default::default()
+            });
+        }
+        Ok(sorted)
     }
-    Ok((beside, sizes_unknown))
+
+    /// `true` if the file at `path`, a path of the project at `root`, is one of
+    /// those that were named: it is named itself, or it lies below a directory
+    /// that is.
+    fn takes(&self, root: &Path, path: &Path) -> bool {
+        self.files.contains(path)
+            || (!self.directories.is_empty()
+                && path
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|above| above.starts_with(root))
+                    .any(|above| self.directories.contains(above)))
+    }
 }
 
 /// `file` (relative to `root`, or absolute) as the listing of a scan of `root` would
@@ -975,6 +1367,8 @@ pub struct ConcatPlan<'a> {
     left_out: Vec<ReportedFile>,
     /// The files of the project that were left aside ([`Concat::exclude_files`]).
     excluded: Vec<PathBuf>,
+    /// See [`ConcatPlan::hidden_by_ignore_files_above`].
+    hidden_by_ignore_files_above: Vec<PathBuf>,
     cancellation: CancellationToken,
     on_progress: Option<ProgressCallback<'a>>,
 }
@@ -994,7 +1388,9 @@ impl ConcatPlan<'_> {
     /// The files that pass the filters and will not be in the document, with the
     /// reason: binary files (unless they get a marker,
     /// [`Concat::binary_markers`]), files beyond the size limit, and what a run
-    /// that keeps to its project leaves aside ([`Concat::keep_to_project`]).
+    /// that keeps to its project leaves aside ([`Concat::keep_to_project`]). Also
+    /// the directories that were named ([`Concat::only_files`]) and that the scan
+    /// does not list ([`SkipReason::Ignored`]).
     pub fn left_out(&self) -> &[ReportedFile] {
         &self.left_out
     }
@@ -1004,6 +1400,19 @@ impl ConcatPlan<'_> {
     /// which would have been part of the tree and candidates for the document.
     pub fn excluded(&self) -> &[PathBuf] {
         &self.excluded
+    }
+
+    /// Why there is nothing, where the reason does not show in the project: the
+    /// ignore files of the directories above the project (git applies them to a
+    /// project below the root of its repository, see
+    /// [`Concat::ignore_files`]) that between them hid every entry of it, sorted
+    /// by path. Empty unless the scan listed nothing at all, no file is selected,
+    /// and such files hid entries: a `.gitignore` with `*` in a home directory
+    /// that is a repository does that to every directory below it. A front end
+    /// tells its caller ([`Report::hidden_by_ignore_files_above`] is the same for
+    /// the run); [`Concat::ignore_files`]`(false)` lists what they hide.
+    pub fn hidden_by_ignore_files_above(&self) -> &[PathBuf] {
+        &self.hidden_by_ignore_files_above
     }
 
     /// The sum of the sizes of the files the document will have a block for, in
@@ -1101,6 +1510,7 @@ impl ConcatPlan<'_> {
             selected_sizes,
             left_out: mut files,
             excluded: _,
+            hidden_by_ignore_files_above,
             cancellation,
             mut on_progress,
         } = self;
@@ -1198,6 +1608,7 @@ impl ConcatPlan<'_> {
                 format,
                 bytes,
                 files,
+                hidden_by_ignore_files_above,
             },
         ))
     }
@@ -1237,6 +1648,14 @@ pub struct Report {
     /// Every file that passed the filters, sorted by path: those in the document
     /// (in its order), and those that were left out of it.
     pub files: Vec<ReportedFile>,
+    /// The ignore files above the project that hid every entry of it, if that is
+    /// why the document has no file: see
+    /// [`ConcatPlan::hidden_by_ignore_files_above`]. Empty otherwise.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub hidden_by_ignore_files_above: Vec<PathBuf>,
 }
 
 impl Report {
@@ -2253,6 +2672,43 @@ mod tests {
         assert_eq!(reports, 0);
     }
 
+    /// What git keeps for itself is no part of a document: not in the tree, not
+    /// among the files, with the ignore files or without them, keeping to the
+    /// project or not. A file in there is embedded if it is named, like every file
+    /// a scan does not list.
+    #[test]
+    fn the_content_of_the_git_directory_is_embedded_only_if_it_is_named() {
+        let (_dir, root) = project();
+        fs::create_dir_all(root.join(".git/info")).unwrap();
+        fs::write(
+            root.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://user:hunter2@example.com/x.git\n",
+        )
+        .unwrap();
+        fs::write(root.join(".git/info/exclude"), "# nothing\n").unwrap();
+
+        for (ignore_files, keep_to_project) in
+            [(true, false), (false, false), (true, true), (false, true)]
+        {
+            let output = concat(&root)
+                .ignore_files(ignore_files)
+                .keep_to_project(keep_to_project)
+                .run()
+                .unwrap();
+            assert!(!output.document.contains("hunter2"));
+            assert!(!output.document.contains(".git\n"), "{}", output.document);
+            assert!(output
+                .report
+                .files
+                .iter()
+                .all(|file| !file.path.starts_with(root.join(".git"))));
+        }
+
+        let named = concat(&root).only_files([".git/config"]).run().unwrap();
+        assert_eq!(embedded(&root, &named.report), [".git/config"]);
+        assert!(named.document.contains("hunter2"));
+    }
+
     #[test]
     fn ignore_files_decide_unless_they_are_switched_off() {
         let (_dir, root) = project();
@@ -2326,31 +2782,1028 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_directory_that_is_named_as_a_file_is_refused() {
-        let (_dir, root) = project();
-        let refused = |path: &str| concat(&root).only_files([path]).run().unwrap_err();
+    /// A repository with a secret in its `.git/config`, a worktree-like directory
+    /// (whose `.git` is a file), a Mercurial directory and an `.env`.
+    fn repository_with_secrets() -> (TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        for (file, content) in [
+            (
+                ".git/config",
+                "url = https://user:hunter2@example.com/x.git\n",
+            ),
+            (".git/hooks/pre-push", "#!/bin/sh\n# hunter2\n"),
+            ("sub/.git", "gitdir: /elsewhere/hunter2\n"),
+            (
+                "legacy/.hg/hgrc",
+                "default = https://user:hunter2@example.com/hg\n",
+            ),
+            (".env", "TOKEN=in-the-env\n"),
+            (".gitignore", ".env\n"),
+            ("src/main.rs", "fn main() {}\n"),
+        ] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        (dir, root)
+    }
 
-        // Listed by the scan, and not (`.gitignore` hides it).
-        assert_eq!(
-            refused("src"),
-            CoreError::NotAFile {
-                path: root.join("src")
+    /// The files of a report as `path` or `path (reason)`.
+    fn told(root: &Path, report: &Report) -> Vec<String> {
+        report
+            .files
+            .iter()
+            .map(|file| {
+                let name = names(root, [&file.path]).remove(0);
+                match &file.skipped {
+                    None => name,
+                    Some(reason) => format!("{name} ({})", reason.name()),
+                }
+            })
+            .collect()
+    }
+
+    /// A run that keeps to its project does not read what a version control
+    /// system keeps for itself, whoever names it: it reports the entry and goes
+    /// on. A run that does not keep to its project reads a file that is named, as
+    /// before. Every other file is embedded if it is named, by either.
+    #[test]
+    fn named_vcs_metadata_is_not_read_by_a_run_that_keeps_to_its_project() {
+        let (_dir, root) = repository_with_secrets();
+        let run = |keep: bool, named: &[&str]| {
+            concat(&root)
+                .keep_to_project(keep)
+                .only_files(named.iter().copied())
+                .run()
+                .unwrap()
+        };
+
+        for named in [
+            &[".git/config"][..],
+            &[".git/hooks/pre-push"],
+            &["sub/.git"],
+            &["legacy/.hg/hgrc"],
+            &[
+                ".git/config",
+                "sub/.git",
+                "legacy/.hg/hgrc",
+                "src/main.rs",
+                ".env",
+            ],
+        ] {
+            // On the word of a person: read.
+            let free = run(false, named);
+            assert!(free.document.contains("hunter2"), "{named:?}");
+            assert!(free.report.files.iter().all(|file| file.skipped.is_none()));
+
+            // On the word of a program: named, reported, not read.
+            let kept = run(true, named);
+            assert!(!kept.document.contains("hunter2"), "{named:?}");
+            for file in &kept.report.files {
+                let metadata = named.contains(&names(&root, [&file.path])[0].as_str())
+                    && !matches!(
+                        names(&root, [&file.path])[0].as_str(),
+                        "src/main.rs" | ".env"
+                    );
+                match metadata {
+                    true => {
+                        assert_eq!(file.skipped, Some(SkipReason::VcsMetadata));
+                        assert!(!file.in_document && file.size.is_none());
+                    }
+                    false => assert!(file.skipped.is_none() && file.in_document),
+                }
             }
-        );
+            assert_eq!(kept.report.files.len(), named.len());
+        }
         assert_eq!(
-            refused("target"),
-            CoreError::NotAFile {
-                path: root.join("target")
-            }
+            told(
+                &root,
+                &run(true, &[".git/config", "sub/.git", "src/main.rs", ".env"]).report
+            ),
+            [
+                ".env",
+                ".git/config (vcs_metadata)",
+                "src/main.rs",
+                "sub/.git (vcs_metadata)",
+            ]
         );
-        // Also when it would not have been embedded for another reason.
-        let error = concat(&root)
-            .only_files(["target"])
-            .content_contains("main")
+        // The rest of the document is that of the run without those names.
+        assert_eq!(
+            run(true, &[".git/config", "src/main.rs", ".env"]).document,
+            run(true, &["src/main.rs", ".env"]).document
+        );
+
+        // A directory: the scan does not list it for anybody; the run that keeps
+        // to its project says what it is.
+        for directory in [".git", ".git/hooks", "legacy/.hg"] {
+            assert_eq!(
+                told(&root, &run(false, &[directory]).report),
+                [format!("{directory} (ignored)")]
+            );
+            assert_eq!(
+                told(&root, &run(true, &[directory]).report),
+                [format!("{directory} (vcs_metadata)")]
+            );
+        }
+
+        // The names decide, in any case and whether the entry is there or not:
+        // nothing is asked about it.
+        for named in [
+            ".GIT/config",
+            ".Git/Config",
+            ".git/missing",
+            "nowhere/.svn/wc.db",
+        ] {
+            let kept = run(true, &[named]);
+            assert_eq!(
+                told(&root, &kept.report),
+                [format!("{named} (vcs_metadata)")],
+            );
+            assert!(!kept.document.contains("hunter2"));
+        }
+
+        // A plan says what its run reports, and no search reads what is not read.
+        let plan = concat(&root)
+            .keep_to_project(true)
+            .only_files([".git/config", "src/main.rs"])
+            .plan()
+            .unwrap();
+        assert_eq!(names(&root, plan.files()), ["src/main.rs"]);
+        assert_eq!(plan.left_out().len(), 1);
+        let expected = plan.expected_files().unwrap();
+        assert_eq!(plan.run().unwrap().report.files, expected);
+        let searched = concat(&root)
+            .keep_to_project(true)
+            .only_files([".git/config", "src/main.rs"])
+            .content_contains("hunter2")
             .run()
-            .unwrap_err();
-        assert!(matches!(error, CoreError::NotAFile { .. }), "{error:?}");
+            .unwrap();
+        assert_eq!(
+            told(&root, &searched.report),
+            [".git/config (vcs_metadata)"]
+        );
+    }
+
+    /// A repository whose `.gitignore` hides everything (a home directory that
+    /// keeps its dotfiles in git), and a directory of notes below it.
+    fn notes_below_a_repository_that_ignores_everything() -> (TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let notes = home.join("dev/notes");
+        fs::create_dir_all(notes.join("sub")).unwrap();
+        fs::create_dir_all(home.join(".git")).unwrap();
+        fs::write(home.join(".gitignore"), "*\n").unwrap();
+        fs::write(notes.join("a.md"), "# a\n").unwrap();
+        fs::write(notes.join("sub/b.md"), "# b\n").unwrap();
+        (dir, home, notes)
+    }
+
+    /// A project whose every entry is hidden by an ignore file above it gives an
+    /// empty document, as git has it. The plan and the report say which file did
+    /// that: nothing in the project does.
+    #[test]
+    fn a_run_emptied_by_an_ignore_file_above_the_project_names_the_file() {
+        let (_dir, home, notes) = notes_below_a_repository_that_ignores_everything();
+        // Named as the project was named: the temporary directory is not spelled
+        // the way the file system resolves it on every system (`/var` on macOS).
+        let ignore_files = [home.join(".gitignore")];
+
+        let plan = concat(&notes).plan().unwrap();
+        assert!(plan.files().is_empty() && plan.left_out().is_empty());
+        assert_eq!(plan.hidden_by_ignore_files_above(), ignore_files);
+        let output = plan.run().unwrap();
+        assert_eq!(output.report.hidden_by_ignore_files_above, ignore_files);
+        assert!(output.report.files.is_empty());
+        // Named directories: the same.
+        for named in [&["sub"][..], &["sub", "."]] {
+            let plan = concat(&notes)
+                .only_files(named.iter().copied())
+                .tree(false)
+                .plan()
+                .unwrap();
+            assert_eq!(
+                plan.hidden_by_ignore_files_above(),
+                ignore_files,
+                "{named:?}"
+            );
+        }
+
+        // Nothing to say where the document is not empty, or not for that reason.
+        let quiet = |concat: Concat<'_>| {
+            let plan = concat.plan().unwrap();
+            let hidden = plan.hidden_by_ignore_files_above().to_vec();
+            assert_eq!(
+                plan.run().unwrap().report.hidden_by_ignore_files_above,
+                hidden
+            );
+            hidden.is_empty()
+        };
+        // A file that is named is embedded.
+        assert!(quiet(concat(&notes).only_files(["a.md"])));
+        // Without the ignore files, and as the repository itself sees it.
+        assert!(quiet(concat(&notes).ignore_files(false)));
+        assert!(quiet(concat(&home)));
+        // A run that keeps to its project reads no file above it.
+        assert!(quiet(concat(&notes).keep_to_project(true)));
+        // Something is listed: the rule above is one among others.
+        fs::write(home.join(".gitignore"), "*.md\n").unwrap();
+        fs::write(notes.join("c.txt"), "c\n").unwrap();
+        assert!(quiet(concat(&notes)));
+        assert!(quiet(concat(&notes).extension("md")));
+        // An empty project is empty.
+        fs::write(home.join(".gitignore"), "*\n").unwrap();
+        fs::create_dir_all(home.join("dev/empty")).unwrap();
+        assert!(quiet(concat(&home.join("dev/empty"))));
+
+        // A run that keeps to its project and may read up there says the same.
+        let mut readable = Boundary::new();
+        readable.add(&home).unwrap();
+        let kept = concat(&notes)
+            .keep_to_project(true)
+            .parent_ignore_files_within(readable)
+            .plan()
+            .unwrap();
+        assert_eq!(kept.hidden_by_ignore_files_above(), ignore_files);
+    }
+
+    /// The root is no way around it: a run that keeps to its project has no
+    /// project in what a version control system keeps for itself, by whatever
+    /// name it gets there and whether the directory is there or not. Any other
+    /// run scans the directory it is given.
+    #[test]
+    fn a_root_in_vcs_metadata_is_no_project_of_a_run_that_keeps_to_its_project() {
+        let (_dir, root) = repository_with_secrets();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(".git", root.join("gdir")).unwrap();
+        let mut roots = vec![".git", ".GIT", ".git/hooks", ".git/missing", "legacy/.hg"];
+        if cfg!(unix) {
+            roots.extend(["gdir", "gdir/hooks", "gdir/missing"]);
+        }
+        for inside in roots {
+            let project = root.join(inside);
+            let kept = || concat(&project).keep_to_project(true);
+            for run in [
+                kept(),
+                kept().only_files(["config"]),
+                kept().content_contains("hunter2"),
+                kept().ignore_files(false).tree(false),
+            ] {
+                assert_eq!(
+                    run.plan().err(),
+                    Some(CoreError::VcsMetadata {
+                        path: project.clone()
+                    }),
+                    "{inside}"
+                );
+            }
+            let scanned = DirectoryScanner::new(HashSet::new())
+                .with_keep_to_project(true)
+                .scan(
+                    &ScanRequest::project(&project, None),
+                    &CancellationToken::new(),
+                    |_| {},
+                );
+            assert!(
+                matches!(scanned, Err(CoreError::VcsMetadata { .. })),
+                "{inside}"
+            );
+        }
+        // Somebody who names it for themselves gets it.
+        let free = concat(&root.join(".git")).run().unwrap();
+        assert!(free.document.contains("hunter2"));
+        // And the project beside it is one.
+        assert!(concat(&root).keep_to_project(true).run().is_ok());
+        assert!(concat(&root.join("src"))
+            .keep_to_project(true)
+            .run()
+            .is_ok());
+    }
+
+    /// A link is another name for what it leads to. No scan lists a link into what
+    /// a version control system keeps for itself, as none lists what it leads to:
+    /// not the tree, not the search, not the document, keeping to the project or
+    /// not. Named, it is what a named file in there is: read by a run that takes
+    /// the word of its caller, reported by one that keeps to its project. A link
+    /// to any other file of the project is a file.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_into_vcs_metadata_is_not_listed_and_read_only_on_the_word_of_a_person() {
+        use std::os::unix::fs::symlink;
+
+        let (dir, root) = repository_with_secrets();
+        symlink(".git/config", root.join("notes.txt")).unwrap();
+        symlink("../.git/hooks/pre-push", root.join("src/hook.sh")).unwrap();
+        symlink("main.rs", root.join("src/again.rs")).unwrap();
+        symlink(".git", root.join("gdir")).unwrap();
+        // Into the metadata of another repository, and to nowhere.
+        fs::create_dir_all(dir.path().join("other/.git")).unwrap();
+        fs::write(dir.path().join("other/.git/config"), "hunter2\n").unwrap();
+        symlink("../other/.git/config", root.join("theirs.txt")).unwrap();
+        symlink(".git/missing", root.join("broken.txt")).unwrap();
+
+        for keep in [false, true] {
+            let found = concat(&root).keep_to_project(keep).run().unwrap();
+            assert!(!found.document.contains("hunter2"), "keeping: {keep}");
+            for link in ["notes.txt", "hook.sh", "gdir"] {
+                assert!(!found.document.contains(&format!("📄 {link}\n")));
+            }
+            let mut expected = vec![
+                ".gitignore",
+                "broken.txt (unreadable)",
+                "gdir (vcs_metadata)",
+                "notes.txt (vcs_metadata)",
+                "src/again.rs",
+                "src/hook.sh (vcs_metadata)",
+                "src/main.rs",
+                match keep {
+                    true => "theirs.txt (link_out_of_project)",
+                    false => "theirs.txt (vcs_metadata)",
+                },
+            ];
+            expected.sort();
+            assert_eq!(told(&root, &found.report), expected, "keeping: {keep}");
+            // Found below a named directory, and searched.
+            let below = concat(&root)
+                .keep_to_project(keep)
+                .only_files(["src"])
+                .tree(false)
+                .run()
+                .unwrap();
+            assert_eq!(
+                told(&root, &below.report),
+                ["src/again.rs", "src/hook.sh (vcs_metadata)", "src/main.rs"]
+            );
+            let searched = concat(&root)
+                .keep_to_project(keep)
+                .content_contains("hunter2")
+                .run()
+                .unwrap();
+            assert_eq!(told(&root, &searched.report), [] as [&str; 0]);
+            let plan = concat(&root).keep_to_project(keep).plan().unwrap();
+            let expected = plan.expected_files().unwrap();
+            assert_eq!(
+                expected
+                    .iter()
+                    .filter(|file| file.skipped == Some(SkipReason::VcsMetadata))
+                    .count(),
+                if keep { 3 } else { 4 }
+            );
+        }
+
+        // Named: once in the report, either way.
+        for named in [&["notes.txt"][..], &["notes.txt", "src"]] {
+            let run = |keep: bool| {
+                concat(&root)
+                    .keep_to_project(keep)
+                    .only_files(named.iter().copied())
+                    .tree(false)
+                    .run()
+                    .unwrap()
+            };
+            let free = run(false);
+            assert!(free.document.contains("hunter2"));
+            let free = told(&root, &free.report);
+            assert_eq!(
+                free.iter().filter(|file| file.starts_with("notes")).count(),
+                1
+            );
+            assert!(free.contains(&"notes.txt".to_string()), "{free:?}");
+
+            let kept = run(true);
+            assert!(!kept.document.contains("hunter2"));
+            let kept = told(&root, &kept.report);
+            assert_eq!(
+                kept.iter().filter(|file| file.starts_with("notes")).count(),
+                1
+            );
+            assert!(
+                kept.contains(&"notes.txt (vcs_metadata)".to_string()),
+                "{kept:?}"
+            );
+            for told in [&free, &kept] {
+                assert_eq!(
+                    told.contains(&"src/hook.sh (vcs_metadata)".to_string()),
+                    named.len() == 2
+                );
+            }
+        }
+    }
+
+    /// A project with directories inside one another, and in them what a scan
+    /// lists and what it does not:
+    ///
+    /// ```text
+    /// project/
+    /// ├── .git/config                (of a version control system)
+    /// ├── .gitignore                 "target/\n*.log\n"
+    /// ├── README.md
+    /// ├── docs/guide.md
+    /// ├── src/.gitignore             "generated/\n"
+    /// ├── src/app/main.rs
+    /// ├── src/app/view/list.rs
+    /// ├── src/app/view/icon.png      (binary)
+    /// ├── src/app/debug.log          (ignored)
+    /// ├── src/big.txt                (60 bytes)
+    /// ├── src/generated/code.rs      (ignored directory)
+    /// ├── src/lib.rs
+    /// ├── src/target/out.rs          (ignored directory)
+    /// └── target/build/out.rs        (ignored directory)
+    /// ```
+    fn nested_project() -> (TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        for (file, content) in [
+            (".git/config", "[core]\n"),
+            (".gitignore", "target/\n*.log\n"),
+            ("README.md", "# readme\n"),
+            ("docs/guide.md", "# guide\n"),
+            ("src/.gitignore", "generated/\n"),
+            ("src/app/main.rs", "fn main() {}\n"),
+            ("src/app/view/list.rs", "// list\n"),
+            ("src/app/debug.log", "log\n"),
+            ("src/generated/code.rs", "// generated\n"),
+            ("src/lib.rs", "pub fn lib() {}\n"),
+            ("src/target/out.rs", "// out\n"),
+            ("target/build/out.rs", "// out\n"),
+        ] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        fs::write(
+            root.join("src/app/view/icon.png"),
+            [0x89, b'P', b'N', b'G', 0],
+        )
+        .unwrap();
+        fs::write(root.join("src/big.txt"), "x".repeat(60)).unwrap();
+        (dir, root)
+    }
+
+    /// What a run over the nested project reports, as `path` or `path (reason)`.
+    fn outcome(root: &Path, concat: Concat<'_>) -> Vec<String> {
+        let report = concat.max_file_size(50).run().unwrap().report;
+        report
+            .files
+            .iter()
+            .map(|file| {
+                let name = names(root, [&file.path]).remove(0);
+                match &file.skipped {
+                    None => name,
+                    Some(reason) => format!("{name} ({})", reason.name()),
+                }
+            })
+            .collect()
+    }
+
+    /// A directory that is named stands for the files a run without the filter
+    /// would embed below it, and for none it would not.
+    #[test]
+    fn a_named_directory_stands_for_the_files_the_scan_lists_below_it() {
+        let (_dir, root) = nested_project();
+        let all = outcome(&root, concat(&root));
+        let below = |directories: &[&str]| -> Vec<String> {
+            all.iter()
+                .filter(|file| {
+                    directories
+                        .iter()
+                        .any(|directory| file.starts_with(&format!("{directory}/")))
+                })
+                .cloned()
+                .collect()
+        };
+
+        assert_eq!(
+            outcome(&root, concat(&root).only_files(["src"])),
+            [
+                "src/.gitignore",
+                "src/app/main.rs",
+                "src/app/view/icon.png (binary)",
+                "src/app/view/list.rs",
+                "src/big.txt (too_large)",
+                "src/lib.rs",
+            ]
+        );
+        for directories in [
+            &["src"][..],
+            &["src/app"],
+            &["src/app/view", "docs"],
+            &["src", "src/app", "src/app/view"],
+            &["docs", "src/app"],
+        ] {
+            assert_eq!(
+                outcome(&root, concat(&root).only_files(directories.iter().copied())),
+                below(directories),
+                "{directories:?}"
+            );
+        }
+        // The root is every file of the project; absolute paths and a trailing
+        // separator name the same directories.
+        assert_eq!(outcome(&root, concat(&root).only_files(["."])), all);
+        assert_eq!(outcome(&root, concat(&root).only_files([&root])), all);
+        assert_eq!(
+            outcome(
+                &root,
+                concat(&root).only_files([root.join("src/app"), PathBuf::from("docs/")])
+            ),
+            below(&["src/app", "docs"])
+        );
+    }
+
+    /// Files and directories are named side by side, and the other filters apply
+    /// to what they stand for.
+    #[test]
+    fn named_directories_and_named_files_add_up_and_pass_the_other_filters() {
+        let (_dir, root) = nested_project();
+        assert_eq!(
+            outcome(
+                &root,
+                concat(&root).only_files(["src/app/view", "README.md", "src/lib.rs"])
+            ),
+            [
+                "README.md",
+                "src/app/view/icon.png (binary)",
+                "src/app/view/list.rs",
+                "src/lib.rs",
+            ]
+        );
+        // A file that is named is taken as named, also in a directory that is
+        // named; what merely lies in a named directory is not.
+        assert_eq!(
+            outcome(
+                &root,
+                concat(&root).only_files(["src", "src/app/debug.log", "src/big.txt"])
+            ),
+            [
+                "src/.gitignore",
+                "src/app/debug.log",
+                "src/app/main.rs",
+                "src/app/view/icon.png (binary)",
+                "src/app/view/list.rs",
+                "src/big.txt (too_large)",
+                "src/lib.rs",
+            ]
+        );
+        let named_too_large = concat(&root)
+            .only_files(["src", "src/big.txt"])
+            .max_file_size(50)
+            .run()
+            .unwrap();
+        let big = named_too_large
+            .report
+            .files
+            .iter()
+            .find(|file| file.path == root.join("src/big.txt"));
+        assert!(big.unwrap().in_document, "named: a marker in the document");
+
+        assert_eq!(
+            outcome(&root, concat(&root).only_files(["src"]).extension("rs")),
+            ["src/app/main.rs", "src/app/view/list.rs", "src/lib.rs"]
+        );
+        assert_eq!(
+            outcome(
+                &root,
+                concat(&root)
+                    .only_files(["src"])
+                    .include(["view/"])
+                    .binary_markers(true)
+            ),
+            ["src/app/view/icon.png (binary)", "src/app/view/list.rs"]
+        );
+        assert_eq!(
+            outcome(
+                &root,
+                concat(&root)
+                    .only_files(["src", "docs"])
+                    .content_contains("fn")
+            ),
+            ["src/app/main.rs", "src/lib.rs"]
+        );
+        assert_eq!(
+            outcome(&root, concat(&root).only_files(["src"]).ignore(["app/"])),
+            ["src/.gitignore", "src/big.txt (too_large)", "src/lib.rs"]
+        );
+        assert_eq!(
+            outcome(
+                &root,
+                concat(&root)
+                    .only_files(["src"])
+                    .exclude_files(["src/lib.rs"])
+            )
+            .iter()
+            .filter(|file| file.ends_with(".rs"))
+            .count(),
+            2
+        );
+    }
+
+    /// A directory the scan does not list stands for no file, and the report says
+    /// so: the run does not fail, and it does not walk the directory on the word
+    /// of its caller.
+    #[test]
+    fn a_named_directory_the_scan_does_not_list_is_reported_and_stands_for_nothing() {
+        let (_dir, root) = nested_project();
+        for (hidden, why) in [
+            ("target", "an ignore file hides it"),
+            ("target/build", "it lies in a hidden directory"),
+            ("src/generated", "an ignore file below the root hides it"),
+            ("src/target", "an ignore file above it hides it"),
+            (".git", "a version control system keeps it for itself"),
+        ] {
+            assert_eq!(
+                outcome(&root, concat(&root).only_files([hidden])),
+                [format!("{hidden} (ignored)")],
+                "{why}"
+            );
+        }
+        // A pattern of the run hides like an ignore file.
+        assert_eq!(
+            outcome(&root, concat(&root).only_files(["docs"]).ignore(["docs/"])),
+            ["docs (ignored)"]
+        );
+
+        // Beside what is listed, and whatever the filters say.
+        let plan = concat(&root)
+            .only_files(["src/app", "target", "README.md"])
+            .extension("rs")
+            .max_file_size(50)
+            .plan()
+            .unwrap();
+        assert_eq!(
+            names(&root, plan.files()),
+            ["src/app/main.rs", "src/app/view/list.rs"]
+        );
+        let left_out: Vec<(String, Option<SkipReason>, Option<u64>)> = plan
+            .left_out()
+            .iter()
+            .map(|file| {
+                assert!(!file.in_document);
+                (
+                    names(&root, [&file.path]).remove(0),
+                    file.skipped.clone(),
+                    file.size,
+                )
+            })
+            .collect();
+        assert_eq!(
+            left_out,
+            [("target".to_string(), Some(SkipReason::Ignored), None)]
+        );
+        let expected = plan.expected_files().unwrap();
+        let output = plan.run().unwrap();
+        assert_eq!(output.report.files, expected);
+        assert!(!output.document.contains("out.rs"));
+
+        // Without what hides it, it is a directory like any other; and a file in
+        // it is embedded if it is named.
+        assert_eq!(
+            outcome(
+                &root,
+                concat(&root).only_files(["target"]).ignore_files(false)
+            ),
+            ["target/build/out.rs"]
+        );
+        assert_eq!(
+            outcome(
+                &root,
+                concat(&root).only_files(["target/build/out.rs", "target"])
+            ),
+            ["target (ignored)", "target/build/out.rs"]
+        );
+        // As the root of a run it is the project.
+        assert_eq!(
+            outcome(&root.join("target"), concat(&root.join("target"))),
+            ["build/out.rs"]
+        );
+        // The content of `.git` stays out, with or without the ignore files.
+        assert_eq!(
+            outcome(
+                &root,
+                concat(&root).only_files([".git"]).ignore_files(false)
+            ),
+            [".git (ignored)"]
+        );
+    }
+
+    /// The tree of a plain document.
+    fn tree_of(document: &str) -> &str {
+        let (_, rest) = document.split_once("=====================\n").unwrap();
+        rest.split_once("=====================\n").unwrap().0
+    }
+
+    /// The tree of the selection shows the files the document has a block for and
+    /// the directories that lead to them, whatever made the selection.
+    #[test]
+    fn the_tree_of_the_selection_is_as_small_as_the_selection() {
+        let (_dir, root) = nested_project();
+        let selection = |concat: Concat<'static>| {
+            let output = concat
+                .tree_scope(TreeScope::Selection)
+                .max_file_size(50)
+                .run()
+                .unwrap();
+            tree_of(&output.document).to_string()
+        };
+
+        // One file of a project: one line per level.
+        assert_eq!(
+            selection(concat(&root).only_files(["src/app/view/list.rs"])),
+            "project/\n\
+             └── 📁 src\n    \
+                 └── 📁 app\n        \
+                     └── 📁 view\n            \
+                         └── 📄 list.rs\n"
+        );
+        // Files and directories that were named, with the layout of every tree:
+        // directories first, then by name.
+        assert_eq!(
+            selection(concat(&root).only_files(["src/app", "README.md", "src/lib.rs"])),
+            "project/\n\
+             ├── 📁 src\n\
+             │   ├── 📁 app\n\
+             │   │   ├── 📁 view\n\
+             │   │   │   └── 📄 list.rs\n\
+             │   │   └── 📄 main.rs\n\
+             │   └── 📄 lib.rs\n\
+             └── 📄 README.md\n"
+        );
+        // A selection by a filter, not by names.
+        assert_eq!(
+            selection(concat(&root).extension("md")),
+            "project/\n\
+             ├── 📁 docs\n\
+             │   └── 📄 guide.md\n\
+             └── 📄 README.md\n"
+        );
+        // What has a block is in the tree, also where the scan has listed neither
+        // the file nor its directories, and where the block holds a marker.
+        assert_eq!(
+            selection(concat(&root).only_files(["target/build/out.rs", "src/big.txt"])),
+            "project/\n\
+             ├── 📁 src\n\
+             │   └── 📄 big.txt\n\
+             └── 📁 target\n    \
+                 └── 📁 build\n        \
+                     └── 📄 out.rs\n"
+        );
+        let view = |markers: bool| {
+            selection(
+                concat(&root)
+                    .only_files(["src/app/view"])
+                    .binary_markers(markers),
+            )
+        };
+        assert!(view(true).contains("icon.png") && !view(false).contains("icon.png"));
+        // Nothing selected: the root alone.
+        assert_eq!(selection(concat(&root).extension("nothing")), "project/\n");
+        // The patterns of the tree hide from it as from the other.
+        assert_eq!(
+            selection(
+                concat(&root)
+                    .only_files(["src/app", "README.md"])
+                    .tree_ignore(["view/", "*.md"])
+            ),
+            "project/\n\
+             └── 📁 src\n    \
+                 └── 📁 app\n        \
+                     └── 📄 main.rs\n"
+        );
+    }
+
+    /// The scope says what a tree shows, not whether there is one; the default is
+    /// the project, whatever is selected; and the estimate of a plan is made of
+    /// the tree the document will have.
+    #[test]
+    fn the_scope_of_the_tree_is_the_project_unless_it_is_asked_for_the_selection() {
+        let (_dir, root) = nested_project();
+        let of_the_project = concat(&root).run().unwrap();
+        let one_file = || concat(&root).only_files(["src/lib.rs"]);
+
+        let by_default = one_file().run().unwrap();
+        assert_eq!(
+            tree_of(&by_default.document),
+            tree_of(&of_the_project.document)
+        );
+        let named = one_file().tree_scope(TreeScope::Project).run().unwrap();
+        assert_eq!(named.document, by_default.document);
+
+        let without = one_file()
+            .tree(false)
+            .tree_scope(TreeScope::Selection)
+            .run()
+            .unwrap();
+        assert_eq!(
+            without.document,
+            one_file().tree(false).run().unwrap().document
+        );
+        assert!(!without.document.contains("DIRECTORY TREE"));
+
+        for format in Format::ALL {
+            let plan = |scope| one_file().format(*format).tree_scope(scope).plan().unwrap();
+            let (project, selection) = (plan(TreeScope::Project), plan(TreeScope::Selection));
+            assert!(selection.estimated_size() < project.estimated_size());
+            let estimate = selection.estimated_size();
+            let output = selection.run().unwrap();
+            assert!(output.document.contains("lib.rs"));
+            assert!(!output.document.contains("guide.md"));
+            assert!(
+                estimate >= output.report.bytes && estimate < output.report.bytes + 200,
+                "{format}: {estimate} for {}",
+                output.report.bytes
+            );
+        }
+    }
+
+    /// A run that names its entries and does not show the project scans what is
+    /// named and no more. What it embeds, reports, leaves out and leaves aside is
+    /// what the same run makes of a scan of the whole project, whatever is named
+    /// and whatever else is asked for.
+    #[test]
+    fn a_run_of_named_entries_is_the_run_over_the_whole_project() {
+        let (dir, root) = nested_project();
+        fs::write(root.join("out.txt"), "the document of the run before\n").unwrap();
+        fs::write(dir.path().join("beside.txt"), "not of the project\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink("docs", root.join("to-docs")).unwrap();
+            symlink("../beside.txt", root.join("src/out-of-project.txt")).unwrap();
+            symlink("lib.rs", root.join("src/to-lib.rs")).unwrap();
+        }
+        // Where the file system does not tell the cases apart, a name in another
+        // case is the same file.
+        let folds_case = root.join("readme.MD").exists();
+
+        let selections: Vec<Vec<&str>> = vec![
+            vec!["src/lib.rs"],
+            vec!["src"],
+            vec!["src/app", "README.md", "docs/guide.md"],
+            vec!["src", "src/app/view", "src/app/main.rs"],
+            vec!["src/app/debug.log", "src/big.txt", "src/app/view/icon.png"],
+            vec![
+                "target",
+                "target/build/out.rs",
+                ".git",
+                "src/generated",
+                "missing.txt",
+            ],
+            vec!["to-docs", "src/to-lib.rs", "docs"],
+            vec!["src/out-of-project.txt", "README.md"],
+            vec!["out.txt", "README.md"],
+            vec!["."],
+            vec![],
+            match folds_case {
+                true => vec!["SRC/APP", "readme.MD", "Src/Lib.rs", "src/lib.rs", "DOCS"],
+                false => vec!["src/app"],
+            },
+        ];
+        type Options = fn(Concat<'static>) -> Concat<'static>;
+        let options: [(&str, Options); 9] = [
+            ("nothing else", |concat| concat),
+            ("an extension", |concat| concat.extension("rs")),
+            ("a search", |concat| concat.content_contains("fn")),
+            ("patterns", |concat| {
+                concat.include(["src/"]).ignore(["view/"])
+            }),
+            ("markers", |concat| concat.binary_markers(true)),
+            ("no ignore files", |concat| concat.ignore_files(false)),
+            ("a file left aside", |concat| {
+                concat.exclude_files(["out.txt", "src/lib.rs", "docs"])
+            }),
+            ("the tree of the selection", |concat| {
+                concat.tree(true).tree_scope(TreeScope::Selection)
+            }),
+            ("absolute paths", |concat| concat.relative_paths(false)),
+        ];
+
+        for keep_to_project in [false, true] {
+            for selection in &selections {
+                for (what, with) in &options {
+                    let run = |shows_the_project: bool| {
+                        let concat = Concat::new(&root)
+                            .header(Header::None)
+                            .max_file_size(50)
+                            .keep_to_project(keep_to_project)
+                            .only_files(selection.iter().copied())
+                            .tree(false);
+                        let concat = with(concat);
+                        match shows_the_project {
+                            true => concat.tree(true).tree_scope(TreeScope::Project),
+                            false => concat,
+                        }
+                    };
+                    let case = format!("{selection:?}, {what}, keeping to it: {keep_to_project}");
+                    let (of_the_part, of_the_project) = match (run(false).plan(), run(true).plan())
+                    {
+                        (Ok(part), Ok(project)) => (part, project),
+                        // What fails the one fails the other, the same way.
+                        (part, project) => {
+                            assert_eq!(part.err(), project.err(), "{case}");
+                            assert!(keep_to_project, "{case}");
+                            continue;
+                        }
+                    };
+                    assert_eq!(of_the_part.files(), of_the_project.files(), "{case}");
+                    assert_eq!(of_the_part.left_out(), of_the_project.left_out(), "{case}");
+                    assert_eq!(of_the_part.excluded(), of_the_project.excluded(), "{case}");
+                    assert_eq!(
+                        of_the_part.expected_files().unwrap(),
+                        of_the_project.expected_files().unwrap(),
+                        "{case}"
+                    );
+                    let (part, project) =
+                        (of_the_part.run().unwrap(), of_the_project.run().unwrap());
+                    assert_eq!(part.report.files, project.report.files, "{case}");
+                    // The document of the project is a tree, and then this one's
+                    // blocks.
+                    let blocks = match part.document.split_once("=====================\n\n") {
+                        Some((_tree, blocks)) => blocks,
+                        None => part.document.as_str(),
+                    };
+                    assert!(project.document.ends_with(blocks), "{case}");
+                    assert!(project.document.len() > part.document.len(), "{case}");
+                }
+            }
+        }
+    }
+
+    /// Only a document that shows the project needs a scan of all of it.
+    #[test]
+    fn the_project_is_scanned_as_a_whole_only_for_a_tree_of_the_project() {
+        assert!(shows_the_project(true, TreeScope::Project));
+        assert!(!shows_the_project(true, TreeScope::Selection));
+        assert!(!shows_the_project(false, TreeScope::Project));
+        assert!(!shows_the_project(false, TreeScope::Selection));
+    }
+
+    /// A file name may hold a line end. In the tree of every format it is one
+    /// line all the same, and the estimate of a plan counts it as it is shown.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_with_a_line_end_is_one_line_of_the_tree_in_every_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/new\nline.txt"), "content\n").unwrap();
+        fs::write(root.join("sub/esc\u{1b}[2Jape.txt"), "content\n").unwrap();
+        fs::write(root.join("sub/z.txt"), "after\n").unwrap();
+        let tree = "project/\n\
+                    └── 📁 sub\n    \
+                        ├── 📄 esc\\u{1b}[2Jape.txt\n    \
+                        ├── 📄 new\\nline.txt\n    \
+                        └── 📄 z.txt\n";
+
+        for format in Format::ALL {
+            for scope in TreeScope::ALL {
+                let plan = Concat::new(&root)
+                    .header(Header::None)
+                    .format(*format)
+                    .tree_scope(*scope)
+                    .plan()
+                    .unwrap();
+                let estimate = plan.estimated_size();
+                let output = plan.run().unwrap();
+                assert!(
+                    output.document.contains(tree),
+                    "{format}: {}",
+                    output.document
+                );
+                assert!(estimate >= output.report.bytes, "{format}");
+                assert_eq!(output.report.embedded().count(), 3);
+            }
+        }
+        // The path of the file is the path of the file: the tree is for a reader.
+        let report = Concat::new(&root).run().unwrap().report;
+        assert!(report
+            .files
+            .iter()
+            .any(|file| file.path == root.join("sub/new\nline.txt")));
+    }
+
+    /// A directory without a file, and one that is not there (which nobody can
+    /// tell from a file that is not there).
+    #[test]
+    fn a_named_directory_without_files_and_a_path_that_is_not_there() {
+        let (_dir, root) = nested_project();
+        fs::create_dir_all(root.join("empty/inner")).unwrap();
+        assert_eq!(outcome(&root, concat(&root).only_files(["empty"])), NOTHING);
+        assert_eq!(
+            outcome(&root, concat(&root).only_files(["missing"])),
+            ["missing (unreadable)"]
+        );
+        // A link to a directory is an entry without content, listed (as every run
+        // reports it) or not (`*.log` hides this one): it is not followed.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("docs", root.join("to-docs")).unwrap();
+            std::os::unix::fs::symlink("docs", root.join("to-docs.log")).unwrap();
+            for link in ["to-docs", "to-docs.log"] {
+                assert_eq!(
+                    outcome(&root, concat(&root).only_files([link])),
+                    [format!("{link} (directory)")]
+                );
+            }
+        }
     }
 
     /// What lies behind a link to a directory is no part of the project: the scan

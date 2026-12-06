@@ -7,12 +7,16 @@
 //! document is laid out: every option is handed to the method of [`Concat`] that it
 //! names, and what is not set keeps the default of the facade.
 
-use cfc_core::{CancellationToken, Concat, Format, Header};
+use cfc_core::{Boundary, CancellationToken, Concat, Format, Header, TreeScope};
 use std::path::PathBuf;
 
 /// The options of a run. A plan and a run that are made of the same options are a
 /// plan of exactly that run.
+///
+/// More options may follow: a front end begins with [`RunOptions::new`] and sets
+/// what its caller asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RunOptions {
     /// The directory of the project.
     pub root: PathBuf,
@@ -27,6 +31,10 @@ pub struct RunOptions {
     /// nothing that is no file, and no ignore rules from outside
     /// ([`Concat::keep_to_project`]).
     pub keep_to_project: bool,
+    /// Where a run that keeps to its project may read the ignore files of the
+    /// directories above the project ([`Concat::parent_ignore_files_within`]).
+    /// `None`: nowhere.
+    pub parent_ignore_files_within: Option<Boundary>,
     /// Patterns (gitignore syntax) a file has to match to be embedded. None: every
     /// file is a candidate.
     pub include: Vec<String>,
@@ -48,8 +56,10 @@ pub struct RunOptions {
     pub max_file_size: Option<u64>,
     /// Whether a binary file gets a block with a marker instead of being left out.
     pub binary_markers: bool,
-    /// Whether the document starts with the directory tree.
+    /// Whether the document starts with a directory tree.
     pub tree: bool,
+    /// What the tree shows, if there is one: the project, or the selection.
+    pub tree_scope: TreeScope,
     /// Patterns of what is hidden from the tree, and from the tree only.
     pub tree_ignore: Vec<String>,
     /// Whether directories without files are left out of the tree.
@@ -73,6 +83,7 @@ impl RunOptions {
             ignore: Vec::new(),
             ignore_files: true,
             keep_to_project: false,
+            parent_ignore_files_within: None,
             include: Vec::new(),
             files: None,
             extensions: Vec::new(),
@@ -82,6 +93,7 @@ impl RunOptions {
             max_file_size: None,
             binary_markers: false,
             tree: true,
+            tree_scope: TreeScope::default(),
             tree_ignore: Vec::new(),
             prune_empty_dirs: false,
             relative_paths: true,
@@ -103,12 +115,16 @@ impl RunOptions {
             .case_sensitive(self.case_sensitive)
             .binary_markers(self.binary_markers)
             .tree(self.tree)
+            .tree_scope(self.tree_scope)
             .tree_ignore(&self.tree_ignore)
             .prune_empty_directories(self.prune_empty_dirs)
             .relative_paths(self.relative_paths)
             .format(self.format)
             .header(self.header.clone())
             .cancel_with(cancel.clone());
+        if let Some(readable) = &self.parent_ignore_files_within {
+            concat = concat.parent_ignore_files_within(readable.clone());
+        }
         if let Some(files) = &self.files {
             concat = concat.only_files(files);
         }
@@ -128,6 +144,7 @@ mod tests {
     use super::*;
     use cfc_core::CoreError;
     use std::fs;
+    use std::path::Path;
 
     fn project() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -249,6 +266,35 @@ mod tests {
         assert_eq!(embedded(None), 2);
         assert_eq!(embedded(Some(vec![PathBuf::from("notes.txt")])), 1);
         assert_eq!(embedded(Some(Vec::new())), 0);
+    }
+
+    /// Where a run that keeps to its project may read the ignore files above it is
+    /// handed to the facade as well.
+    #[test]
+    fn the_ignore_files_above_the_project_are_left_to_the_facade() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(repo.join("sub")).unwrap();
+        fs::write(repo.join(".gitignore"), "*.env\n").unwrap();
+        fs::write(repo.join("sub/a.env"), "A=1\n").unwrap();
+        fs::write(repo.join("sub/b.txt"), "b\n").unwrap();
+        let embedded = |readable: Option<&Path>| {
+            let options = RunOptions {
+                keep_to_project: true,
+                parent_ignore_files_within: readable.map(|directory| {
+                    let mut boundary = Boundary::new();
+                    boundary.add(directory).unwrap();
+                    boundary
+                }),
+                ..RunOptions::new(repo.join("sub"))
+            };
+            let report = options.to_concat(&never()).run().unwrap().report;
+            report.embedded().count()
+        };
+        assert_eq!(embedded(None), 2);
+        assert_eq!(embedded(Some(&repo.join("sub"))), 2);
+        assert_eq!(embedded(Some(&repo)), 1);
     }
 
     /// A run that keeps to its project is one of the facade that does.

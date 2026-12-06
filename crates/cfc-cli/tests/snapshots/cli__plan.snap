@@ -64,5 +64,6 @@ expression: "portable(&result, dir.path())"
   "format": "xml",
   "root": "[TMP]/project",
   "schema_version": 1,
-  "total_bytes": 75
+  "total_bytes": 75,
+  "warnings": []
 }

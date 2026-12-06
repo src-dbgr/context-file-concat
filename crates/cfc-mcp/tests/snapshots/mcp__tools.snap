@@ -49,7 +49,7 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
           "type": "array"
         },
         "files": {
-          "description": "Take only these files: paths relative to `root` with `/` between the names (the `relative_path` of a plan), or absolute paths below `root`. A file named here is taken even if an ignore rule hides it; the other filters still apply. Default: every file is a candidate.",
+          "description": "Take only these files and the files below these directories: paths relative to `root` with `/` between the names (the `relative_path` of a plan), or absolute paths below `root`. A directory stands for the files below it that would be taken without this argument (the ignore rules apply in it); one that is itself hidden by an ignore rule stands for none and is reported (`skipped.reason`: `ignored`). A file named here is taken even if an ignore rule hides it; what lies in `.git` is not read, named or not, and is reported (`vcs_metadata`). The other filters still apply. Default: every file is a candidate.",
           "items": {
             "type": "string"
           },
@@ -111,7 +111,7 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
         },
         "tree": {
           "default": true,
-          "description": "Whether the document begins with the directory tree of the project (of all of it, not only of the selected files).",
+          "description": "Whether the document begins with a directory tree.",
           "type": "boolean"
         },
         "tree_ignore": {
@@ -122,9 +122,18 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
           },
           "type": "array"
         },
+        "tree_scope": {
+          "default": "project",
+          "description": "What the directory tree shows: `project` (the default: every entry of the project, whatever is selected, so the tree is as large as the project) or `selection` (only the files of the document and the directories that lead to them). Ask for `selection` when you name a few files of a large project.",
+          "enum": [
+            "project",
+            "selection"
+          ],
+          "type": "string"
+        },
         "use_ignore_files": {
           "default": true,
-          "description": "Whether .gitignore and .ignore files decide what is listed. With `false` everything on disk is, build directories and the content of `.git` included.",
+          "description": "Whether .gitignore and .ignore files decide what is listed: those of the project and, where it lies below the root of its git repository, those of the directories above it (as far as the server serves them). With `false` everything on disk is, build directories included. The content of `.git` is never listed.",
           "type": "boolean"
         }
       },
@@ -408,7 +417,7 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
       "readOnlyHint": true,
       "title": "Plan a document"
     },
-    "description": "Lists what a `concat` call with the same arguments would do, without generating the document: every file of the project directory that passes the filters (path, size, whether it would be in the document, and if not why: binary, too_large, link_out_of_project, special_file), and the size the document would have (`estimated_bytes`). Respects .gitignore. The scan looks at the beginning of each file to tell text from binary; files are read in full only if `content_contains` is set. Call this first: check `estimated_bytes` against the output limit of the server, and narrow the selection (include, extensions, ignore, files) until the document is as small as you need it. The list itself counts against the limit too: a project of very many files has to be narrowed down to be listed. Read-only.",
+    "description": "Lists what a `concat` call with the same arguments would do, without generating the document: every file of the project directory that passes the filters (path, size, whether it would be in the document, and if not why: binary, too_large, link_out_of_project, special_file, ignored, vcs_metadata), and the size the document would have (`estimated_bytes`). Respects .gitignore. The scan looks at the beginning of each file to tell text from binary; files are read in full only if `content_contains` is set. Call this first: check `estimated_bytes` against the output limit of the server, and narrow the selection (include, extensions, ignore, files) until the document is as small as you need it. The list itself counts against the limit too: a project of very many files has to be narrowed down to be listed. Read-only.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -441,7 +450,7 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
           "type": "array"
         },
         "files": {
-          "description": "Take only these files: paths relative to `root` with `/` between the names (the `relative_path` of a plan), or absolute paths below `root`. A file named here is taken even if an ignore rule hides it; the other filters still apply. Default: every file is a candidate.",
+          "description": "Take only these files and the files below these directories: paths relative to `root` with `/` between the names (the `relative_path` of a plan), or absolute paths below `root`. A directory stands for the files below it that would be taken without this argument (the ignore rules apply in it); one that is itself hidden by an ignore rule stands for none and is reported (`skipped.reason`: `ignored`). A file named here is taken even if an ignore rule hides it; what lies in `.git` is not read, named or not, and is reported (`vcs_metadata`). The other filters still apply. Default: every file is a candidate.",
           "items": {
             "type": "string"
           },
@@ -498,7 +507,7 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
         },
         "tree": {
           "default": true,
-          "description": "Whether the document begins with the directory tree of the project (of all of it, not only of the selected files).",
+          "description": "Whether the document begins with a directory tree.",
           "type": "boolean"
         },
         "tree_ignore": {
@@ -509,9 +518,18 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
           },
           "type": "array"
         },
+        "tree_scope": {
+          "default": "project",
+          "description": "What the directory tree shows: `project` (the default: every entry of the project, whatever is selected, so the tree is as large as the project) or `selection` (only the files of the document and the directories that lead to them). Ask for `selection` when you name a few files of a large project.",
+          "enum": [
+            "project",
+            "selection"
+          ],
+          "type": "string"
+        },
         "use_ignore_files": {
           "default": true,
-          "description": "Whether .gitignore and .ignore files decide what is listed. With `false` everything on disk is, build directories and the content of `.git` included.",
+          "description": "Whether .gitignore and .ignore files decide what is listed: those of the project and, where it lies below the root of its git repository, those of the directories above it (as far as the server serves them). With `false` everything on disk is, build directories included. The content of `.git` is never listed.",
           "type": "boolean"
         }
       },
@@ -604,6 +622,28 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
             "reason"
           ],
           "type": "object"
+        },
+        "Warning": {
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "message",
+            "path"
+          ],
+          "type": "object"
         }
       },
       "properties": {
@@ -633,6 +673,12 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
         },
         "total_bytes": {
           "type": "integer"
+        },
+        "warnings": {
+          "items": {
+            "$ref": "#/$defs/Warning"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -643,7 +689,8 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
         "estimated_bytes",
         "total_bytes",
         "counts",
-        "files"
+        "files",
+        "warnings"
       ],
       "type": "object"
     },

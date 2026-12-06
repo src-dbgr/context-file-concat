@@ -128,6 +128,12 @@ pub fn hint(kind: ErrorKind, roots: &str) -> Option<String> {
              out of a project. A path that leaves these directories is refused even if it \
              would lead back into them."
         )),
+        ErrorKind::VcsMetadata => Some(
+            "This server does not read what a version control system keeps for itself \
+             (.git, .hg, .svn, .jj): not as the files of a call, and not as its root. Name \
+             the directory of the project."
+                .to_string(),
+        ),
         _ => None,
     }
 }

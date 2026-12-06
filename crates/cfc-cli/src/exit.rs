@@ -26,7 +26,8 @@ pub fn of(kind: ErrorKind) -> u8 {
         ErrorKind::Usage
         | ErrorKind::InvalidPattern
         | ErrorKind::OutsideProject
-        | ErrorKind::NotAFile => USAGE,
+        | ErrorKind::NotAFile
+        | ErrorKind::VcsMetadata => USAGE,
         ErrorKind::OutputTooLarge => OUTPUT_TOO_LARGE,
         ErrorKind::Cancelled => INTERRUPTED,
         ErrorKind::ClosedPipe => CLOSED_PIPE,
