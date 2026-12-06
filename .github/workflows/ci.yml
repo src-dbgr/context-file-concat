@@ -189,8 +189,22 @@ jobs:
           path: src/ui/dist
       - name: Build (release)
         run: cargo build --locked --release
-      # The command line tool is built with it (a default member of the workspace).
-      - name: cfc runs
+      # The command line tool as a release packs it: built by itself (`-p cfc-cli`),
+      # so that the core has the features the tool asks for and no others (built with
+      # the application, above, it has the application's), and packed by the script
+      # of the release.
+      - name: cfc as it is released
         run: |
-          ./target/release/cfc --version
-          ./target/release/cfc plan crates/cfc-cli --json
+          cargo build --locked --release -p cfc-cli
+          CFC_BIN_DIR=target/release scripts/package-cfc.sh x86_64-unknown-linux-gnu ci
+          cfc-ci-x86_64-unknown-linux-gnu/cfc version --json
+          cfc-ci-x86_64-unknown-linux-gnu/cfc plan crates/cfc-cli --json
+      # And linked statically against musl, as the release builds it for Linux
+      # beside the glibc one: nothing but the Rust target is needed for it.
+      - name: cfc for musl (static)
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --locked --release --target x86_64-unknown-linux-musl -p cfc-cli
+          scripts/package-cfc.sh x86_64-unknown-linux-musl ci
+          cfc-ci-x86_64-unknown-linux-musl/cfc version --json
+          cfc-ci-x86_64-unknown-linux-musl/cfc plan crates/cfc-cli --json
