@@ -197,6 +197,10 @@ claude mcp add cfc -- cfc-mcp --root ~/src/app        # ... or for a directory t
 
 ---
 
+## JetBrains IDEs
+
+[**CFC LLM Context**](https://plugins.jetbrains.com/plugin/37120-cfc-llm-context) brings `cfc` into IntelliJ IDEA, PyCharm, WebStorm and every other JetBrains IDE: select files and folders in the Project view and choose **Copy as LLM Context** (⌥⇧⌘Z on macOS, Ctrl+Alt+Shift+Z elsewhere) or **Save LLM Context As…**; the **LLM Context** tool window filters, previews and counts tokens first. The plugin ships `cfc` for macOS, Windows and Linux, so nothing else has to be installed. Install it from **Settings | Plugins | Marketplace** (search for "CFC LLM Context"); the source is at [src-dbgr/cfc-intellij](https://github.com/src-dbgr/cfc-intellij).
+
 ## Architecture & Design
 
 CFC is built on a modern hybrid architecture, combining a high-performance **Rust** backend with a reactive **Svelte** and **TypeScript** frontend running in a WebView. This approach delivers a native feel with the flexibility of web technologies.
