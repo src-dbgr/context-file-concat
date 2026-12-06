@@ -34,26 +34,41 @@ pub struct Answer {
 }
 
 impl Answer {
-    /// `text`, followed by `output`, an object of the JSON. The object is written
-    /// out once.
+    /// `text`, followed by `output`, an object of the JSON.
     pub fn new(text: String, output: &impl Serialize) -> Result<Self, Failure> {
+        Self::describing(output, |_| text)
+    }
+
+    /// `output`, an object of the JSON, after the text `text` makes for it. `text`
+    /// is told how many bytes the object is as a line, for a text that says
+    /// something about sizes.
+    ///
+    /// The line is the one every front end writes for the object, its fields in
+    /// the order the interface declares them. The structured content is the same
+    /// object as a value, which knows no order (a client receives its fields
+    /// sorted by name), so the object is written out twice: once as the line, once
+    /// as the value. Both are one pass over the object.
+    pub fn describing<T: Serialize>(
+        output: &T,
+        text: impl FnOnce(u64) -> String,
+    ) -> Result<Self, Failure> {
         // What the interface writes can be written; if it ever cannot, that is a
         // failure of the server, not of the call.
-        let object = serde_json::to_value(output).map_err(|error| {
+        let unwritable = |error: serde_json::Error| {
             Failure::new(
                 ErrorKind::Internal,
                 format!("The result could not be written: {error}"),
             )
-        })?;
-        let line = object.to_string();
+        };
+        let line = serde_json::to_string(output).map_err(unwritable)?;
+        let object = serde_json::to_value(output).map_err(unwritable)?;
+        let text = text(line.len() as u64);
         Ok(Self { text, object, line })
     }
 
-    /// How much a client is sent of this answer, in bytes: the text, and the
-    /// object twice, as text and as structured content. (What the protocol puts
-    /// around them is not counted.)
+    /// How much a client is sent of this answer, in bytes ([`size_of`]).
     pub fn size(&self) -> u64 {
-        (self.text.len() + 2 * self.line.len()) as u64
+        size_of(self.text.len() as u64, self.line.len() as u64)
     }
 
     /// This answer if it is no larger than `limit` bytes; the failure of an output
@@ -74,6 +89,13 @@ impl Answer {
         result.structured_content = Some(self.object);
         result
     }
+}
+
+/// How much a client is sent of an answer whose text is `text` bytes and whose
+/// object is `line` bytes as a line: the text, and the object twice, as text and as
+/// structured content. (What the protocol puts around them is not counted.)
+pub fn size_of(text: u64, line: u64) -> u64 {
+    text + 2 * line
 }
 
 /// The result of a tool that failed with `error`: the object of a failure as text,
@@ -148,7 +170,9 @@ mod tests {
         let texts = texts(&result);
         assert_eq!(texts.len(), 2);
         assert_eq!(texts[0], "2 tokens");
-        assert!(!texts[1].contains('\n'));
+        // The line is the one every front end writes: the fields in their order.
+        assert_eq!(texts[1], serde_json::to_string(&output).unwrap());
+        assert!(texts[1].starts_with(r#"{"schema_version":1,"command":"tokens","#));
         assert_eq!(serde_json::from_str::<Value>(&texts[1]).unwrap(), expected);
     }
 
@@ -157,9 +181,13 @@ mod tests {
     fn an_answer_beyond_the_limit_is_a_failure() {
         let output = TokensOutput::new(None, 11, 2);
         let answer = || Answer::new("2 tokens".to_string(), &output).unwrap();
-        let line = serde_json::to_value(&output).unwrap().to_string();
+        let line = serde_json::to_string(&output).unwrap();
         let size = ("2 tokens".len() + 2 * line.len()) as u64;
         assert_eq!(answer().size(), size);
+        assert_eq!(size_of(8, line.len() as u64), size);
+        // A text may be made for the object once its size is known.
+        let described = Answer::describing(&output, |line| format!("{line} bytes")).unwrap();
+        assert_eq!(described.text, format!("{} bytes", line.len()));
 
         assert!(answer().within(size).is_ok());
         assert!(answer().within(u64::MAX).is_ok());
