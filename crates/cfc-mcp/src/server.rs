@@ -11,13 +11,13 @@ use crate::progress::{self, Update, Updates};
 use crate::reply::{self, Answer};
 use crate::roots::AllowedRoots;
 use crate::run;
+use crate::schema;
 use cfc_core::token_counter::count_tokens_async;
 use cfc_core::{CancellationToken, Concat, CoreError};
 use cfc_interface::error::Failure;
 use cfc_interface::json::{ConcatOutput, PlanOutput, TokensOutput, TOKEN_ENCODING};
 use cfc_interface::summary;
 use rmcp::handler::server::router::tool::ToolRouter;
-use rmcp::handler::server::tool::schema_for_output;
 use rmcp::model::{
     CallToolResult, Implementation, JsonObject, ProgressNotificationParam, ProgressToken,
     ServerCapabilities, ServerConfig,
@@ -185,8 +185,8 @@ impl Server {
     #[tool(
         name = "plan",
         title = "Plan a document",
-        input_schema = params::schema::<PlanParams>(),
-        output_schema = schema_for_output::<PlanOutput>(),
+        input_schema = schema::arguments::<PlanParams>(),
+        output_schema = schema::result::<PlanOutput>(),
         description = "Lists what a `concat` call with the same arguments would do, without \
             generating the document: every file of the project directory that passes the filters \
             (path, size, whether it would be in the document, and if not why: binary, too_large, \
@@ -221,14 +221,23 @@ impl Server {
             // document.
             run::blocking(move || {
                 let files = plan.expected_files()?;
-                let mut text = summary::of_plan(&plan);
-                if plan.estimated_size() > limit {
-                    text += &format!(
-                        ". That is more than the {limit} bytes this server returns: narrow the \
-                         selection before calling `concat`"
+                let listed = PlanOutput::new(&plan, &files);
+                Answer::describing(&listed, |list| {
+                    // What `concat` would answer with: the document, and a summary
+                    // that lists the same files, which is as long as this list.
+                    let concat = reply::size_of(plan.estimated_size(), list);
+                    let mut text = format!(
+                        "{}. A `concat` call with the same arguments would answer with about \
+                         {concat} bytes (the document, and the list of its files twice); this \
+                         server returns at most {limit}",
+                        summary::of_plan(&plan)
                     );
-                }
-                Answer::new(text, &PlanOutput::new(&plan, &files))?.within(limit)
+                    if concat > limit {
+                        text += ": narrow the selection first";
+                    }
+                    text
+                })?
+                .within(limit)
             })
             .await
         };
@@ -239,8 +248,8 @@ impl Server {
     #[tool(
         name = "concat",
         title = "Concatenate files into a document",
-        input_schema = params::schema::<ConcatParams>(),
-        output_schema = schema_for_output::<ConcatOutput<'static>>(),
+        input_schema = schema::arguments::<ConcatParams>(),
+        output_schema = schema::result::<ConcatOutput<'static>>(),
         description = "Concatenates the text files of a project directory into one document for \
             a language model and returns it: the directory tree of the project, then every \
             selected file under its path. The second text block of the result is a JSON summary \
@@ -300,8 +309,8 @@ impl Server {
     #[tool(
         name = "count_tokens",
         title = "Count tokens",
-        input_schema = params::schema::<CountTokensParams>(),
-        output_schema = schema_for_output::<TokensOutput>(),
+        input_schema = schema::arguments::<CountTokensParams>(),
+        output_schema = schema::result::<TokensOutput>(),
         description = "Counts the tokens of a text in the cl100k_base encoding (the tokenizer of \
             GPT-4 and GPT-3.5; for other models the count is an estimate). To count the tokens \
             of a document of `concat`, set `count_tokens` there instead of passing the document \

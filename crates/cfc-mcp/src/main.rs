@@ -8,7 +8,7 @@
 //!
 //! The modules, from the outside in: this file starts the server on its
 //! [`connection`], [`server`] holds the tools, [`params`] their arguments, [`roots`]
-//! decides which paths a tool may name, [`run`] awaits the work of the core until
+//! decides which paths a tool may name, [`schema`] is what a client lists of both, [`run`] awaits the work of the core until
 //! it is done or cancelled, [`progress`] and [`reply`] are what a client is told
 //! while a tool runs and when it has ended.
 //!
@@ -21,6 +21,7 @@ mod progress;
 mod reply;
 mod roots;
 mod run;
+mod schema;
 mod server;
 
 use cfc_interface::size::parse_size;

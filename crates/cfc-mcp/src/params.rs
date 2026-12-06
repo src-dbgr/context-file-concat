@@ -17,69 +17,17 @@ use crate::roots::AllowedRoots;
 use cfc_core::{Format, Header};
 use cfc_interface::error::Failure;
 use cfc_interface::options::RunOptions;
-use rmcp::handler::server::common::schema_for_input;
 use rmcp::model::JsonObject;
 use rmcp::schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use std::borrow::Cow;
-use std::sync::Arc;
 
 /// The arguments of a tool call, read as the arguments `T` of the tool.
 pub fn read<T: DeserializeOwned>(arguments: JsonObject) -> Result<T, Failure> {
     serde_json::from_value(Value::Object(arguments))
         .map_err(|error| Failure::usage(format!("Invalid arguments: {error}")))
-}
-
-/// The schema of the arguments `T`, as the list of the tools shows it: the one
-/// their types and their descriptions give, said the way a client and the model
-/// behind it read it most easily.
-///
-/// - An argument that may be left out is one of its type, not "of its type or
-///   null": the plain form is what every client passes on to its model as it is. (A
-///   call that says `null` for such an argument is read all the same.)
-/// - A description is one line per paragraph, however its source is wrapped.
-pub fn schema<T: JsonSchema + 'static>() -> Arc<JsonObject> {
-    // Arguments are a struct with named fields, which is the object the protocol
-    // asks for; if they ever are not, no tool list is one worth serving.
-    let derived = schema_for_input::<T>().unwrap_or_else(|error| {
-        panic!(
-            "the arguments {} have no schema of an object: {error}",
-            std::any::type_name::<T>()
-        )
-    });
-    let mut schema = JsonObject::clone(&derived);
-    if let Some(Value::Object(properties)) = schema.get_mut("properties") {
-        for property in properties.values_mut() {
-            if let Value::Object(property) = property {
-                plain(property);
-            }
-        }
-    }
-    Arc::new(schema)
-}
-
-/// Says the schema of one argument the plain way, see [`schema`].
-fn plain(property: &mut JsonObject) {
-    if let Some(kind) = property.get_mut("type") {
-        if let Value::Array(types) = kind {
-            types.retain(|name| name != "null");
-            if let [only] = types.as_slice() {
-                *kind = only.clone();
-            }
-        }
-    }
-    if property.get("default") == Some(&Value::Null) {
-        property.remove("default");
-    }
-    if let Some(Value::String(description)) = property.get_mut("description") {
-        let paragraphs: Vec<String> = description
-            .split("\n\n")
-            .map(|paragraph| paragraph.split_whitespace().collect::<Vec<_>>().join(" "))
-            .collect();
-        *description = paragraphs.join("\n\n");
-    }
 }
 
 /// The default of an argument that is on unless it is switched off.
@@ -330,41 +278,6 @@ mod tests {
         assert_eq!(error.message, "Invalid arguments: missing field `text`");
     }
 
-    /// The schema names every argument, with what it is for, and says that there
-    /// are no others.
-    #[test]
-    fn the_schema_of_the_arguments_is_that_of_an_object_without_other_fields() {
-        let concat = schema::<ConcatParams>();
-        assert_eq!(concat["type"], "object");
-        assert_eq!(concat["additionalProperties"], false);
-        let properties = concat["properties"].as_object().unwrap();
-        assert_eq!(properties.len(), 19);
-        for (name, property) in properties {
-            let description = property["description"].as_str().unwrap_or_default();
-            assert!(!description.is_empty(), "{name} is described");
-            // In one line, as an argument of one type that has a default or none.
-            assert!(!description.contains('\n'), "{name}: {description:?}");
-            assert!(property["type"].is_string(), "{name}: {property}");
-            assert_ne!(property.get("default"), Some(&Value::Null), "{name}");
-        }
-        assert_eq!(properties["root"]["type"], "string");
-        assert_eq!(properties["files"]["type"], "array");
-        assert_eq!(properties["max_output_bytes"]["type"], "integer");
-        assert_eq!(properties["include"]["default"], json!([]));
-        assert_eq!(properties["tree"]["default"], true);
-        assert_eq!(properties["use_ignore_files"]["default"], true);
-        assert_eq!(
-            properties["format"]["enum"],
-            json!(["plain", "markdown", "xml"])
-        );
-        assert!(concat.get("required").is_none(), "{concat:?}");
-
-        let plan = schema::<PlanParams>();
-        assert_eq!(plan["properties"].as_object().unwrap().len(), 17);
-        let count = schema::<CountTokensParams>();
-        assert_eq!(count["required"], json!(["text"]));
-    }
-
     /// An argument that says `null` is one that was left out.
     #[test]
     fn an_argument_that_is_null_is_one_that_was_left_out() {
@@ -386,29 +299,6 @@ mod tests {
         assert_eq!(said.max_output_bytes, None);
     }
 
-    #[test]
-    fn a_schema_is_said_the_plain_way() {
-        let mut property = object(json!({
-            "type": ["string", "null"],
-            "default": null,
-            "description": "Wrapped in\nits source.\n\nA second\n  paragraph.",
-        }));
-        plain(&mut property);
-        assert_eq!(
-            Value::Object(property),
-            json!({
-                "type": "string",
-                "description": "Wrapped in its source.\n\nA second paragraph.",
-            })
-        );
-        // What is plain already stays as it is.
-        let mut property = object(json!({"type": "boolean", "default": false}));
-        plain(&mut property);
-        assert_eq!(
-            Value::Object(property),
-            json!({"type": "boolean", "default": false})
-        );
-    }
     use std::fs;
     use std::path::PathBuf;
 

@@ -464,15 +464,53 @@ fn plan_tells_what_a_run_would_embed() {
             "src/main.rs"
         ]
     );
-    // The sentence before it sums it up.
+    // The line is the one `cfc` writes: the fields in the order of the schema.
+    let line = result.texts()[1];
     assert_eq!(
-        texts,
-        [format!(
-            "5 files selected (75 bytes), 1 left out, about {} bytes (plain)",
-            expected.estimated_size()
-        )]
+        line,
+        serde_json::to_string(&PlanOutput::new(&expected, &files)).unwrap()
     );
-    insta::assert_snapshot!("plan", portable(plan, &fixture.base));
+    assert!(line.starts_with(r#"{"schema_version":1,"command":"plan","root":"#));
+
+    // The estimate is not below the document and close to it. (It counts the
+    // paths as they are on this machine, so it is no number for a snapshot.)
+    let run = facade(&root).run().unwrap();
+    let (estimated, bytes) = (
+        plan["estimated_bytes"].as_u64().unwrap(),
+        run.document.len() as u64,
+    );
+    assert!(
+        (bytes..bytes + 1024).contains(&estimated),
+        "{estimated} for {bytes}"
+    );
+
+    // The sentence before it sums it up, and says what the `concat` of the same
+    // call would answer with, all of it: that is what the limit of the server
+    // is a limit of. The number is close to the real one.
+    let summary =
+        format!("5 files selected (75 bytes), 1 left out, about {estimated} bytes (plain)");
+    let (first, prediction) = texts[0].split_once(". ").unwrap();
+    assert_eq!((first, texts.len()), (summary.as_str(), 1));
+    let predicted: u64 = prediction
+        .strip_prefix("A `concat` call with the same arguments would answer with about ")
+        .and_then(|rest| rest.split_once(" bytes"))
+        .map(|(number, _)| number.parse().unwrap())
+        .unwrap_or_else(|| panic!("{prediction}"));
+    assert!(
+        prediction.ends_with("this server returns at most 4194304"),
+        "{prediction}"
+    );
+    let concatenated = client.call("concat", json!({"root": "project"}));
+    concatenated.succeeded();
+    let answered = concatenated.size();
+    assert!(
+        predicted.abs_diff(answered) < 2048,
+        "{predicted} for {answered}"
+    );
+
+    let mut shown = plan.clone();
+    shown["estimated_bytes"] = Value::String("[checked above]".into());
+    insta::assert_snapshot!("plan", portable(&shown, &fixture.base));
 
     // The filters are those of the facade.
     let result = client.call(
@@ -848,6 +886,25 @@ fn no_link_leads_out_of_the_served_directories() {
         json!({"root": "project", "files": ["inside.txt"], "tree": false}),
     );
     assert_eq!(embedded(result.succeeded().1), ["inside.txt"]);
+
+    // A project that is named in another case than the disk spells it (where the
+    // file system does not tell the cases apart) is the same project, answered in
+    // the spelling of the disk, with the same links.
+    if fixture.served().join("PROJECT").exists() {
+        let result = client.call("plan", json!({"root": "PROJECT"}));
+        let (_, plan) = result.succeeded();
+        assert_eq!(plan["root"], json!(root));
+        assert!(embedded(plan).contains(&"inside.txt"));
+        assert!(files_where(plan, |file| {
+            file["skipped"]["reason"] == "link_out_of_project"
+        })
+        .contains(&"pointer.txt"));
+        let result = client.call(
+            "concat",
+            json!({"root": "PROJECT", "files": ["inside.txt"], "tree": false}),
+        );
+        assert_eq!(embedded(result.succeeded().1), ["inside.txt"]);
+    }
 }
 
 // --- limits ----------------------------------------------------------------------
@@ -931,12 +988,24 @@ fn an_answer_beyond_the_limit_is_refused() {
     let result = client.call("concat", json!({"root": "project"}));
     assert_eq!(result.succeeded().1["bytes"], run.document.len());
     assert_eq!(result.size(), size);
-    // A plan that would not fit into a document says so.
+    client.close();
+
+    // A plan says when the `concat` of the same call would not fit.
+    let (mut client, _) = Client::start_with(&[&fixture.served()], &["--max-output", "8K"]);
     let result = client.call("plan", json!({"root": "project"}));
-    let (texts, plan) = result.succeeded();
-    if plan["estimated_bytes"].as_u64().unwrap() > size {
-        assert!(texts[0].contains("narrow the selection"), "{}", texts[0]);
-    }
+    let (texts, _) = result.succeeded();
+    assert!(
+        texts[0].ends_with("this server returns at most 8192: narrow the selection first"),
+        "{}",
+        texts[0]
+    );
+    let result = client.call("plan", json!({"root": "project", "extensions": ["rs"]}));
+    let (texts, _) = result.succeeded();
+    assert!(
+        texts[0].ends_with("this server returns at most 8192"),
+        "{}",
+        texts[0]
+    );
     client.close();
 
     // The same for a plan: its answer is as large as the server counts it, and a

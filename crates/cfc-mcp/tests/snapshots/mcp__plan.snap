@@ -1,6 +1,6 @@
 ---
 source: crates/cfc-mcp/tests/mcp.rs
-expression: "portable(plan, &fixture.base)"
+expression: "portable(&shown, &fixture.base)"
 ---
 {
   "command": "plan",
@@ -8,7 +8,7 @@ expression: "portable(plan, &fixture.base)"
     "left_out": 1,
     "selected": 5
   },
-  "estimated_bytes": 1111,
+  "estimated_bytes": "[checked above]",
   "files": [
     {
       "display_path": "project/.gitignore",
