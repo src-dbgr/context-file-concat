@@ -50,6 +50,11 @@ pub struct ScanListing {
     /// the walk: nothing, unless the scan keeps to its project. None of them has
     /// been opened.
     pub special_files: Vec<FileItem>,
+    /// The links that are not among the items because they lead to what a version
+    /// control system keeps for itself inside the project (`.git/config` under
+    /// another name), in the order of the walk: nothing, unless the scan keeps to
+    /// its project. What they lead to has not been looked at.
+    pub links_into_vcs_metadata: Vec<FileItem>,
 }
 
 /// What a scan that delivers its items in batches has to say at its end
@@ -65,6 +70,8 @@ pub struct ScanSummary {
     pub links_out_of_project: Vec<FileItem>,
     /// See [`ScanListing::special_files`].
     pub special_files: Vec<FileItem>,
+    /// See [`ScanListing::links_into_vcs_metadata`].
+    pub links_into_vcs_metadata: Vec<FileItem>,
 }
 
 const PROGRESS_UPDATE_THROTTLE: Duration = Duration::from_millis(100);
@@ -848,6 +855,10 @@ where
                     left_out.special_files.push(item);
                     continue;
                 }
+                Entry::LinkIntoVcsMetadata => {
+                    left_out.links_into_vcs_metadata.push(item);
+                    continue;
+                }
             }
         }
 
@@ -867,6 +878,9 @@ struct LeftOut {
     links_out_of_project: Vec<FileItem>,
     /// What is neither a file nor a directory, where the scan keeps to its project.
     special_files: Vec<FileItem>,
+    /// Links to metadata of a version control system, where the scan keeps to its
+    /// project.
+    links_into_vcs_metadata: Vec<FileItem>,
 }
 
 impl DirectoryScanner {
@@ -929,6 +943,10 @@ impl DirectoryScanner {
     /// - An entry that is neither a file nor a directory (a FIFO, a socket, a
     ///   device, or a link to one) is not listed and not opened; the result names
     ///   it ([`ScanListing::special_files`]).
+    /// - A link that leads to what a version control system keeps for itself
+    ///   inside the project (`.git/config` under another name) is not listed and
+    ///   not opened; the result names it
+    ///   ([`ScanListing::links_into_vcs_metadata`]).
     /// - Of the ignore files only the `.gitignore` and `.ignore` files inside the
     ///   project are read, and none of them through a link that leads out of it.
     ///   The global gitignore of the user and `.git/info/exclude` are not, and
@@ -1009,6 +1027,7 @@ impl DirectoryScanner {
             too_large: summary.too_large,
             links_out_of_project: summary.links_out_of_project,
             special_files: summary.special_files,
+            links_into_vcs_metadata: summary.links_into_vcs_metadata,
         })
     }
 
@@ -1142,6 +1161,7 @@ impl DirectoryScanner {
             too_large: left_out.too_large,
             links_out_of_project: left_out.links_out_of_project,
             special_files: left_out.special_files,
+            links_into_vcs_metadata: left_out.links_into_vcs_metadata,
         })
     }
 }

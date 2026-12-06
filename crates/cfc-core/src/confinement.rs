@@ -17,6 +17,11 @@
 //!   what lies outside.
 //! - **Nothing that is no file.** A FIFO, a socket or a device (or a link to one)
 //!   can hold a reader for as long as it likes, or forever.
+//! - **Nothing a version control system keeps for itself.** No scan lists `.git`
+//!   and its like ([`vcs`](crate::vcs)); a run that does not keep to its project
+//!   still reads a file in there that its caller names, and a link that leads
+//!   there. This one does neither: its caller is a program, which may have been
+//!   told by what it has read to name `.git/config`.
 //! - **No rules from outside.** Of the ignore files only the `.gitignore` and
 //!   `.ignore` files inside the project are read, and none of them through a link
 //!   that leads out of it
@@ -41,6 +46,9 @@ pub(crate) enum Entry {
     LinkOutOfProject,
     /// Neither a file nor a directory, or a link to such a thing.
     Special,
+    /// A link that leads to what a version control system keeps for itself inside
+    /// the project ([`vcs`](crate::vcs)): what no scan lists, under another name.
+    LinkIntoVcsMetadata,
 }
 
 /// The project a run keeps to.
@@ -82,6 +90,7 @@ impl Project {
         }
         match self.where_it_leads(path) {
             Place::Outside => Entry::LinkOutOfProject,
+            Place::Inside(target) if self.is_vcs_metadata(&target) => Entry::LinkIntoVcsMetadata,
             // `metadata` would follow links again; the path is one without them.
             Place::Inside(target) => match target.symlink_metadata() {
                 Ok(target) if !target.is_file() && !target.is_dir() => Entry::Special,
@@ -90,6 +99,15 @@ impl Project {
             // To nothing, inside the project: there is nothing to open.
             _ => Entry::Ordinary,
         }
+    }
+
+    /// `true` if `resolved`, a path inside the project as the file system resolves
+    /// it, lies in what a version control system keeps for itself.
+    fn is_vcs_metadata(&self, resolved: &Path) -> bool {
+        self.boundary
+            .directories()
+            .filter_map(|directory| resolved.strip_prefix(directory).ok())
+            .any(crate::vcs::lies_in_metadata)
     }
 
     /// Where `path`, a path of the project, leads.

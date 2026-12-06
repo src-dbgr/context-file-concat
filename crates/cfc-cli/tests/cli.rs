@@ -398,6 +398,31 @@ fn a_repository_is_scanned_the_way_git_sees_it() {
     assert_eq!(embedded(&backend, &named), [".env"]);
 }
 
+/// Whoever runs `cfc` names what they want: a file of `.git` that is named is
+/// embedded. (The MCP server, whose caller is a program, does not read it.)
+#[test]
+fn a_named_file_of_the_git_directory_is_embedded() {
+    let (_dir, root) = project();
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::write(root.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+
+    let result = cfc(at(
+        &root,
+        &["--json", "--include-document", "--file", ".git/config"],
+    ))
+    .succeeded()
+    .json();
+    assert_eq!(embedded(&root, &result), [".git/config"]);
+    assert!(result["document"]
+        .as_str()
+        .unwrap()
+        .contains("bare = false"));
+    assert_eq!(result["counts"], json!({"embedded": 1, "skipped": 0}));
+    // Not named, it is no part of the project.
+    let result = cfc(at(&root, &["--json"])).succeeded().json();
+    assert!(!embedded(&root, &result).contains(&".git/config".to_string()));
+}
+
 /// `--tree selection` is the tree of the facade for the selection: the files of
 /// the document and what leads to them. Without it the tree is that of the project.
 #[test]

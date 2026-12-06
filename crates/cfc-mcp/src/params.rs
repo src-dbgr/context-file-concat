@@ -104,8 +104,9 @@ macro_rules! selection_params {
             /// the files below it that would be taken without this argument (the
             /// ignore rules apply in it); one that is itself hidden by an ignore
             /// rule stands for none and is reported (`skipped.reason`: `ignored`).
-            /// A file named here is taken even if an ignore rule hides it. The
-            /// other filters still apply. Default: every file is a candidate.
+            /// A file named here is taken even if an ignore rule hides it; what
+            /// lies in `.git` is not read, named or not, and is reported
+            /// (`vcs_metadata`). The other filters still apply. Default: every file is a candidate.
             #[serde(default)]
             pub files: Option<Vec<String>>,
 
