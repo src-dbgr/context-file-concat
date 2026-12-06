@@ -67,7 +67,7 @@ expression: "portable(result.succeeded().1, &fixture.base)"
   "root": "[TMP]/served/project",
   "schema_version": 1,
   "tokens": {
-    "count": 180,
+    "count": "[checked above]",
     "encoding": "cl100k_base"
   },
   "warnings": []

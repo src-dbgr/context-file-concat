@@ -616,7 +616,14 @@ fn concat_returns_the_document_and_what_it_is_made_of() {
 
     // The summary of a run, as a client reads it.
     let result = client.call("concat", json!({"root": "project", "count_tokens": true}));
-    insta::assert_snapshot!("concat", portable(result.succeeded().1, &fixture.base));
+    let mut shown = result.succeeded().1.clone();
+    // The count depends on the name of the temporary directory (it differs between
+    // runs and platforms): it is checked against the document instead.
+    let document = facade(&root).run().unwrap().document;
+    let tokens = count_tokens(&document, &CancellationToken::new()).unwrap();
+    assert_eq!(shown["tokens"]["count"], json!(tokens));
+    shown["tokens"]["count"] = Value::String("[checked above]".into());
+    insta::assert_snapshot!("concat", portable(&shown, &fixture.base));
 }
 
 #[test]
