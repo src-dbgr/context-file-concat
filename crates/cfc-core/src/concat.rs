@@ -3163,6 +3163,50 @@ mod tests {
         assert!(!shows_the_project(false, TreeScope::Selection));
     }
 
+    /// A file name may hold a line end. In the tree of every format it is one
+    /// line all the same, and the estimate of a plan counts it as it is shown.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_with_a_line_end_is_one_line_of_the_tree_in_every_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/new\nline.txt"), "content\n").unwrap();
+        fs::write(root.join("sub/esc\u{1b}[2Jape.txt"), "content\n").unwrap();
+        fs::write(root.join("sub/z.txt"), "after\n").unwrap();
+        let tree = "project/\n\
+                    └── 📁 sub\n    \
+                        ├── 📄 esc\\u{1b}[2Jape.txt\n    \
+                        ├── 📄 new\\nline.txt\n    \
+                        └── 📄 z.txt\n";
+
+        for format in Format::ALL {
+            for scope in TreeScope::ALL {
+                let plan = Concat::new(&root)
+                    .header(Header::None)
+                    .format(*format)
+                    .tree_scope(*scope)
+                    .plan()
+                    .unwrap();
+                let estimate = plan.estimated_size();
+                let output = plan.run().unwrap();
+                assert!(
+                    output.document.contains(tree),
+                    "{format}: {}",
+                    output.document
+                );
+                assert!(estimate >= output.report.bytes, "{format}");
+                assert_eq!(output.report.embedded().count(), 3);
+            }
+        }
+        // The path of the file is the path of the file: the tree is for a reader.
+        let report = Concat::new(&root).run().unwrap().report;
+        assert!(report
+            .files
+            .iter()
+            .any(|file| file.path == root.join("sub/new\nline.txt")));
+    }
+
     /// A directory without a file, and one that is not there (which nobody can
     /// tell from a file that is not there).
     #[test]

@@ -18,6 +18,7 @@ use crate::cancellation::Cancellation;
 use crate::file_detection::{self, has_binary_extension};
 use crate::format::{Part, Summary};
 use crate::read_ahead::{read_ahead, Limits, Probed, Source};
+use crate::tree_generator::shown_name;
 use crate::{
     CancellationToken, CoreError, FileItem, Format, Header, TreeGenerator, DEFAULT_MAX_FILE_SIZE,
 };
@@ -908,13 +909,16 @@ impl FileHandler {
             .fold(0, u64::saturating_add);
 
         // A line of the tree: per level of depth an indentation ("│   ", 6 bytes at
-        // most), then the connector (10 bytes), the icon (5 bytes), the name and the
-        // line end.
+        // most), then the connector (10 bytes), the icon (5 bytes), the name as the
+        // tree shows it and the line end.
         let tree = tree_items.map_or(0, |items| {
             items
                 .iter()
                 .map(|item| {
-                    let name = item.path.file_name().map_or(0, |name| name.len() as u64);
+                    let name = item
+                        .path
+                        .file_name()
+                        .map_or(0, |name| shown_name(name).len() as u64);
                     (item.depth as u64).saturating_mul(6) + 16 + name
                 })
                 .fold(overhead.tree, u64::saturating_add)
