@@ -4,7 +4,7 @@
 //! laid out; every option becomes the option of [`RunOptions`] that it names, and
 //! those become a run of the facade.
 
-use cfc_core::{Format, Header};
+use cfc_core::{Format, Header, TreeScope};
 use cfc_interface::options::RunOptions;
 use cfc_interface::size::parse_size;
 use clap::{Args, CommandFactory, Parser, Subcommand};
@@ -221,12 +221,13 @@ pub struct ProjectArgs {
     #[arg(long, value_name = "PATTERN", help_heading = "Selection")]
     pub include: Vec<String>,
 
-    /// Embed only this file (a path of the project, relative to ROOT)
+    /// Embed only this file, or the files below this directory (a path of the
+    /// project, relative to ROOT)
     #[arg(long, value_name = "PATH", help_heading = "Selection")]
     pub file: Vec<PathBuf>,
 
-    /// Embed only the files this file names, one path per line (`-`: standard
-    /// input); adds to --file. Paths as --file takes them
+    /// Embed only the files and directories this file names, one path per line
+    /// (`-`: standard input); adds to --file. Paths as --file takes them
     #[arg(long, value_name = "FILE", help_heading = "Selection")]
     pub files_from: Option<PathBuf>,
 
@@ -261,6 +262,19 @@ pub struct ProjectArgs {
     /// No directory tree
     #[arg(long, help_heading = "Document")]
     pub no_tree: bool,
+
+    /// What the directory tree shows: project (every entry of the project,
+    /// whatever is selected) or selection (the files of the document and the
+    /// directories that lead to them)
+    #[arg(
+        long,
+        value_name = "SCOPE",
+        default_value_t,
+        value_parser = parse_tree_scope,
+        conflicts_with = "no_tree",
+        help_heading = "Document"
+    )]
+    pub tree: TreeScope,
 
     /// Hide what the pattern matches from the tree, and from the tree only
     #[arg(long, value_name = "PATTERN", help_heading = "Document")]
@@ -320,32 +334,38 @@ impl ProjectArgs {
             (Some(timestamp), false) => Header::Timestamp(timestamp.clone()),
             (None, false) => Header::default(),
         };
-        RunOptions {
-            format: self.format,
-            ignore: self.ignore.clone(),
-            ignore_files: !self.no_ignore_files,
-            include: self.include.clone(),
-            files,
-            extensions: self.ext.clone(),
-            name_contains: self.name.clone(),
-            content_contains: self.grep.clone(),
-            case_sensitive: self.case_sensitive,
-            max_file_size: self.max_file_size,
-            binary_markers: self.binary_markers,
-            tree: !self.no_tree,
-            tree_ignore: self.tree_ignore.clone(),
-            prune_empty_dirs: self.prune_empty_dirs,
-            relative_paths: !self.absolute,
-            header,
-            max_output: self.max_output,
-            ..RunOptions::new(&self.root)
-        }
+        let mut options = RunOptions::new(&self.root);
+        options.format = self.format;
+        options.ignore = self.ignore.clone();
+        options.ignore_files = !self.no_ignore_files;
+        options.include = self.include.clone();
+        options.files = files;
+        options.extensions = self.ext.clone();
+        options.name_contains = self.name.clone();
+        options.content_contains = self.grep.clone();
+        options.case_sensitive = self.case_sensitive;
+        options.max_file_size = self.max_file_size;
+        options.binary_markers = self.binary_markers;
+        options.tree = !self.no_tree;
+        options.tree_scope = self.tree;
+        options.tree_ignore = self.tree_ignore.clone();
+        options.prune_empty_dirs = self.prune_empty_dirs;
+        options.relative_paths = !self.absolute;
+        options.header = header;
+        options.max_output = self.max_output;
+        options
     }
 }
 
 /// A format by the names the core knows.
 fn parse_format(text: &str) -> Result<Format, String> {
     text.parse::<Format>()
+        .map_err(|unknown| unknown.to_string())
+}
+
+/// What a tree shows, by the names the core knows.
+fn parse_tree_scope(text: &str) -> Result<TreeScope, String> {
+    text.parse::<TreeScope>()
         .map_err(|unknown| unknown.to_string())
 }
 
@@ -552,35 +572,44 @@ mod tests {
             "2M",
         ])
         .run_options(Some(vec![PathBuf::from("b.txt")]));
-        assert_eq!(
-            options,
-            RunOptions {
-                format: Format::Xml,
-                ignore: vec!["*.log".to_string()],
-                ignore_files: false,
-                keep_to_project: false,
-                include: vec!["src/".to_string()],
-                files: Some(vec![PathBuf::from("a.txt"), PathBuf::from("b.txt")]),
-                extensions: vec!["rs".to_string()],
-                name_contains: Some("main".to_string()),
-                content_contains: Some("fn".to_string()),
-                case_sensitive: true,
-                max_file_size: Some(1024),
-                binary_markers: true,
-                tree: false,
-                tree_ignore: vec!["docs/".to_string()],
-                prune_empty_dirs: true,
-                relative_paths: false,
-                header: Header::Timestamp("then".to_string()),
-                max_output: Some(2 << 20),
-                ..RunOptions::new("p")
-            }
-        );
+        assert_eq!(options, {
+            let mut options = RunOptions::new("p");
+            options.format = Format::Xml;
+            options.ignore = vec!["*.log".to_string()];
+            options.ignore_files = false;
+            options.keep_to_project = false;
+            options.include = vec!["src/".to_string()];
+            options.files = Some(vec![PathBuf::from("a.txt"), PathBuf::from("b.txt")]);
+            options.extensions = vec!["rs".to_string()];
+            options.name_contains = Some("main".to_string());
+            options.content_contains = Some("fn".to_string());
+            options.case_sensitive = true;
+            options.max_file_size = Some(1024);
+            options.binary_markers = true;
+            options.tree = false;
+            options.tree_ignore = vec!["docs/".to_string()];
+            options.prune_empty_dirs = true;
+            options.relative_paths = false;
+            options.header = Header::Timestamp("then".to_string());
+            options.max_output = Some(2 << 20);
+            options
+        });
 
         assert_eq!(
             project(&["p", "--no-header"]).run_options(None).header,
             Header::None
         );
+        // What the tree shows: the project, unless the selection is asked for. A
+        // tree cannot be asked for and left out.
+        assert_eq!(
+            project(&["p"]).run_options(None).tree_scope,
+            TreeScope::Project
+        );
+        let selection = project(&["p", "--tree", "selection"]).run_options(None);
+        assert!(selection.tree && selection.tree_scope == TreeScope::Selection);
+        assert!(project(&["p", "--tree=project"]).run_options(None).tree);
+        assert!(parse(&["p", "--tree", "selection", "--no-tree"]).is_err());
+        assert!(parse(&["p", "--tree", "files"]).is_err());
         // A list that names no file is a list.
         assert_eq!(
             project(&["p"]).run_options(Some(Vec::new())).files,

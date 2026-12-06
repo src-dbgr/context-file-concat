@@ -1,8 +1,11 @@
 //! Provides the functionality for recursively scanning directories.
 
+use crate::boundary::Boundary;
 use crate::cancellation::Cancellation;
-use crate::confinement::{Entry, IgnoreFiles, Project};
+use crate::confinement::{Entry, Project};
 use crate::file_detection::is_text_file;
+use crate::ignore_files::{HiddenFromAbove, IgnoreFiles};
+use crate::vcs;
 use crate::{CancellationToken, CoreError, FileItem, IgnoreRules, DEFAULT_MAX_FILE_SIZE};
 use std::collections::{BTreeMap, HashSet};
 use std::io;
@@ -47,6 +50,18 @@ pub struct ScanListing {
     /// the walk: nothing, unless the scan keeps to its project. None of them has
     /// been opened.
     pub special_files: Vec<FileItem>,
+    /// The links that are not among the items because they lead to what a version
+    /// control system keeps for itself (`.git/config` under another name), in the
+    /// order of the walk. No scan lists such a link, as none lists what it leads
+    /// to. What they lead to has not been opened (`is_binary` is `false`, the size
+    /// is that of the link).
+    pub links_into_vcs_metadata: Vec<FileItem>,
+    /// The ignore files of the directories above the project that hid entries of
+    /// it ([`DirectoryScanner::with_ignore_files`]), sorted by path, each with the
+    /// number of entries it hid. Their rules are the ones nobody sees who looks at
+    /// the project: a caller can say where a listing that is smaller than
+    /// expected, or empty, comes from.
+    pub hidden_from_above: Vec<HiddenFromAbove>,
 }
 
 /// What a scan that delivers its items in batches has to say at its end
@@ -62,6 +77,10 @@ pub struct ScanSummary {
     pub links_out_of_project: Vec<FileItem>,
     /// See [`ScanListing::special_files`].
     pub special_files: Vec<FileItem>,
+    /// See [`ScanListing::links_into_vcs_metadata`].
+    pub links_into_vcs_metadata: Vec<FileItem>,
+    /// See [`ScanListing::hidden_from_above`].
+    pub hidden_from_above: Vec<HiddenFromAbove>,
 }
 
 const PROGRESS_UPDATE_THROTTLE: Duration = Duration::from_millis(100);
@@ -74,6 +93,9 @@ const PROGRESS_UPDATE_THROTTLE: Duration = Duration::from_millis(100);
 /// matter: a full scan starts at the project root itself, a lazy load starts at one of
 /// its subdirectories. Keeping the two apart is what makes a lazily loaded level
 /// identical to the same level of a full scan.
+///
+/// The same holds for a scan of named entries ([`ScanRequest::entries`]): it lists
+/// what a full scan lists of them, and visits nothing else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanRequest {
     project_root: PathBuf,
@@ -82,6 +104,41 @@ pub struct ScanRequest {
     max_depth: Option<usize>,
     /// The depth of `start_dir` relative to `project_root`.
     start_depth: usize,
+    /// The only entries that are listed, with what lies below them; `None`: every
+    /// entry below `start_dir`.
+    only: Option<Arc<NamedEntries>>,
+}
+
+/// The entries a scan is limited to ([`ScanRequest::entries`]): paths of the
+/// project, none of them the root.
+#[derive(Debug, PartialEq, Eq)]
+struct NamedEntries {
+    named: HashSet<PathBuf>,
+    /// The directories on the way from the project root to a named entry: walked,
+    /// and listed only if they are named themselves or lie below a named entry.
+    leading: HashSet<PathBuf>,
+}
+
+impl NamedEntries {
+    /// `true` if the entry at `path`, `depth` levels below the project root, is
+    /// one of the named entries or lies below one.
+    fn cover(&self, path: &Path, depth: usize) -> bool {
+        path.ancestors()
+            .take(depth)
+            .any(|at_or_above| self.named.contains(at_or_above))
+    }
+
+    /// `true` for the entries the walk has to visit: the named ones, what lies
+    /// below them, and the directories that lead to them.
+    fn is_on_route(&self, path: &Path, depth: usize) -> bool {
+        self.leading.contains(path) || self.cover(path, depth)
+    }
+
+    /// `true` for the entries of the walk that are listed. `path` is on the route.
+    fn lists(&self, path: &Path, depth: usize) -> bool {
+        // All but the few that are on the route only because they lead somewhere.
+        !self.leading.contains(path) || self.cover(path, depth)
+    }
 }
 
 impl ScanRequest {
@@ -93,7 +150,56 @@ impl ScanRequest {
             project_root,
             max_depth,
             start_depth: 0,
+            only: None,
         }
+    }
+
+    /// A scan of the entries `paths` name, files or directories of the project at
+    /// `project_root`: it lists each of them that a scan of the whole project
+    /// lists, and for a directory everything such a scan lists below it. Nothing
+    /// else is listed, and nothing else is visited but the directories that lead
+    /// to the named entries (they are walked, as the rules of a project are those
+    /// of its directories from the root down, and not listed).
+    ///
+    /// The items are those of the full scan, by construction: an entry the full
+    /// scan does not list is not listed here either, be it named or below a named
+    /// directory. That is so for an entry an ignore file or a pattern hides, for
+    /// one in a directory that is hidden, for what a version control system keeps
+    /// for itself, for what lies behind a link to a directory, and for what is not
+    /// there. A caller learns that from the listing: the entry is not in it.
+    ///
+    /// This is for a caller that knows which part of a large project it wants: the
+    /// cost is that of the named directories and of the way to them, not that of
+    /// the project.
+    ///
+    /// A path is relative to the project root, or absolute. It has to be one of the
+    /// project by the rule of [`directory_level`](Self::directory_level), or the
+    /// request is refused. A path that names the project root itself asks for all
+    /// of it: the request is then that of [`project`](Self::project).
+    pub fn entries<P: Into<PathBuf>>(
+        project_root: impl Into<PathBuf>,
+        paths: impl IntoIterator<Item = P>,
+    ) -> Result<Self, CoreError> {
+        let project_root = project_root.into();
+        let mut named = HashSet::new();
+        let mut leading = HashSet::new();
+        for path in paths {
+            let (path, depth) = path_below(&project_root, &project_root.join(path.into()))?;
+            if depth == 0 {
+                return Ok(Self::project(project_root, None));
+            }
+            leading.extend(
+                path.ancestors()
+                    .skip(1)
+                    .take(depth - 1)
+                    .map(Path::to_path_buf),
+            );
+            named.insert(path);
+        }
+        Ok(Self {
+            only: Some(Arc::new(NamedEntries { named, leading })),
+            ..Self::project(project_root, None)
+        })
     }
 
     /// A scan of the direct children of `directory`, which must lie inside
@@ -117,6 +223,7 @@ impl ScanRequest {
             start_dir,
             max_depth: Some(1),
             start_depth,
+            only: None,
         })
     }
 
@@ -141,9 +248,14 @@ impl ScanRequest {
     }
 
     /// `true` for the entries the walk has to visit: the directories leading from the
-    /// project root to the start directory, and everything below the start directory.
-    fn is_on_route(&self, path: &Path) -> bool {
-        path.starts_with(&self.start_dir) || self.start_dir.starts_with(path)
+    /// project root to the start directory, and everything below the start directory;
+    /// of that, for a scan of named entries, what leads to them, they themselves and
+    /// what lies below them. `depth` is the depth of the entry below the project root.
+    fn is_on_route(&self, path: &Path, depth: usize) -> bool {
+        match &self.only {
+            None => path.starts_with(&self.start_dir) || self.start_dir.starts_with(path),
+            Some(only) => only.is_on_route(path, depth),
+        }
     }
 }
 
@@ -200,6 +312,21 @@ pub(crate) fn linked_directory_above(project_root: &Path, path: &Path) -> Option
 }
 
 /// Scans a directory for files and subdirectories, respecting ignore patterns.
+///
+/// # What no scan lists
+///
+/// The entries a version control system keeps its own data under (`.git`, be it a
+/// directory or the file of a worktree or a submodule, `.hg`, `.svn`, `.jj`, at
+/// any depth) and what lies below them are not listed, and neither is a symbolic
+/// link that leads to one of them (`notes.txt -> .git/config`: the same content
+/// under another name; [`ScanListing::links_into_vcs_metadata`] names it). They are not part of a
+/// project but its history, and they can hold what must not leave the machine
+/// (`.git/config` names the remotes, with the credentials somebody wrote into
+/// their addresses). This is no ignore rule and cannot be switched off: it holds
+/// with [`with_ignore_files(false)`](Self::with_ignore_files) as well, and a
+/// pattern that takes such an entry back (`!.git`) does not bring it into the
+/// listing. The directory a scan is asked to scan is not looked at this way: a
+/// scan of `.git` itself lists what is in it.
 #[derive(Debug, Clone)]
 pub struct DirectoryScanner {
     ignore_patterns: HashSet<String>,
@@ -207,6 +334,9 @@ pub struct DirectoryScanner {
     respect_ignore_files: bool,
     /// Whether the scan keeps to its project (see [`crate::confinement`]).
     keep_to_project: bool,
+    /// Where a scan that keeps to its project may read the ignore files of the
+    /// directories above the project.
+    parent_ignore_files_within: Option<Boundary>,
     /// Files larger than this many bytes are not listed.
     max_file_size: u64,
     /// The minimum time between two progress reports.
@@ -470,10 +600,18 @@ struct WalkSettings<'a> {
     /// Entries up to and including this depth (the start directory of the scan and
     /// the directories leading to it) are walked but neither counted nor reported.
     start_depth: usize,
+    /// The only entries that are counted and reported, with what lies below them
+    /// (what leads to them is walked); `None`: all of them.
+    only: Option<Arc<NamedEntries>>,
     /// Files larger than this many bytes are counted as skipped and not reported.
     max_file_size: u64,
     /// The project the scan keeps to; `None` if it lists whatever is there.
     project: Option<Project>,
+    /// The project directory of a scan that does not keep to its project, to tell
+    /// which of its links lead into the metadata of a version control system (a
+    /// scan that keeps to its project is told by `project`). `None`: no link is
+    /// looked at.
+    links_judged_below: Option<&'a Path>,
     cancellation: Cancellation<'a>,
     /// The minimum time between two progress reports.
     progress_throttle: Duration,
@@ -642,6 +780,8 @@ where
     F: FnMut(ScanProgress),
 {
     let mut left_out = LeftOut::default();
+    // The project directory as the file system resolves it, once a link asks.
+    let mut resolved_root: Option<PathBuf> = None;
     let mut files_scanned = 0;
     let mut last_update = Instant::now();
 
@@ -665,6 +805,14 @@ where
         // incrementing the counter. This prevents inflating the scanned count with
         // directories that are not part of the result.
         if entry.depth() <= settings.start_depth {
+            continue;
+        }
+        // Neither are the directories that only lead to a named entry.
+        if settings
+            .only
+            .as_ref()
+            .is_some_and(|only| !only.lists(entry.path(), entry.depth()))
+        {
             continue;
         }
 
@@ -725,6 +873,22 @@ where
                     left_out.special_files.push(item);
                     continue;
                 }
+                Entry::LinkIntoVcsMetadata => {
+                    left_out.links_into_vcs_metadata.push(item);
+                    continue;
+                }
+            }
+        } else if let Some(root) = settings
+            .links_judged_below
+            .filter(|_| metadata.file_type().is_symlink())
+        {
+            // A link to what no scan lists is not listed either, by any scan. (Few
+            // entries are links: the others are not looked at for this.)
+            let resolved_root = resolved_root
+                .get_or_insert_with(|| root.canonicalize().unwrap_or_else(|_| root.into()));
+            if vcs::link_leads_into_metadata(&item.path, resolved_root) {
+                left_out.links_into_vcs_metadata.push(item);
+                continue;
             }
         }
 
@@ -744,6 +908,8 @@ struct LeftOut {
     links_out_of_project: Vec<FileItem>,
     /// What is neither a file nor a directory, where the scan keeps to its project.
     special_files: Vec<FileItem>,
+    /// Links to metadata of a version control system.
+    links_into_vcs_metadata: Vec<FileItem>,
 }
 
 impl DirectoryScanner {
@@ -754,6 +920,7 @@ impl DirectoryScanner {
             ignore_patterns,
             respect_ignore_files: true,
             keep_to_project: false,
+            parent_ignore_files_within: None,
             max_file_size: DEFAULT_MAX_FILE_SIZE,
             progress_throttle: PROGRESS_UPDATE_THROTTLE,
             batch_limits: BATCH_LIMITS,
@@ -762,9 +929,23 @@ impl DirectoryScanner {
 
     /// Whether the scan respects ignore files: the `.gitignore` and `.ignore` files
     /// of the project, `.git/info/exclude` and the global gitignore of the user.
-    /// `true` by default. With `false` only the patterns the scanner was created
-    /// with hide anything: the scan lists what is on disk, the content of `.git`
-    /// and of build directories included.
+    /// `true` by default.
+    ///
+    /// The ignore files of a project are those git reads for it. Where the project
+    /// is a directory below the root of a Git repository (the nearest directory
+    /// above it that has a `.git` entry), these are also the `.gitignore` and
+    /// `.ignore` files of the directories above it up to that root, and the
+    /// `.git/info/exclude` of the repository: `.env` in the `.gitignore` of a
+    /// repository hides `backend/.env` in a scan of `backend` as well. No file
+    /// above the repository is a rule of the project, and a project in no
+    /// repository has no rules above it. The files above decide about the entries
+    /// of the project, not about the project itself: the directory a scan is asked
+    /// for is scanned, also where the repository ignores it.
+    ///
+    /// With `false` only the patterns the scanner was created with hide anything:
+    /// the scan lists what is on disk, the content of build directories included.
+    /// What a version control system keeps for itself (`.git`) is not listed
+    /// either way: see [`DirectoryScanner`].
     pub fn with_ignore_files(mut self, respect: bool) -> Self {
         self.respect_ignore_files = respect;
         self
@@ -793,13 +974,45 @@ impl DirectoryScanner {
     ///   it ([`ScanListing::special_files`]).
     /// - Of the ignore files only the `.gitignore` and `.ignore` files inside the
     ///   project are read, and none of them through a link that leads out of it.
-    ///   The global gitignore of the user and `.git/info/exclude` are not.
+    ///   The global gitignore of the user and `.git/info/exclude` are not, and
+    ///   neither are the ignore files of the directories above the project, unless
+    ///   the caller says where the scan may read them
+    ///   ([`with_parent_ignore_files_within`](Self::with_parent_ignore_files_within)).
+    ///
+    /// - A project root that lies in such metadata, is such a directory or leads
+    ///   into one is not scanned: the scan fails with [`CoreError::VcsMetadata`].
+    ///   (Any other scan lists what is in a `.git` it is asked for.)
     ///
     /// This is for a caller that reads a project on behalf of somebody who must not
     /// read anything else. It says what is so when the scan passes an entry: it is
     /// no protection against a project that is changed while it is read.
     pub fn with_keep_to_project(mut self, keep: bool) -> Self {
         self.keep_to_project = keep;
+        self
+    }
+
+    /// Where a scan that keeps to its project
+    /// ([`with_keep_to_project`](Self::with_keep_to_project)) may read the ignore
+    /// files of the directories above the project: inside the directories of
+    /// `readable`, and nowhere else. Not set, such a scan reads no ignore file
+    /// above its project. A scan that does not keep to its project reads them as
+    /// git does and is not told anything by this.
+    ///
+    /// This is for a caller that serves a set of directories and scans projects
+    /// inside them: a project below the root of its repository is then listed as
+    /// git sees it, as far as the repository lies inside what is served. The
+    /// `.gitignore` and `.ignore` files of the directories above the project are
+    /// read, going up, as long as the directory lies inside `readable` and up to
+    /// the root of the repository (a directory with a `.git` entry); each of them
+    /// only if it is a regular file inside `readable`, or a link to one.
+    ///
+    /// Nothing outside `readable` is looked at, not even to learn whether a
+    /// repository begins there: what a scan lists must not depend on what lies out
+    /// there. So where the root of the repository is not inside `readable`, the
+    /// files of every directory between the project and the edge of `readable`
+    /// decide; those above the edge do not, whatever git would make of them.
+    pub fn with_parent_ignore_files_within(mut self, readable: Boundary) -> Self {
+        self.parent_ignore_files_within = Some(readable);
         self
     }
 
@@ -843,6 +1056,8 @@ impl DirectoryScanner {
             too_large: summary.too_large,
             links_out_of_project: summary.links_out_of_project,
             special_files: summary.special_files,
+            links_into_vcs_metadata: summary.links_into_vcs_metadata,
+            hidden_from_above: summary.hidden_from_above,
         })
     }
 
@@ -891,6 +1106,13 @@ impl DirectoryScanner {
         F: FnMut(ScanProgress),
         B: Fn(Vec<FileItem>) + Sync,
     {
+        // A scan that keeps to its project lists nothing a version control system
+        // keeps for itself: not as an entry, and not as the project.
+        if self.keep_to_project && vcs::lies_in_vcs_metadata(request.project_root()) {
+            return Err(CoreError::VcsMetadata {
+                path: request.project_root().to_path_buf(),
+            });
+        }
         let mut walker_builder = ignore::WalkBuilder::new(request.project_root());
 
         let rules = Arc::new(IgnoreRules::new(
@@ -901,18 +1123,30 @@ impl DirectoryScanner {
         let project = self
             .keep_to_project
             .then(|| Project::at(request.project_root()));
-        // The walk reads the ignore files itself, wherever they are and whatever
-        // they are. A scan that keeps to its project reads them here instead, the
-        // ones it may read ([`IgnoreFiles`]), and applies them in the filter below.
+        // The walk reads the ignore files of the project itself, wherever they are
+        // and whatever they are; those above the project are read here. A scan
+        // that keeps to its project reads all of them here, the ones it may read.
+        // Either way they are applied in the filter below ([`IgnoreFiles`]).
         let read_by_the_walk = self.respect_ignore_files && project.is_none();
-        let ignore_files = project
-            .clone()
-            .filter(|_| self.respect_ignore_files)
-            .map(|project| IgnoreFiles::of(request.project_root(), project));
+        let ignore_files = match (&project, self.respect_ignore_files) {
+            (_, false) => None,
+            (None, true) => IgnoreFiles::above_the_walk(request.project_root()),
+            (Some(project), true) => Some(IgnoreFiles::of_project(
+                request.project_root(),
+                project.clone(),
+                self.parent_ignore_files_within.as_ref(),
+            )),
+        }
+        .map(Arc::new);
+        // The filter of the walk takes one of its own; this one tells afterwards
+        // what the files above the project have hidden.
+        let ignore_files_of_the_scan = ignore_files.clone();
 
         walker_builder
             .max_depth(request.max_depth_from_project_root())
             .hidden(false)
+            // The files above the project are read here: the walk would not stop
+            // at the repository ([`IgnoreFiles`]).
             .parents(false)
             .ignore(read_by_the_walk)
             .git_global(read_by_the_walk)
@@ -927,7 +1161,9 @@ impl DirectoryScanner {
         let walk_rules = Arc::clone(&rules);
         let settings = WalkSettings {
             start_depth: request.start_depth,
+            only: request.only.clone(),
             max_file_size: self.max_file_size,
+            links_judged_below: project.is_none().then_some(request.project_root()),
             project,
             cancellation: Cancellation::requested_by(cancel),
             progress_throttle: self.progress_throttle,
@@ -939,7 +1175,7 @@ impl DirectoryScanner {
         walker_builder.filter_entry(move |entry| {
             // Stay on the route to the start directory. Entries beside it are not
             // part of this scan, so they must not activate a pattern either.
-            if !route.is_on_route(entry.path()) {
+            if !route.is_on_route(entry.path(), entry.depth()) {
                 return false;
             }
             let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
@@ -951,7 +1187,12 @@ impl DirectoryScanner {
             {
                 return false;
             }
-            !walk_rules.ignores_entry(entry.path(), is_dir)
+            if walk_rules.ignores_entry(entry.path(), is_dir) {
+                return false;
+            }
+            // Last, so that a pattern that names such an entry is reported as
+            // active, as it was before the scan knew the names itself.
+            !vcs::is_metadata(entry.file_name())
         });
 
         let walker = walker_builder.build();
@@ -962,6 +1203,10 @@ impl DirectoryScanner {
             too_large: left_out.too_large,
             links_out_of_project: left_out.links_out_of_project,
             special_files: left_out.special_files,
+            links_into_vcs_metadata: left_out.links_into_vcs_metadata,
+            hidden_from_above: ignore_files_of_the_scan
+                .map(|files| files.hidden_from_above())
+                .unwrap_or_default(),
         })
     }
 }
@@ -1006,8 +1251,10 @@ mod tests {
     {
         let settings = WalkSettings {
             start_depth,
+            only: None,
             max_file_size,
             project: None,
+            links_judged_below: None,
             cancellation: Cancellation::requested_by(&cancel),
             progress_throttle,
             batch_limits: BATCH_LIMITS,
@@ -2237,8 +2484,10 @@ mod tests {
     fn walk_settings(cancel: &CancellationToken, batch_limits: BatchLimits) -> WalkSettings<'_> {
         WalkSettings {
             start_depth: 0,
+            only: None,
             max_file_size: DEFAULT_MAX_FILE_SIZE,
             project: None,
+            links_judged_below: None,
             cancellation: Cancellation::requested_by(cancel),
             progress_throttle: PROGRESS_UPDATE_THROTTLE,
             batch_limits,
@@ -2743,6 +2992,451 @@ mod tests {
         assert_eq!(
             nowhere.named_entry(&link.join("inside")),
             Entry::LinkOutOfProject
+        );
+    }
+
+    // =========================================================================
+    // SECTION: What a version control system keeps for itself
+    // =========================================================================
+
+    /// The paths of the items of a scan of `root` by `scanner`, below the root,
+    /// with `/`, sorted.
+    fn listed_names(scanner: &DirectoryScanner, root: &Path) -> Vec<String> {
+        let listing = scanner
+            .scan(
+                &ScanRequest::project(root, None),
+                &CancellationToken::new(),
+                |_| {},
+            )
+            .unwrap();
+        let mut names: Vec<String> = listing
+            .items
+            .iter()
+            .map(|item| {
+                let relative = item.path.strip_prefix(root).unwrap();
+                relative.to_string_lossy().replace('\\', "/")
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn write_file(root: &Path, file: &str, content: &str) {
+        let path = root.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    /// A repository as `git init` leaves it, with a worktree-like directory (whose
+    /// `.git` is a file) and the directories of other version control systems.
+    fn project_with_vcs_metadata() -> (TempDir, PathBuf) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path().join("project");
+        for (file, content) in [
+            (
+                ".git/config",
+                "[remote \"origin\"]\n\turl = https://user:token@example.com/x.git\n",
+            ),
+            (".git/HEAD", "ref: refs/heads/main\n"),
+            (".git/hooks/pre-commit.sample", "#!/bin/sh\n"),
+            (".git/info/exclude", "# nothing\n"),
+            (".gitignore", "*.log\n"),
+            (".gitattributes", "* text=auto\n"),
+            (".github/workflows/ci.yml", "on: push\n"),
+            ("src/main.rs", "fn main() {}\n"),
+            ("vendor/module/.git", "gitdir: ../../.git/modules/module\n"),
+            ("vendor/module/lib.rs", "// lib\n"),
+            (
+                "legacy/.hg/hgrc",
+                "[paths]\ndefault = https://user:token@example.com/hg\n",
+            ),
+            ("legacy/.svn/wc.db", "db\n"),
+            ("legacy/.jj/repo/store/git/config", "[core]\n"),
+            ("legacy/code.py", "pass\n"),
+        ] {
+            write_file(&root, file, content);
+        }
+        (temp_dir, root)
+    }
+
+    const PROJECT_WITHOUT_ITS_VCS_METADATA: [&str; 12] = [
+        ".gitattributes",
+        ".github",
+        ".github/workflows",
+        ".github/workflows/ci.yml",
+        ".gitignore",
+        "legacy",
+        "legacy/code.py",
+        "src",
+        "src/main.rs",
+        "vendor",
+        "vendor/module",
+        "vendor/module/lib.rs",
+    ];
+
+    /// `.git` (a directory, or the file of a worktree or a submodule), `.hg`,
+    /// `.svn` and `.jj` are not listed, at any depth, and nothing below them:
+    /// whether the ignore files are read or not, and whoever reads them.
+    #[test]
+    fn what_a_version_control_system_keeps_for_itself_is_never_listed() {
+        let (_temp_dir, root) = project_with_vcs_metadata();
+        let scanner = || DirectoryScanner::new(HashSet::new());
+        for scanner in [
+            scanner(),
+            scanner().with_ignore_files(false),
+            scanner().with_keep_to_project(true),
+            scanner()
+                .with_keep_to_project(true)
+                .with_ignore_files(false),
+        ] {
+            assert_eq!(
+                listed_names(&scanner, &root),
+                PROJECT_WITHOUT_ITS_VCS_METADATA,
+                "{scanner:?}"
+            );
+        }
+    }
+
+    /// It is no ignore rule: a pattern cannot take such an entry back. A pattern
+    /// that names one is reported as active, as before the scan knew the names.
+    #[test]
+    fn no_pattern_brings_vcs_metadata_into_a_listing() {
+        let (_temp_dir, root) = project_with_vcs_metadata();
+        let patterns = |patterns: &[&str]| -> HashSet<String> {
+            patterns.iter().map(|pattern| pattern.to_string()).collect()
+        };
+        for taking_back in [
+            patterns(&["!.git"]),
+            patterns(&["!.git", "!.git/**", "!.hg", "!.svn", "!.jj"]),
+        ] {
+            for ignore_files in [true, false] {
+                let scanner =
+                    DirectoryScanner::new(taking_back.clone()).with_ignore_files(ignore_files);
+                assert_eq!(
+                    listed_names(&scanner, &root),
+                    PROJECT_WITHOUT_ITS_VCS_METADATA
+                );
+            }
+        }
+
+        let listing = DirectoryScanner::new(patterns(&[".git", "*.nothing"]))
+            .scan(
+                &ScanRequest::project(&root, None),
+                &CancellationToken::new(),
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(listing.active_ignore_patterns, patterns(&[".git"]));
+    }
+
+    /// The directory a scan is asked for is the project, whatever it is called:
+    /// the names decide about the entries of a scan, not about its root.
+    #[test]
+    fn a_scan_of_vcs_metadata_itself_lists_it() {
+        let (_temp_dir, root) = project_with_vcs_metadata();
+        assert_eq!(
+            listed_names(&DirectoryScanner::new(HashSet::new()), &root.join(".git")),
+            [
+                "HEAD",
+                "config",
+                "hooks",
+                "hooks/pre-commit.sample",
+                "info",
+                "info/exclude"
+            ]
+        );
+    }
+
+    /// A level that is loaded on its own (as the application does when a directory
+    /// is expanded) is the level of the full scan.
+    #[test]
+    fn a_directory_level_has_no_vcs_metadata_either() {
+        let (_temp_dir, root) = project_with_vcs_metadata();
+        let level = |directory: &str| {
+            let listing = DirectoryScanner::new(HashSet::new())
+                .scan(
+                    &ScanRequest::directory_level(&root, root.join(directory)).unwrap(),
+                    &CancellationToken::new(),
+                    |_| {},
+                )
+                .unwrap();
+            let mut names: Vec<String> = listing
+                .items
+                .iter()
+                .map(|item| {
+                    item.path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(level("legacy"), ["code.py"]);
+        assert_eq!(level("vendor/module"), ["lib.rs"]);
+        // What is not listed has no levels.
+        assert_eq!(level(".git"), [] as [&str; 0]);
+        assert_eq!(level(".git/hooks"), [] as [&str; 0]);
+    }
+
+    // =========================================================================
+    // SECTION: A scan of named entries
+    // =========================================================================
+
+    /// A project with everything a scan decides about: ignore files at several
+    /// levels, a custom pattern, a file beyond the size limit, metadata of a
+    /// version control system and, where there are links, a linked directory.
+    fn project_for_named_scans() -> (TempDir, PathBuf) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path().join("project");
+        for (file, content) in [
+            (".gitignore", "target/\n*.log\n"),
+            (".git/config", "[core]\n"),
+            ("README.md", "# readme\n"),
+            ("build.log", "log\n"),
+            ("src/main.rs", "fn main() {}\n"),
+            ("src/lib.rs", "pub fn lib() {}\n"),
+            ("src/.gitignore", "generated/\n!keep.log\n"),
+            ("src/keep.log", "kept\n"),
+            ("src/trace.log", "hidden\n"),
+            ("src/core/a.rs", "// a\n"),
+            ("src/core/deep/b.rs", "// b\n"),
+            (
+                "src/core/deep/big.txt",
+                "0123456789ABCDEF0123456789ABCDEF\n",
+            ),
+            ("src/core/notes.custom", "custom\n"),
+            ("src/generated/code.rs", "// generated\n"),
+            ("target/debug/out.bin", "bin\n"),
+            ("docs/guide.md", "# guide\n"),
+            ("docs/api/index.md", "# api\n"),
+            ("empty/.keep-out.log", "hidden\n"),
+        ] {
+            write_file(&root, file, content);
+        }
+        fs::create_dir_all(root.join("hollow")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("docs", root.join("linked-docs")).unwrap();
+        (temp_dir, root)
+    }
+
+    fn scanner_for_named_scans() -> DirectoryScanner {
+        DirectoryScanner::new(HashSet::from(["*.custom".to_string()])).with_max_file_size(25)
+    }
+
+    /// Everything an item says, to compare items by.
+    type Listed = (PathBuf, bool, bool, u64, usize, Option<PathBuf>);
+
+    /// What a scan by `request` lists and leaves out, by path, sorted.
+    fn outcome(scanner: &DirectoryScanner, request: &ScanRequest) -> (Vec<Listed>, Vec<PathBuf>) {
+        let listing = scanner
+            .scan(request, &CancellationToken::new(), |_| {})
+            .unwrap();
+        let mut items: Vec<Listed> = listing
+            .items
+            .into_iter()
+            .map(|item| {
+                (
+                    item.path,
+                    item.is_directory,
+                    item.is_binary,
+                    item.size,
+                    item.depth,
+                    item.parent,
+                )
+            })
+            .collect();
+        items.sort();
+        let mut too_large: Vec<PathBuf> = listing
+            .too_large
+            .into_iter()
+            .map(|item| item.path)
+            .collect();
+        too_large.sort();
+        (items, too_large)
+    }
+
+    /// A scan of named entries lists what the scan of the project lists of them
+    /// and below them, item for item, whatever is named: files, directories, what
+    /// is hidden, what is not there, entries inside one another.
+    #[test]
+    fn a_scan_of_named_entries_is_that_part_of_the_scan_of_the_project() {
+        let (_temp_dir, root) = project_for_named_scans();
+        let selections: &[&[&str]] = &[
+            &["src"],
+            &["src/main.rs"],
+            &["src/core", "docs/guide.md"],
+            &["src/core/deep/b.rs", "src/core/deep/big.txt", "README.md"],
+            &["src", "src/core", "src/core/a.rs"],
+            &["src/core/deep", "src"],
+            &["docs", "hollow", "empty"],
+            // What a scan does not list: hidden by an ignore file, in a hidden
+            // directory, hidden by a pattern, of a version control system, not
+            // there, and what lies behind a link to a directory.
+            &["target", "build.log", "src/trace.log", "src/keep.log"],
+            &[
+                "target/debug/out.bin",
+                "src/generated",
+                "src/generated/code.rs",
+            ],
+            &[
+                "src/core/notes.custom",
+                ".git",
+                ".git/config",
+                "missing",
+                "missing/x",
+            ],
+            &["linked-docs", "linked-docs/guide.md"],
+            &[],
+        ];
+        for keep_to_project in [false, true] {
+            let scanner = scanner_for_named_scans().with_keep_to_project(keep_to_project);
+            let (all, all_too_large) = outcome(&scanner, &ScanRequest::project(&root, None));
+            for selection in selections {
+                let named: Vec<PathBuf> = selection.iter().map(|name| root.join(name)).collect();
+                let is_named = |path: &Path| named.iter().any(|named| path.starts_with(named));
+                let expected: Vec<Listed> = all
+                    .iter()
+                    .filter(|item| is_named(&item.0))
+                    .cloned()
+                    .collect();
+                let expected_too_large: Vec<PathBuf> = all_too_large
+                    .iter()
+                    .filter(|path| is_named(path))
+                    .cloned()
+                    .collect();
+
+                // Relative to the root or absolute: a path of the project.
+                let request = ScanRequest::entries(&root, selection.iter().copied()).unwrap();
+                assert_eq!(request, ScanRequest::entries(&root, &named).unwrap());
+                let (items, too_large) = outcome(&scanner, &request);
+                assert_eq!(items, expected, "{selection:?}");
+                assert_eq!(too_large, expected_too_large, "{selection:?}");
+            }
+        }
+
+        // And it has listed something of each kind.
+        let (items, too_large) = outcome(
+            &scanner_for_named_scans(),
+            &ScanRequest::entries(&root, ["src", "docs/guide.md", "target"]).unwrap(),
+        );
+        let names: Vec<String> = items
+            .iter()
+            .map(|item| {
+                let below = item.0.strip_prefix(&root).unwrap();
+                below.to_string_lossy().replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "docs/guide.md",
+                "src",
+                "src/.gitignore",
+                "src/core",
+                "src/core/a.rs",
+                "src/core/deep",
+                "src/core/deep/b.rs",
+                "src/keep.log",
+                "src/lib.rs",
+                "src/main.rs",
+            ]
+        );
+        assert_eq!(too_large, [root.join("src/core/deep/big.txt")]);
+        let depth_of = |name: &str| {
+            let item = items.iter().find(|item| item.0 == root.join(name));
+            item.unwrap().4
+        };
+        assert_eq!((depth_of("src"), depth_of("src/core/deep/b.rs")), (1, 4));
+    }
+
+    /// The patterns that are reported as active are those that decided about an
+    /// entry of the scan: what lies beside the named entries activates none.
+    #[test]
+    fn a_scan_of_named_entries_activates_the_patterns_of_its_entries_only() {
+        let (_temp_dir, root) = project_for_named_scans();
+        let scanner =
+            DirectoryScanner::new(HashSet::from(["*.custom".to_string(), "*.md".to_string()]));
+        let active = |names: &[&str]| {
+            scanner
+                .scan(
+                    &ScanRequest::entries(&root, names.iter().copied()).unwrap(),
+                    &CancellationToken::new(),
+                    |_| {},
+                )
+                .unwrap()
+                .active_ignore_patterns
+        };
+        assert_eq!(active(&["src"]), HashSet::from(["*.custom".to_string()]));
+        assert_eq!(active(&["docs"]), HashSet::from(["*.md".to_string()]));
+        assert_eq!(active(&["src/main.rs"]), HashSet::new());
+    }
+
+    /// Only what is named is visited, and the way to it: a directory beside it is
+    /// not read. (It cannot be: reading it fails.)
+    #[cfg(unix)]
+    #[test]
+    fn a_scan_of_named_entries_visits_nothing_beside_them() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_temp_dir, root) = project_for_named_scans();
+        let visited = Mutex::new(Vec::new());
+        let scanner = DirectoryScanner::new_with_throttle(HashSet::new(), Duration::ZERO);
+        let listing = scanner
+            .scan(
+                &ScanRequest::entries(&root, ["src/core/deep"]).unwrap(),
+                &CancellationToken::new(),
+                |progress| visited.lock().unwrap().push(progress.files_scanned),
+            )
+            .unwrap();
+        // The named directory and its two files: what leads to it is not counted.
+        assert_eq!(listing.items.len() + listing.too_large.len(), 3);
+        assert_eq!(visited.lock().unwrap().last(), Some(&3));
+
+        // A directory that cannot be read is no obstacle beside the way.
+        let locked = root.join("docs");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let listing = scanner.scan(
+            &ScanRequest::entries(&root, ["src/main.rs"]).unwrap(),
+            &CancellationToken::new(),
+            |_| {},
+        );
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(listing.unwrap().items.len(), 1);
+    }
+
+    /// A named entry is a path of the project, or the request is refused; the root
+    /// itself is all of the project.
+    #[test]
+    fn a_scan_of_named_entries_takes_paths_of_the_project() {
+        let root = Path::new("/project");
+        for outside in ["../elsewhere", "src/../../elsewhere", "src/.."] {
+            assert!(
+                matches!(
+                    ScanRequest::entries(root, [outside]),
+                    Err(CoreError::OutsideProject { .. })
+                ),
+                "{outside}"
+            );
+        }
+        assert!(matches!(
+            ScanRequest::entries(root, [root.join("src/../../etc")]),
+            Err(CoreError::OutsideProject { .. })
+        ));
+        assert!(matches!(
+            ScanRequest::entries(root, ["/elsewhere/file"]),
+            Err(CoreError::PathStrip { .. })
+        ));
+        assert_eq!(
+            ScanRequest::entries(root, [root.to_path_buf(), root.join("src")]).unwrap(),
+            ScanRequest::project(root, None)
+        );
+        // `.` and doubled separators name no other entry.
+        assert_eq!(
+            ScanRequest::entries(root, [root.join("./src//main.rs")]).unwrap(),
+            ScanRequest::entries(root, [root.join("src/main.rs")]).unwrap()
         );
     }
 }

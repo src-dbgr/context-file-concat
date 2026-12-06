@@ -54,6 +54,14 @@ use std::str::FromStr;
 /// - The tree is a fenced code block below the heading `## Directory tree`, fenced by
 ///   the same rule.
 ///
+/// # The tree
+///
+/// The tree is the same text in every format: the name of the project, then one
+/// line per entry. A name is on one line whatever it holds: a control character in
+/// it (a file name may hold a line end, or an escape sequence) is shown escaped, the
+/// way Rust writes it in a string (`new\nline.txt`, `\u{1b}`), and so are the
+/// two characters Unicode has for the end of a line.
+///
 /// # Xml
 ///
 /// A well-formed XML 1.0 document in UTF-8:

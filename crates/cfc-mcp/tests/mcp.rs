@@ -8,7 +8,7 @@
 //! options.
 
 use cfc_core::token_counter::count_tokens;
-use cfc_core::{CancellationToken, Concat, Format, Header};
+use cfc_core::{CancellationToken, Concat, Format, Header, TreeScope};
 use cfc_interface::json::{ConcatOutput, PlanOutput, TokensOutput};
 use serde_json::{json, Value};
 use std::fs;
@@ -750,6 +750,295 @@ fn every_served_directory_is_served() {
         .failed("outside_project");
 }
 
+/// A project below the root of its repository is seen as git sees it: the ignore
+/// files of the directories above it decide, as far as the server serves them.
+/// Above what it serves the server reads nothing, and so tells nothing.
+#[test]
+fn the_ignore_files_above_a_project_are_read_inside_the_served_directories() {
+    let fixture = Fixture::new();
+    let repo = fixture.served().join("repo");
+    let backend = repo.join("backend");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(&backend).unwrap();
+    fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(repo.join(".gitignore"), ".env\n*.pem\n").unwrap();
+    fs::write(backend.join(".env"), "TOKEN=hunter2\n").unwrap();
+    fs::write(backend.join("server.pem"), "a key\n").unwrap();
+    fs::write(backend.join("app.rs"), "fn app() {}\n").unwrap();
+
+    // The repository is served: its rules hide what they hide for git.
+    let mut client = fixture.client();
+    for root in [json!("repo/backend"), json!(backend)] {
+        let result = client.call("concat", json!({"root": root}));
+        let (texts, summary) = result.succeeded();
+        assert_eq!(embedded(summary), ["app.rs"]);
+        assert!(!texts[0].contains("hunter2") && !texts[0].contains(".env"));
+    }
+    let result = client.call("plan", json!({"root": "repo"}));
+    assert_eq!(
+        embedded(result.succeeded().1),
+        [".gitignore", "backend/app.rs"]
+    );
+    // Switched off with the other ignore files, and a file that is named is taken.
+    let result = client.call(
+        "plan",
+        json!({"root": "repo/backend", "use_ignore_files": false}),
+    );
+    assert_eq!(
+        embedded(result.succeeded().1),
+        [".env", "app.rs", "server.pem"]
+    );
+    let result = client.call("plan", json!({"root": "repo/backend", "files": [".env"]}));
+    assert_eq!(embedded(result.succeeded().1), [".env"]);
+    client.close();
+
+    // An ignore file above the project that hides all of it is named: nothing in
+    // the project tells why the answer is empty.
+    fs::write(repo.join(".gitignore"), "*\n").unwrap();
+    let mut client = fixture.client();
+    for tool in ["plan", "concat"] {
+        let result = client.call(tool, json!({"root": "repo/backend"}));
+        let (_, summary) = result.succeeded();
+        assert_eq!(summary["files"], json!([]));
+        assert_eq!(summary["warnings"][0]["kind"], "ignored_from_above");
+        assert_eq!(
+            summary["warnings"][0]["path"],
+            json!(repo.join(".gitignore"))
+        );
+        let result = client.call(tool, json!({"root": "repo/backend", "files": ["app.rs"]}));
+        assert_eq!(result.succeeded().1["warnings"], json!([]));
+    }
+    client.close();
+    fs::write(repo.join(".gitignore"), ".env\n*.pem\n").unwrap();
+
+    // Only the project is served: what lies above it is not read, whatever it
+    // says and whether it is there.
+    let mut client = Client::start(&[&backend]);
+    let listed = |client: &mut Client| {
+        let result = client.call("plan", json!({}));
+        let files: Vec<String> = embedded(result.succeeded().1)
+            .into_iter()
+            .map(String::from)
+            .collect();
+        files
+    };
+    let unruled = listed(&mut client);
+    assert_eq!(unruled, [".env", "app.rs", "server.pem"]);
+    fs::write(repo.join(".gitignore"), "app.rs\n").unwrap();
+    assert_eq!(listed(&mut client), unruled);
+    fs::remove_file(repo.join(".gitignore")).unwrap();
+    fs::remove_dir_all(repo.join(".git")).unwrap();
+    assert_eq!(listed(&mut client), unruled);
+}
+
+/// What git keeps for itself is not read on the word of a model: a call that
+/// names it gets the rest of its document, and is told what was left aside.
+/// Every other file that is named is embedded.
+#[test]
+fn named_vcs_metadata_is_reported_and_not_read() {
+    let fixture = Fixture::new();
+    let project = fixture.project();
+    fs::create_dir_all(project.join(".git/hooks")).unwrap();
+    fs::create_dir_all(project.join("vendor")).unwrap();
+    fs::write(
+        project.join(".git/config"),
+        "url = https://user:hunter2@example.com/x.git\n",
+    )
+    .unwrap();
+    fs::write(project.join(".git/hooks/pre-push"), "# hunter2\n").unwrap();
+    fs::write(project.join("vendor/.git"), "gitdir: /elsewhere/hunter2\n").unwrap();
+    fs::write(project.join(".env"), "TOKEN=in-the-env\n").unwrap();
+    fs::write(project.join(".gitignore"), "target/\n.env\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(".git/config", project.join("alias.txt")).unwrap();
+    let mut client = fixture.client();
+
+    let named = json!([
+        ".git/config",
+        ".GIT/config",
+        ".git",
+        ".git/hooks",
+        "vendor/.git",
+        project.join(".git/config"),
+        "src/main.rs",
+        ".env",
+    ]);
+    let arguments = [
+        json!({"root": "project", "files": named}),
+        json!({"root": "project", "files": named, "use_ignore_files": false}),
+        json!({"root": "project", "files": named, "content_contains": "hunter2"}),
+        json!({"root": "project", "files": named, "tree_scope": "selection"}),
+    ];
+    for tool in ["plan", "concat"] {
+        for arguments in &arguments {
+            let result = client.call(tool, arguments.clone());
+            let (_, summary) = result.succeeded();
+            assert!(!result.0.to_string().contains("hunter2"), "{arguments}");
+            let left_aside = files_where(summary, |file| {
+                file["skipped"]["reason"] == "vcs_metadata"
+                    && file["in_document"] == false
+                    && file["size"].is_null()
+            });
+            assert_eq!(
+                left_aside,
+                [
+                    ".GIT/config",
+                    ".git",
+                    ".git/config",
+                    ".git/hooks",
+                    "vendor/.git"
+                ],
+                "{arguments}"
+            );
+            if arguments.get("content_contains").is_none() {
+                assert_eq!(
+                    files_where(summary, |file| file["in_document"] == true),
+                    [".env", "src/main.rs"],
+                    "{arguments}"
+                );
+            }
+        }
+    }
+    // A link to it is another name for it, named or found.
+    #[cfg(unix)]
+    for arguments in [
+        json!({"root": "project"}),
+        json!({"root": "project", "files": ["alias.txt"]}),
+        json!({"root": "project", "content_contains": "hunter2"}),
+    ] {
+        let result = client.call("concat", arguments.clone());
+        let (_, summary) = result.succeeded();
+        assert!(!result.0.to_string().contains("hunter2"), "{arguments}");
+        if arguments.get("content_contains").is_none() {
+            assert_eq!(
+                files_where(summary, |file| file["skipped"]["reason"] == "vcs_metadata"),
+                ["alias.txt"],
+                "{arguments}"
+            );
+        }
+    }
+    let ended = client.close();
+    assert!(ended.status.success(), "{}", ended.stderr);
+}
+
+/// The root of a call is no way around it: a directory in what git keeps for
+/// itself is no project of this server, under any name, there or not, and the
+/// server does not start on one.
+#[test]
+fn a_root_in_vcs_metadata_is_refused() {
+    let fixture = Fixture::new();
+    let project = fixture.project();
+    fs::create_dir_all(project.join(".git/info")).unwrap();
+    fs::write(project.join(".git/config"), "token = SECRET_TOKEN\n").unwrap();
+    fs::write(project.join(".git/info/exclude"), "# SECRET_TOKEN\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(".git", project.join("gdir")).unwrap();
+    let mut client = fixture.client();
+
+    let mut roots = vec![
+        json!("project/.git"),
+        json!("project/.GIT"),
+        json!("project/.git/info"),
+        json!("project/.git/missing"),
+        json!(project.join(".git")),
+    ];
+    if cfg!(unix) {
+        roots.extend([
+            json!("project/gdir"),
+            json!("project/gdir/info"),
+            json!("project/gdir/missing"),
+        ]);
+    }
+    for root in &roots {
+        for (tool, more) in [
+            ("plan", json!({})),
+            ("concat", json!({"files": ["config"]})),
+            ("concat", json!({"use_ignore_files": false, "tree": false})),
+            ("plan", json!({"content_contains": "SECRET_TOKEN"})),
+            ("plan", json!({"content_contains": "nothing like this"})),
+        ] {
+            let mut arguments = more.clone();
+            arguments["root"] = root.clone();
+            let result = client.call(tool, arguments.clone());
+            let (error, hint) = result.failed("vcs_metadata");
+            assert!(
+                !result.0.to_string().contains("SECRET_TOKEN"),
+                "{arguments}"
+            );
+            assert!(error["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Inside version control metadata: "));
+            assert!(hint.unwrap().contains(".git"), "{arguments}");
+        }
+    }
+    // What is not there and not in there is what it was: a failure to read it.
+    client
+        .call("plan", json!({"root": "project/missing"}))
+        .failed("io");
+    assert!(client.call("plan", json!({"root": "project"})).0["isError"] == false);
+    client.close();
+
+    // A server on such a directory would serve nothing.
+    for root in [project.join(".git"), project.join(".git/info")] {
+        let output = Command::new(env!("CARGO_BIN_EXE_cfc-mcp"))
+            .arg("--root")
+            .arg(&root)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.starts_with("cfc-mcp: cannot serve the root ")
+                && stderr.contains("version control"),
+            "{stderr}"
+        );
+    }
+}
+
+/// The tree of a document is that of the project unless a call asks for the tree
+/// of its selection: the facade draws both.
+#[test]
+fn the_tree_shows_the_selection_on_request() {
+    let fixture = Fixture::new();
+    let mut client = fixture.client();
+    let facade = || facade(&fixture.project()).only_files(["src/main.rs"]);
+    let call = |client: &mut Client, more: Value| {
+        let mut arguments = json!({"root": "project", "files": ["src/main.rs"]});
+        for (name, value) in more.as_object().unwrap() {
+            arguments[name] = value.clone();
+        }
+        let result = client.call("concat", arguments);
+        result.succeeded().0[0].to_string()
+    };
+
+    let of_the_selection = facade().tree_scope(TreeScope::Selection).run().unwrap();
+    assert_eq!(
+        call(&mut client, json!({"tree_scope": "selection"})),
+        of_the_selection.document
+    );
+    assert!(!of_the_selection.document.contains("notes.txt"));
+    let of_the_project = facade().run().unwrap().document;
+    assert!(of_the_project.contains("notes.txt"));
+    assert_eq!(call(&mut client, json!({})), of_the_project);
+    assert_eq!(
+        call(&mut client, json!({"tree_scope": "project"})),
+        of_the_project
+    );
+    assert_eq!(
+        call(
+            &mut client,
+            json!({"tree_scope": "selection", "tree": false})
+        ),
+        facade().tree(false).run().unwrap().document
+    );
+    client
+        .call("concat", json!({"tree_scope": "files"}))
+        .failed("usage");
+}
+
 /// The files a call names are files of its project: no path leads out of it.
 #[test]
 fn a_named_file_outside_the_project_is_refused() {
@@ -773,9 +1062,27 @@ fn a_named_file_outside_the_project_is_refused() {
             assert!(!result.0.to_string().contains("not for the agent"));
         }
     }
-    // A directory is no file.
-    let result = client.call("concat", json!({"root": "project", "files": ["src"]}));
-    result.failed("not_a_file");
+    // A directory of the project is one of its paths: it stands for the files
+    // below it. One the scan does not list is reported, and stands for none.
+    for tool in ["plan", "concat"] {
+        let result = client.call(
+            tool,
+            json!({"root": "project", "files": ["src", "docs/guide.md", "target"]}),
+        );
+        let (_, summary) = result.succeeded();
+        assert_eq!(
+            files_where(summary, |file| file["in_document"] == true),
+            ["docs/guide.md", "src/lib.rs", "src/main.rs"]
+        );
+        assert_eq!(
+            files_where(summary, |file| file["skipped"]["reason"] == "ignored"),
+            ["target"]
+        );
+    }
+    // A directory outside the project is outside like a file.
+    client
+        .call("plan", json!({"root": "project", "files": [".."]}))
+        .failed("outside_project");
 }
 
 /// Links are where a project could reach beyond itself. None of them does: a root

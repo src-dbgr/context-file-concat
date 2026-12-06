@@ -59,7 +59,21 @@ pub enum CoreError {
         path: PathBuf,
     },
 
-    /// A path that was to be a file is a directory.
+    /// A directory that was to be scanned by a run that keeps to its project lies
+    /// in what a version control system keeps for itself (`.git`, `.hg`, `.svn`,
+    /// `.jj`), or is such a directory: by its names, or by where it leads
+    /// ([`lies_in_vcs_metadata`](crate::lies_in_vcs_metadata)). Such a run reads
+    /// nothing in there, so there is no project to scan. The answer is the same
+    /// whether the directory exists or not.
+    #[error("Inside version control metadata: {}", .path.display())]
+    VcsMetadata {
+        /// The path that was refused.
+        path: PathBuf,
+    },
+
+    /// A path that was to be a file of a project is neither a file nor a
+    /// directory: a FIFO, a socket, a device (for a run that keeps to its project,
+    /// which opens no such thing).
     #[error("Not a file: {}", .path.display())]
     NotAFile {
         /// The path that was refused.

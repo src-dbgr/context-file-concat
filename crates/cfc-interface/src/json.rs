@@ -69,7 +69,7 @@ impl<'a> ConcatOutput<'a> {
             tokens: tokens.map(Tokens::new),
             counts: ConcatCounts::of(report),
             files: file_entries(&report.root, &report.files),
-            warnings: Vec::new(),
+            warnings: Warning::of_report(report),
             document: None,
         }
     }
@@ -80,9 +80,10 @@ impl<'a> ConcatOutput<'a> {
         self
     }
 
-    /// What the run did that its caller may not expect.
+    /// What else the run did that its caller may not expect, beside what its
+    /// report says ([`Warning::of_report`]).
     pub fn with_warnings(mut self, warnings: Vec<Warning>) -> Self {
-        self.warnings = warnings;
+        self.warnings.extend(warnings);
         self
     }
 
@@ -134,6 +135,8 @@ pub struct PlanOutput {
     pub counts: PlanCounts,
     /// Every file that passes the filters, sorted by path.
     pub files: Vec<FileEntry>,
+    /// What the caller may want to know and did not ask for. Empty if nothing.
+    pub warnings: Vec<Warning>,
 }
 
 impl PlanOutput {
@@ -150,6 +153,7 @@ impl PlanOutput {
             total_bytes: plan.selected_bytes(),
             counts: PlanCounts::of(plan),
             files: file_entries(plan.root(), files),
+            warnings: Warning::of_plan(plan),
         }
     }
 }
@@ -253,7 +257,7 @@ pub struct FileEntry {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Skipped {
     /// `binary`, `too_large`, `unreadable`, `directory`, `link_out_of_project`,
-    /// `special_file`; more may follow.
+    /// `special_file`, `ignored`, `vcs_metadata`; more may follow.
     pub reason: &'static str,
     /// The size of the file in bytes, for `too_large`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -267,7 +271,8 @@ pub struct Skipped {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Warning {
-    /// What it is about, for a program: `output_in_project`; more may follow.
+    /// What it is about, for a program: `output_in_project`,
+    /// `ignored_from_above`; more may follow.
     pub kind: &'static str,
     /// The same for a person.
     pub message: String,
@@ -277,6 +282,35 @@ pub struct Warning {
 }
 
 impl Warning {
+    /// What the plan of a run has to warn about.
+    pub fn of_plan(plan: &ConcatPlan<'_>) -> Vec<Self> {
+        Self::hidden_by_ignore_files_above(plan.hidden_by_ignore_files_above())
+    }
+
+    /// What the report of a run has to warn about.
+    pub fn of_report(report: &Report) -> Vec<Self> {
+        Self::hidden_by_ignore_files_above(&report.hidden_by_ignore_files_above)
+    }
+
+    /// One warning per ignore file above the project, for a run that has nothing
+    /// to embed because these files hide every entry of the project
+    /// ([`ConcatPlan::hidden_by_ignore_files_above`]).
+    fn hidden_by_ignore_files_above(ignore_files: &[std::path::PathBuf]) -> Vec<Self> {
+        ignore_files
+            .iter()
+            .map(|ignore_file| Self {
+                kind: "ignored_from_above",
+                message: format!(
+                    "Every entry of the project is hidden by an ignore file above it, which \
+                     git applies to a directory of its repository: {}. Without the ignore \
+                     files the entries are listed.",
+                    ignore_file.display()
+                ),
+                path: exact_path(ignore_file),
+            })
+            .collect()
+    }
+
     /// The file the document is written to is a file of the project, and was left
     /// out of the run for it.
     pub fn output_in_project(output: &Path) -> Self {

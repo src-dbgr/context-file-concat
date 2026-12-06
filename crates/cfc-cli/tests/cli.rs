@@ -7,7 +7,7 @@
 //! of the core returns for the same options.
 
 use cfc_core::token_counter::count_tokens;
-use cfc_core::{CancellationToken, Concat, Format, Header};
+use cfc_core::{CancellationToken, Concat, Format, Header, TreeScope};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
@@ -337,6 +337,286 @@ fn the_options_select_and_shape_as_the_facade_does() {
 }
 
 // --- concat: the JSON -------------------------------------------------------
+
+/// A repository as git sees it: nothing of `.git`, and for a directory below the
+/// root of the repository the ignore files of the directories above it.
+#[test]
+fn a_repository_is_scanned_the_way_git_sees_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let backend = repo.join("backend");
+    fs::create_dir_all(repo.join(".git/info")).unwrap();
+    fs::create_dir_all(&backend).unwrap();
+    fs::write(
+        repo.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://user:hunter2@example.com/x.git\n",
+    )
+    .unwrap();
+    fs::write(repo.join(".git/info/exclude"), "local.txt\n").unwrap();
+    fs::write(repo.join(".gitignore"), ".env\n*.pem\n").unwrap();
+    fs::write(backend.join(".env"), "TOKEN=hunter2\n").unwrap();
+    fs::write(backend.join("server.pem"), "a key\n").unwrap();
+    fs::write(backend.join("local.txt"), "mine\n").unwrap();
+    fs::write(backend.join("app.rs"), "fn app() {}\n").unwrap();
+
+    for arguments in [
+        &["--json", "--include-document"][..],
+        &["--json", "--include-document", "--no-ignore-files"],
+    ] {
+        let result = cfc(at(&repo, arguments)).succeeded().json();
+        let document = result["document"].as_str().unwrap();
+        assert!(!document.contains(".git\n") && !document.contains("origin"));
+        assert!(embedded(&repo, &result)
+            .iter()
+            .all(|file| !file.starts_with(".git/")));
+    }
+
+    let of_the_repository = cfc(at(&repo, &["--json"])).succeeded().json();
+    assert_eq!(
+        embedded(&repo, &of_the_repository),
+        [".gitignore", "backend/app.rs"]
+    );
+    let of_the_directory = cfc(at(&backend, &["--json", "--include-document"]))
+        .succeeded()
+        .json();
+    assert_eq!(embedded(&backend, &of_the_directory), ["app.rs"]);
+    assert!(!of_the_directory["document"]
+        .as_str()
+        .unwrap()
+        .contains("hunter2"));
+    // Without the ignore files, and for a file that is named.
+    let all = cfc(at(&backend, &["--json", "--no-ignore-files"]))
+        .succeeded()
+        .json();
+    assert_eq!(
+        embedded(&backend, &all),
+        [".env", "app.rs", "local.txt", "server.pem"]
+    );
+    let named = cfc(at(&backend, &["--json", "--file", ".env"]))
+        .succeeded()
+        .json();
+    assert_eq!(embedded(&backend, &named), [".env"]);
+}
+
+/// A directory below a repository whose ignore file hides everything gives an
+/// empty document, as git has it, and the run says which file did that: on
+/// standard error, in `warnings`, and as an event.
+#[test]
+fn an_ignore_file_above_the_project_that_hides_everything_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    // As the temporary directory is spelled, which is not how the file system
+    // resolves it on every system (`/var` on macOS, a short name on Windows): the
+    // file is named the way the project was.
+    let home = dir.path().join("home");
+    let notes = home.join("dev/notes");
+    fs::create_dir_all(&notes).unwrap();
+    fs::create_dir_all(home.join(".git")).unwrap();
+    fs::write(home.join(".gitignore"), "*\n").unwrap();
+    fs::write(notes.join("a.md"), "# a\n").unwrap();
+    let ignore_file = home.join(".gitignore");
+    let expected = json!([{
+        "kind": "ignored_from_above",
+        "message": format!(
+            "Every entry of the project is hidden by an ignore file above it, which git \
+             applies to a directory of its repository: {}. Without the ignore files the \
+             entries are listed.",
+            ignore_file.display()
+        ),
+        "path": ignore_file,
+    }]);
+
+    for command in ["plan", "concat"] {
+        let arguments = |more: &[&str]| {
+            let mut arguments = vec![command.into()];
+            arguments.extend(at(&notes, more));
+            arguments
+        };
+        let result = cfc(arguments(&["--json"])).succeeded().json();
+        assert_eq!(result["warnings"], expected, "{command}");
+        assert_eq!(result["files"], json!([]));
+
+        let run = cfc(arguments(&[]));
+        run.succeeded();
+        let warning = format!("cfc: {}\n", expected[0]["message"].as_str().unwrap());
+        assert!(run.stderr.contains(&warning), "{}", run.stderr);
+        let quiet = cfc(arguments(&["-q"]));
+        assert_eq!(quiet.succeeded().stderr, "");
+
+        let followed = cfc(arguments(&["--json", "--progress"]));
+        let warnings: Vec<Value> = events_of(&followed.stderr)
+            .into_iter()
+            .filter(|event| event["event"] == "warning")
+            .collect();
+        assert_eq!(warnings.len(), 1, "{}", followed.stderr);
+        assert_eq!(warnings[0]["kind"], "ignored_from_above");
+
+        // Nothing to warn about without the ignore files, or for a file by name.
+        for more in [
+            &["--json", "--no-ignore-files"][..],
+            &["--json", "--file", "a.md"],
+        ] {
+            let result = cfc(arguments(more)).succeeded().json();
+            assert_eq!(result["warnings"], json!([]), "{more:?}");
+            assert_eq!(embedded(&notes, &result), ["a.md"]);
+        }
+    }
+}
+
+/// Whoever runs `cfc` names what they want: a file of `.git` that is named is
+/// embedded. (The MCP server, whose caller is a program, does not read it.)
+#[test]
+fn a_named_file_of_the_git_directory_is_embedded() {
+    let (_dir, root) = project();
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::write(root.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+
+    let result = cfc(at(
+        &root,
+        &["--json", "--include-document", "--file", ".git/config"],
+    ))
+    .succeeded()
+    .json();
+    assert_eq!(embedded(&root, &result), [".git/config"]);
+    assert!(result["document"]
+        .as_str()
+        .unwrap()
+        .contains("bare = false"));
+    assert_eq!(result["counts"], json!({"embedded": 1, "skipped": 0}));
+    // Not named, it is no part of the project.
+    let result = cfc(at(&root, &["--json"])).succeeded().json();
+    assert!(!embedded(&root, &result).contains(&".git/config".to_string()));
+
+    // Nor under another name: a link to it that the scan finds is left out, and
+    // the result says so. Named, the link is read like the file.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(".git/config", root.join("alias.txt")).unwrap();
+        let result = cfc(at(&root, &["--json", "--include-document"]))
+            .succeeded()
+            .json();
+        let document = result["document"].as_str().unwrap();
+        assert!(!document.contains("bare = false") && !document.contains("alias.txt"));
+        assert_eq!(
+            files_where(&root, &result, |file| {
+                file["skipped"]["reason"] == "vcs_metadata" && file["in_document"] == false
+            }),
+            ["alias.txt"]
+        );
+        let named = cfc(at(
+            &root,
+            &["--json", "--include-document", "--file", "alias.txt"],
+        ))
+        .succeeded()
+        .json();
+        assert_eq!(embedded(&root, &named), ["alias.txt"]);
+        assert!(named["document"].as_str().unwrap().contains("bare = false"));
+    }
+}
+
+/// `--tree selection` is the tree of the facade for the selection: the files of
+/// the document and what leads to them. Without it the tree is that of the project.
+#[test]
+fn the_tree_shows_the_selection_on_request() {
+    let (_dir, root) = project();
+    let selected = ["--file", "src/main.rs", "--file", "docs"];
+    let facade = || facade(&root).only_files(["src/main.rs", "docs"]);
+
+    let run = cfc(at(
+        &root,
+        &[&selected[..], &["--tree", "selection"]].concat(),
+    ));
+    let expected = facade().tree_scope(TreeScope::Selection).run().unwrap();
+    assert_eq!(run.succeeded().stdout(), expected.document);
+    assert!(run.stdout().contains("└── 📄 main.rs\n"));
+    assert!(!run.stdout().contains("notes.txt") && !run.stdout().contains("lib.rs"));
+
+    for project_tree in [&[][..], &["--tree", "project"], &["--tree=project"]] {
+        let run = cfc(at(&root, &[&selected[..], project_tree].concat()));
+        assert_eq!(run.succeeded().stdout(), facade().run().unwrap().document);
+        assert!(run.stdout().contains("📄 notes.txt\n"));
+    }
+
+    // A plan estimates the document of its run.
+    let mut arguments = vec!["plan".into()];
+    arguments.extend(at(
+        &root,
+        &[&selected[..], &["--tree", "selection", "--json"]].concat(),
+    ));
+    let plan = cfc(arguments).succeeded().json();
+    let estimate = plan["estimated_bytes"].as_u64().unwrap();
+    assert!(estimate >= expected.report.bytes && estimate < expected.report.bytes + 200);
+
+    let run = cfc(at(&root, &["--tree", "selection", "--no-tree"]));
+    assert_eq!(run.code, Some(2));
+    let run = cfc(at(&root, &["--tree", "files", "--json"]));
+    run.json_error(2, "usage");
+}
+
+/// `--file` and `--files-from` take directories: each stands for the files the
+/// scan lists below it. One the scan does not list is reported, and the run goes
+/// on.
+#[test]
+fn a_directory_is_named_like_a_file_and_stands_for_the_files_below_it() {
+    let (_dir, root) = project();
+    let expected = facade(&root)
+        .only_files(["src", "docs/guide.md", "target"])
+        .run()
+        .unwrap();
+
+    let run = cfc(at(
+        &root,
+        &[
+            "--file",
+            "src",
+            "--file",
+            "docs/guide.md",
+            "--file",
+            "target",
+        ],
+    ));
+    assert_eq!(run.succeeded().stdout(), expected.document);
+
+    let listed = cfc_with_input(
+        at(&root, &["--files-from", "-", "--json"]),
+        b"src/\ndocs/guide.md\ntarget\n",
+    );
+    let result = listed.succeeded().json();
+    assert_eq!(
+        embedded(&root, &result),
+        ["docs/guide.md", "src/lib.rs", "src/main.rs"]
+    );
+    assert_eq!(
+        files_where(&root, &result, |file| file["skipped"]["reason"]
+            == "ignored"),
+        ["target"]
+    );
+    let ignored = result["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["relative_path"] == "target")
+        .unwrap();
+    assert_eq!(
+        ignored,
+        &json!({
+            "path": root.join("target"),
+            "relative_path": "target",
+            "display_path": ignored["display_path"],
+            "size": null,
+            "in_document": false,
+            "skipped": {"reason": "ignored"},
+        })
+    );
+    assert_eq!(result["counts"], json!({"embedded": 3, "skipped": 1}));
+
+    // A plan says the same, and tells a person why nothing came of the directory.
+    let mut arguments = vec!["plan".into()];
+    arguments.extend(at(&root, &["--file", "src", "--file", "target"]));
+    let plan = cfc(arguments);
+    assert_eq!(plan.succeeded().stdout().lines().count(), 2);
+    assert!(plan.stderr.contains("target"), "{}", plan.stderr);
+    assert!(plan.stderr.contains("ignored"), "{}", plan.stderr);
+}
 
 #[test]
 fn the_json_of_concat() {
@@ -731,10 +1011,12 @@ fn what_the_arguments_name_and_cannot_be_ends_with_2() {
     ));
     cfc(arguments).json_error(2, "outside_project");
 
-    // A directory is no file.
+    // A directory is none of these: it stands for the files below it.
     let run = cfc(at(&root, &["--file", "src", "--json"]));
-    let error = run.json_error(2, "not_a_file");
-    assert_eq!(Path::new(error["path"].as_str().unwrap()), root.join("src"));
+    assert_eq!(
+        embedded(&root, &run.succeeded().json()),
+        ["src/lib.rs", "src/main.rs"]
+    );
 
     // For a person: one line on standard error, nothing on standard output.
     let run = cfc(at(&root, &["--file", "../other.txt"]));

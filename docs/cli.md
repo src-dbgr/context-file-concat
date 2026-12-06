@@ -34,6 +34,10 @@ cfc version                       the version, and with --json what this cfc can
 
 Scans `ROOT` the way git sees it (`.gitignore`, `.ignore`, `.git/info/exclude` and the global gitignore are respected), selects every text file that passes the filters and writes the document: a header, the directory tree of the project, and the files in the order of their paths.
 
+"The way git sees it" holds for a `ROOT` below the root of its repository as well: git applies the ignore files of every directory from the root of a repository down, so the `.gitignore` and `.ignore` files of the directories above `ROOT`, and the `.git/info/exclude` of the repository, decide about the files of `ROOT` too. With `.env` and `*.pem` in `repo/.gitignore`, `cfc repo/backend` leaves `repo/backend/.env` out, as `cfc repo` does. The repository is the nearest directory above `ROOT` that has a `.git` entry (a directory, or the file of a worktree or a submodule); no ignore file above it is read, and a `ROOT` in no repository has no rules above it. These files decide about what lies in `ROOT`, not about `ROOT`: `cfc node_modules/some-package` scans the directory you name, also where the repository ignores it. `--no-ignore-files` switches them off with the others. Where the files above `ROOT` hide every entry of it, so that there is nothing to embed (a home directory that keeps its dotfiles in git, with `*` in its `.gitignore`, does that to every project below it), the run says which file it was: a line on standard error, and `ignored_from_above` in the `warnings` of the JSON.
+
+What a version control system keeps for itself is no part of a project and is never listed, not in the tree and not among the files: `.git` (the directory, or the file a worktree or a submodule has in its place), `.hg`, `.svn` and `.jj`, at any depth. That is no ignore rule: it holds with `--no-ignore-files` as well, and no pattern takes such an entry back. (`.git/config` names the remotes of a repository, with the credentials somebody wrote into their addresses.) A symbolic link that leads into such a directory (`notes.txt -> .git/config`) is the same content under another name: a scan does not list it either, and the result says so (`skipped.reason`: `vcs_metadata`). A file in there that is wanted all the same is named, by its own name or by that of a link to it: `--file .git/config`.
+
 ```sh
 cfc path/to/project > project.txt                 # plain text, to standard output
 cfc path/to/project -o project.md -f markdown     # Markdown, into a file
@@ -56,10 +60,10 @@ What it is made of (shared with `cfc plan`, so that a plan is the plan of exactl
 | ------------------------ | -------------------------------------------------------------------------------------------------------------- |
 | `-f, --format FORMAT`    | `plain` (default; the layout of the desktop application), `markdown` or `xml`                                   |
 | `--ignore PATTERN`       | ignore what the pattern matches (gitignore syntax), on top of the ignore files: not embedded, not in the tree   |
-| `--no-ignore-files`      | do not respect `.gitignore` and `.ignore` files                                                                 |
-| `--include PATTERN`      | embed only files the patterns match (gitignore syntax, read as "take"); the tree still shows the project        |
-| `--file PATH`            | embed only this file, a path of the project relative to `ROOT` (or absolute, below it); taken as named even if the scan does not list it |
-| `--files-from FILE`      | embed only the files `FILE` names, one path per line (`-`: standard input); with `-0`, `--null` the paths end with a NUL byte instead. Adds to `--file` |
+| `--no-ignore-files`      | do not respect `.gitignore` and `.ignore` files: build directories and the like are listed (`.git` is not, see above) |
+| `--include PATTERN`      | embed only files the patterns match (gitignore syntax, read as "take"); the tree still shows the project (unless `--tree selection`) |
+| `--file PATH`            | embed only this file, or the files below this directory: a path of the project relative to `ROOT` (or absolute, below it). A file is taken as named even if the scan does not list it; a directory stands for the files the scan lists below it ([below](#naming-files-and-directories)) |
+| `--files-from FILE`      | embed only the files and directories `FILE` names, one path per line (`-`: standard input); with `-0`, `--null` the paths end with a NUL byte instead. Adds to `--file` |
 | `--ext EXTENSION`        | embed only files with this extension (`rs` or `.rs`)                                                            |
 | `--name TEXT`            | embed only files whose name contains the text                                                                   |
 | `--grep TEXT`            | embed only files whose content contains the text                                                                |
@@ -67,6 +71,7 @@ What it is made of (shared with `cfc plan`, so that a plan is the plan of exactl
 | `--max-file-size SIZE`   | leave out files larger than this (default: 20 MiB)                                                              |
 | `--binary-markers`       | give binary files a block with a marker instead of leaving them out                                             |
 | `--no-tree`              | no directory tree                                                                                               |
+| `--tree SCOPE`           | what the directory tree shows: `project` (default; every entry of the project, whatever is selected) or `selection` (the files of the document and the directories that lead to them) |
 | `--tree-ignore PATTERN`  | hide what the pattern matches from the tree, and from the tree only                                             |
 | `--prune-empty-dirs`     | leave directories without files out of the tree                                                                 |
 | `--absolute`             | head the files by their full paths instead of paths that begin with the name of the project                    |
@@ -79,7 +84,40 @@ What it is made of (shared with `cfc plan`, so that a plan is the plan of exactl
 
 A list of `--files-from` is for a selection that does not fit on a command line. A line is a path as `--file` takes it and is taken as it is, blanks included; a line end may be `\n` or `\r\n`, empty lines are passed over. With `--null` only a NUL byte ends a path, so a name may hold a line end. The `relative_path` of the JSON is such a path. A list that names no file selects no file (which is not the same as no list).
 
-A pattern that is not a valid glob, a `--file` outside the project or behind a directory that is a symbolic link, and a `--file` that names a directory are refused before a file is read (exit code 2).
+A pattern that is not a valid glob and a `--file` outside the project or behind a directory that is a symbolic link are refused before a file is read (exit code 2).
+
+#### Naming files and directories
+
+`--file` and `--files-from` take files and directories, in any mix; `cfc version --json` names the ability (`directories_in_files`). The other filters (`--ext`, `--name`, `--grep`, `--include`, `--max-file-size`) apply to what they select.
+
+- **A file** is meant: it is embedded even if the scan does not list it (an ignore file or a pattern hides it, it is larger than `--max-file-size`, it is not there), with a marker in the document where there is no content.
+- **A directory** stands for the files the scan lists below it, at any depth: `cfc . --file src` embeds what `cfc .` embeds of `src`. The ignore files and patterns apply in it as everywhere (whoever names `src` does not mean `src/target`), and what is too large or binary below it is left out and reported as ever. A trailing separator is allowed (`src/`); `.` is the whole project.
+- **A directory the scan does not list** stands for no file: one that an ignore file or a pattern hides (`--file node_modules`), one inside such a directory, and `.git`. It is not walked because it was named (a hidden directory usually holds what nobody wants in a document), and the run does not fail for it either: it is in `files` with `in_document`: `false` and `skipped.reason`: `ignored`, and `cfc plan` says `left out (ignored)`. To embed what lies in it, name its files, run `cfc` on the directory itself (`cfc node_modules/some-package`), or switch off what hides it (`--no-ignore-files`).
+- A path that is not there is taken for a file that is not there (`unreadable`), whatever it was meant to be. A symbolic link to a directory is not followed, named or not (`directory`).
+
+#### The directory tree
+
+By default the tree shows the project: every entry the scan lists, whatever the filters select. It tells a reader of the document what else there is, and it is as large as the project, also when one file is embedded. `--tree selection` (`cfc version --json`: `tree_selection`) makes it a table of contents instead: the files the document has a block for and the directories that lead to them, and nothing else, whatever narrowed the selection down (`--file`, `--include`, `--ext`, `--name`, `--grep`).
+
+```text
+$ cfc . --file src/app/view/list.rs --tree selection --no-header
+# DIRECTORY TREE
+=====================
+project/
+└── 📁 src
+    └── 📁 app
+        └── 📁 view
+            └── 📄 list.rs
+=====================
+```
+
+`--tree-ignore` hides from either tree; `--prune-empty-dirs` has nothing to prune in the tree of a selection; `--no-tree` leaves the tree out and cannot be combined with `--tree`.
+
+An entry is one line of the tree, in every format, whatever its name holds: a control character in a name (a file name may hold a line feed, or an escape sequence for a terminal) is shown escaped (`new\nline.txt`, `\r`, `\t`, `\u{1b}`), and so are the Unicode line and paragraph separators. The tree is for a reader; the name of a file as it is comes from `files[].path` and `relative_path` of the JSON. (The path that heads the block of a file is another matter: Markdown shows a line break in it as a space, XML as a character reference, and the plain format, which escapes nothing, as it is.)
+
+#### What a run of named files costs
+
+A run that is given its files by name (`--file`, `--files-from`) and does not show the project (`--no-tree` or `--tree selection`) does not walk the project. It walks the named directories and the directories that lead to what is named, and nothing else: one file of the Linux kernel (97,000 files) takes 14 ms instead of 1.2 s, a list of 2,400 of its files 0.3 s. What such a run embeds and reports is what it would after a scan of everything, by construction: the ignore files of every directory on the way are read, and a named entry is listed exactly if the scan of the project lists it. Only the tree of the project needs the project: with `--file` and the default tree the whole of `ROOT` is scanned, as before.
 
 The document is streamed: it is written while it is generated and never held in memory as a whole, also with `--tokens` (the tokens are counted while the document passes; the count is exactly the one of `cfc tokens` for the finished file). Only `--include-document` builds it in memory, as the JSON has to carry it.
 
@@ -134,7 +172,7 @@ Standard error has one audience at a time: a person (lines that begin with `cfc:
 | ---- | ---------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
 | 0    | success (also `--help` and `--version`)                                                              | -                                                   |
 | 1    | the run failed: something could not be read or written, a text to count is not UTF-8                 | `io`, `write`, `invalid_utf8`, `internal`           |
-| 2    | the arguments are invalid, or name what cannot be: a pattern that is no glob, a `--file` that is not a file of the project | `usage`, `invalid_pattern`, `outside_project`, `not_a_file` |
+| 2    | the arguments are invalid, or name what cannot be: a pattern that is no glob, a `--file` that is not a path of the project | `usage`, `invalid_pattern`, `outside_project`, `not_a_file`, `vcs_metadata` |
 | 3    | the document would be larger than `--max-output`                                                     | `output_too_large`                                  |
 | 130  | interrupted (Ctrl-C) or told to end (SIGTERM, SIGHUP)                                                | `cancelled`                                         |
 | 141  | whoever read standard output closed it before the output was complete (`cfc . \| head`)              | - (nobody is there to read it)                      |
@@ -222,12 +260,15 @@ A file:
 | `directory`  | -                                      | the entry is a symbolic link to a directory: a scan lists such a link and does not follow it, so it has no content. No block and no marker in the document (`in_document`: `false`) |
 | `link_out_of_project` | -                             | the entry is a symbolic link that leads out of the project, and the run keeps to its project. `cfc` does not report it: it reads a link to a file wherever it leads. The MCP server does (see [docs/mcp.md](./mcp.md#what-the-server-reads-the-security-model)). Nothing behind the link was read; no block and no marker (`in_document`: `false`) |
 | `special_file` | -                                    | the entry is neither a file nor a directory (a FIFO, a socket, a device, or a link to one), and the run keeps to its project. Reported by the MCP server, not by `cfc`. It was not opened; no block and no marker (`in_document`: `false`) |
+| `vcs_metadata` | -                                    | the entry is a symbolic link that leads into what a version control system keeps for itself (`.git`, `.hg`, `.svn`, `.jj`), which no scan lists: the scan found the link and left it out (`cfc` embeds it only if `--file` names it). The MCP server, which keeps to its project, reports the same for an entry in there, or a link to one, that a call *names*: it does not read it (see [docs/mcp.md](./mcp.md#what-the-server-reads-the-security-model)), and `size` is `null` then. Nothing was opened; no block and no marker (`in_document`: `false`) |
+| `ignored`    | -                                      | the entry is a directory that was named with `--file` or `--files-from` and that the scan does not list: an ignore file or a pattern hides it or a directory above it, or it is `.git`. It stands for no file ([Naming files and directories](#naming-files-and-directories)). `size` is `null`; no block and no marker (`in_document`: `false`) |
 
-A warning is `{ "kind": ..., "message": ..., "path": ... }`: `kind` for a program, `message` for a person, `path` the file it is about or `null`. The one kind so far:
+A warning is `{ "kind": ..., "message": ..., "path": ... }`: `kind` for a program, `message` for a person, `path` the file it is about or `null`. Without `--json` a warning is a line on standard error (`-q` leaves it out), with `--progress` an event. The kinds so far:
 
 | `kind`              | When                                                                                                         |
 | ------------------- | ------------------------------------------------------------------------------------------------------------ |
 | `output_in_project` | the file of `-o` is a file of the project and was left out of the document (`path`: the file, as it was named) |
+| `ignored_from_above` | the run has nothing to embed because ignore files above `ROOT` hide every entry of it (`path`: the ignore file, absolute; one warning per file). Git applies the ignore files of a repository to every directory in it, so a `.gitignore` with `*` in a home directory that is a repository empties every project below it. Reported by `concat` and by `plan`; `--no-ignore-files` lists what they hide |
 
 Without `-o FILE` and `--include-document` the document is written nowhere. The run is a complete one all the same (every file is read): `bytes`, `tokens` and `files` are those of the document, which makes it the exact answer to "how large would it be, and how many tokens".
 
@@ -255,11 +296,12 @@ cfc plan path/to/project --json
       "in_document": true,
       "skipped": null
     }
-  ]
+  ],
+  "warnings": []
 }
 ```
 
-`root`, `format` and `files` are those of `concat`. `estimated_bytes` is what the document would weigh, `total_bytes` the sum of the `size` of the selected files: what the selection weighs before it is laid out. `counts.selected` is the number of selected entries (`in_document`: `true`), `counts.left_out` the number of files that pass the filters and would be left out, with their reason. A selected file has `skipped`: `null`, as nothing has been read; what it turns out to be when it is read (unreadable, a link to a directory), the run says. The entries are the same in both: `files` of a plan and `files` of the run with the same arguments list the same paths, and the `total` of the progress is `counts.selected`.
+`root`, `format`, `files` and `warnings` are those of `concat` (a plan warns about what its run would warn about, as far as a plan can know: `ignored_from_above`). `estimated_bytes` is what the document would weigh, `total_bytes` the sum of the `size` of the selected files: what the selection weighs before it is laid out. `counts.selected` is the number of selected entries (`in_document`: `true`), `counts.left_out` the number of files that pass the filters and would be left out, with their reason. A selected file has `skipped`: `null`, as nothing has been read; what it turns out to be when it is read (unreadable, a link to a directory), the run says. The entries are the same in both: `files` of a plan and `files` of the run with the same arguments list the same paths, and the `total` of the progress is `counts.selected`.
 
 ### `tokens`
 
@@ -293,11 +335,11 @@ cfc version --json
   "commands": ["concat", "plan", "tokens", "version"],
   "formats": ["plain", "markdown", "xml"],
   "token_encodings": ["cl100k_base"],
-  "features": ["files_from", "progress", "include_document"]
+  "features": ["files_from", "progress", "include_document", "directories_in_files", "tree_selection", "ignore_files_above"]
 }
 ```
 
-`schema_version` is the schema this `cfc` writes. `features` names what it can do beyond the first version of this interface: `files_from` (`--files-from`, `relative_path`, `size`, `total_bytes`), `progress` (`--progress`), `include_document` (`--include-document`). A name is added with the ability and stays. A `cfc` from before the command existed takes `version` for a project and fails: it has none of them.
+`schema_version` is the schema this `cfc` writes. `features` names what it can do beyond the first version of this interface: `files_from` (`--files-from`, `relative_path`, `size`, `total_bytes`), `progress` (`--progress`), `include_document` (`--include-document`), `directories_in_files` (`--file` and `--files-from` take directories; `skipped.reason` `ignored`), `tree_selection` (`--tree selection`), `ignore_files_above` (the scan applies the ignore files of the directories above `ROOT`, up to the root of its repository, and never lists what a version control system keeps for itself: a run on a directory of a repository hides what a run on the repository hides there, so a tool may give `cfc` the directory it means as `ROOT`. A `cfc` without the name reads only the ignore files inside `ROOT`, and lists `.git`). A name is added with the ability and stays. A `cfc` from before the command existed takes `version` for a project and fails: it has none of them.
 
 ### Errors
 
@@ -331,7 +373,8 @@ cfc path/to/project --json --file ../elsewhere.txt     # exit code 2
 | `usage`            | 2         | the command line is invalid                                                      |
 | `invalid_pattern`  | 2         | a pattern of `--ignore`, `--include` or `--tree-ignore` is not a valid glob      |
 | `outside_project`  | 2         | a `--file` is not below `ROOT`, or lies behind a directory that is a symbolic link |
-| `not_a_file`       | 2         | a `--file` names a directory                                                     |
+| `vcs_metadata`     | 2         | the project root lies in what a version control system keeps for itself (`.git`), for a run that keeps to its project: the MCP server ([docs/mcp.md](./mcp.md#what-the-server-reads-the-security-model)). `cfc` does not report it: `cfc .git` scans the directory it is given |
+| `not_a_file`       | 2         | a named path is neither a file nor a directory (a FIFO, a device), for a run that keeps to its project: the MCP server. `cfc` does not report it (before `directories_in_files`: a `--file` that names a directory) |
 | `output_too_large` | 3         | the document would exceed `--max-output`                                         |
 | `cancelled`        | 130       | the run was interrupted                                                          |
 | `io`               | 1         | something could not be read: `ROOT` is no directory, the file of `tokens` is missing |
@@ -402,7 +445,7 @@ A run that succeeds ends without a closing event: the end of the stream and the 
 
 ## Signals and a closed pipe
 
-The signals that ask a process to end do not kill `concat` or `plan`: they cancel the run. That is Ctrl-C (SIGINT), SIGTERM (what `kill` sends, and what a tool sends that stops its child, such as `Process.destroy()` on the JVM) and SIGHUP (the terminal went away); on Windows Ctrl-C and Ctrl-Break. The scan, the content search, the generation and the token count stop at their next step, the temporary file is removed, and the command ends with exit code 130 and the error `cancelled`. A document that was going to standard output ends after a complete file block.
+The signals that ask a process to end do not kill `concat` or `plan`: they cancel the run. That is Ctrl-C (SIGINT), SIGTERM (what `kill` sends, and what a tool sends that stops its child, such as `Process.destroy()` on the JVM) and SIGHUP (the terminal went away); on Windows the console events Ctrl-C and Ctrl-Break (`CTRL_C_EVENT`, `CTRL_BREAK_EVENT`), either of them, with the same effect. The scan, the content search, the generation and the token count stop at their next step, the temporary file is removed, and the command ends with exit code 130 and the error `cancelled`. A document that was going to standard output ends after a complete file block.
 
 A second signal ends the process at once, for a run that cannot reach its next step (its output is a pipe nobody reads); a temporary file may stay behind then. `cfc tokens` and `cfc version` have nothing to tidy up and are ended by a signal like any other process.
 
@@ -412,8 +455,10 @@ A reader that closes standard output before the output is complete (`cfc . | hea
 
 - Always pass `--json`, and read standard output to its end: one object. Decide by the exit code and by the presence of `error`; show `error.message` to the user, act on `error.kind`.
 - Pass the same options to `plan` and to `concat`: a plan is then the plan of that run. `plan` is cheap (it is a scan; no file is read without `--grep`), so it can answer "what would this selection weigh" while the user is still choosing.
+- For a selection of files and folders, name them (`--file`, `--files-from -`; directories where `features` has `directories_in_files`) and pass `--tree selection` (`tree_selection`) or `--no-tree`: the run then costs what the selection costs, not what the project costs, and its tree is no larger than its selection. Do not plan the whole project to filter it by prefix.
 - To get the document, let `cfc` write it to a file (`-o`, atomically) and read `output` from the JSON, or ask for it in the JSON (`--include-document`) if it is small enough to be held twice. To learn only its size and token count, pass neither.
-- To cancel, send SIGTERM or SIGINT (on Windows Ctrl-Break) and wait for the process: it ends with 130 and leaves no partial file. Killing it outright (SIGKILL, `destroyForcibly`) may leave a temporary file beside the output file.
+- To cancel, send SIGTERM or SIGINT and wait for the process: it ends with 130 and leaves no partial file. Killing it outright (SIGKILL, `destroyForcibly`) may leave a temporary file beside the output file.
+- On Windows, to cancel is to send a console event, **Ctrl-C or Ctrl-Break: `cfc` handles both alike**. Which of the two a tool can send depends on how it started the process, not on `cfc`. Ctrl-C (`CTRL_C_EVENT`) goes to every process attached to a console; it is what the usual graceful stop of JVM tooling sends (that of the IntelliJ Platform among them), and it cancels the run. Ctrl-Break (`CTRL_BREAK_EVENT`) is the event that can be sent to one process group, so it is the one to use for a child that was started in a group of its own (`CREATE_NEW_PROCESS_GROUP`): Windows starts such a process with Ctrl-C switched off. `Process.destroy()` of the JVM sends neither on Windows: it ends the process outright, like `destroyForcibly`, and a temporary file may stay beside the output file.
 - Ask `cfc version --json` once, and rely on what `features` names. Hand over a long selection with `--files-from -` (the `relative_path` of a plan is what it takes), and follow a long run with `--progress`.
 - Pass `--timestamp` or `--no-header` where the document is compared or cached: everything else in it follows from the project.
 - Paths in the JSON are absolute and have the separators of the platform. A file whose `path` is `null` has a name that is not valid Unicode; `display_path` still tells the user which one it is.

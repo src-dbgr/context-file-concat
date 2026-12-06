@@ -190,7 +190,7 @@ impl Server {
         description = "Lists what a `concat` call with the same arguments would do, without \
             generating the document: every file of the project directory that passes the filters \
             (path, size, whether it would be in the document, and if not why: binary, too_large, \
-            link_out_of_project, special_file), and the size the document would have \
+            link_out_of_project, special_file, ignored, vcs_metadata), and the size the document would have \
             (`estimated_bytes`). Respects .gitignore. The scan looks at the beginning of each \
             file to tell text from binary; files are read in full only if `content_contains` is \
             set. Call this first: check `estimated_bytes` against the output limit of the \
