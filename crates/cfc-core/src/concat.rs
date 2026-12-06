@@ -94,6 +94,7 @@ pub struct Concat<'a> {
     ignore_files: bool,
     include_patterns: HashSet<String>,
     only_files: Option<Vec<PathBuf>>,
+    excluded_files: Vec<PathBuf>,
     name_query: String,
     extensions: Vec<String>,
     content_query: String,
@@ -130,6 +131,7 @@ impl<'a> Concat<'a> {
             ignore_files: true,
             include_patterns: HashSet::new(),
             only_files: None,
+            excluded_files: Vec::new(),
             name_query: String::new(),
             extensions: Vec::new(),
             content_query: String::new(),
@@ -223,6 +225,27 @@ impl<'a> Concat<'a> {
     pub fn only_files<P: Into<PathBuf>>(mut self, files: impl IntoIterator<Item = P>) -> Self {
         self.only_files
             .get_or_insert_with(Vec::new)
+            .extend(files.into_iter().map(Into::into));
+        self
+    }
+
+    /// Leaves these files aside, as if they were not there: they are neither
+    /// embedded nor shown in the tree nor named in the [`Report`], whatever the
+    /// filters say and even if [`only_files`](Self::only_files) names them. Several
+    /// calls add up.
+    ///
+    /// This is for the files a run produces itself: a caller that writes the
+    /// document into the project names the file it writes to here, so that the
+    /// document of the run before does not become part of the next one.
+    ///
+    /// A path is relative to the root or absolute. It is compared with the files of
+    /// the project as it is written and as the file system resolves it, so a file is
+    /// recognized also where the root or the path is spelled through a link. A path
+    /// that is not a file of the project excludes nothing; a directory is not
+    /// excluded this way ([`ignore`](Self::ignore) does that).
+    /// [`ConcatPlan::excluded`] tells which files of the project were left aside.
+    pub fn exclude_files<P: Into<PathBuf>>(mut self, files: impl IntoIterator<Item = P>) -> Self {
+        self.excluded_files
             .extend(files.into_iter().map(Into::into));
         self
     }
@@ -359,6 +382,7 @@ impl<'a> Concat<'a> {
             ignore_files,
             include_patterns,
             only_files,
+            excluded_files,
             name_query,
             extensions,
             content_query,
@@ -412,9 +436,19 @@ impl<'a> Concat<'a> {
             })
             .transpose()?;
 
+        // The files that are to be left aside, as the listing will name them.
+        let excluded_files: HashSet<PathBuf> = excluded_files
+            .iter()
+            .flat_map(|file| paths_of_the_project(&root, file))
+            .collect();
+        let only_files = only_files.map(|mut files| {
+            files.retain(|file| !excluded_files.contains(file));
+            files
+        });
+
         // 1. Scan. A scan that is cancelled returns what it has; a document of a
         //    part of the project is not what was asked for.
-        let listing = DirectoryScanner::new(ignore_patterns)
+        let mut listing = DirectoryScanner::new(ignore_patterns)
             .with_ignore_files(ignore_files)
             .with_max_file_size(max_file_size)
             .scan(
@@ -427,13 +461,32 @@ impl<'a> Concat<'a> {
                 },
             )?;
         cancelled()?;
+        // What is left aside is no part of the run from here on.
+        let mut excluded = Vec::new();
+        if !excluded_files.is_empty() {
+            listing.items.retain(|item| {
+                let aside = !item.is_directory && excluded_files.contains(&item.path);
+                if aside {
+                    excluded.push(item.path.clone());
+                }
+                !aside
+            });
+            listing.too_large.retain(|item| {
+                let aside = excluded_files.contains(&item.path);
+                if aside {
+                    excluded.push(item.path.clone());
+                }
+                !aside
+            });
+            excluded.sort();
+        }
         let mut items = listing.items;
 
         // The files that were named and that the scan has not listed, as the file
         // system shows them now.
-        let named_beside_the_listing = match &only_files {
+        let (named_beside_the_listing, sizes_unknown) = match &only_files {
             Some(files) => named_files_beside_the_listing(&root, files, &items)?,
-            None => Vec::new(),
+            None => (Vec::new(), HashSet::new()),
         };
 
         // 2. Select: by path first, which costs nothing, then by content.
@@ -491,6 +544,7 @@ impl<'a> Concat<'a> {
             Ok(ReportedFile {
                 display_path: display_path(&item.path, &root, relative_paths)?,
                 path: item.path.clone(),
+                size: Some(item.size),
                 in_document: false,
                 skipped: Some(reason),
             })
@@ -512,6 +566,27 @@ impl<'a> Concat<'a> {
             .chain(too_large)
             .collect::<Result<Vec<_>, CoreError>>()?;
         left_out.sort_by(|a, b| a.path.cmp(&b.path));
+
+        // The sizes of the selected files, in their order: those of the scan, and
+        // for a named file beside the listing what the file system said, if it
+        // said anything.
+        let selected_sizes = {
+            let sizes: HashMap<&Path, u64> = items
+                .iter()
+                .filter(|item| !item.is_directory)
+                .map(|item| (item.path.as_path(), item.size))
+                .chain(
+                    named_beside_the_listing
+                        .iter()
+                        .filter(|item| !sizes_unknown.contains(&item.path))
+                        .map(|item| (item.path.as_path(), item.size)),
+                )
+                .collect();
+            selected_files
+                .iter()
+                .map(|path| sizes.get(path.as_path()).copied())
+                .collect::<Vec<Option<u64>>>()
+        };
 
         // The size of the document, from the sizes the scan has recorded.
         let expected_output_size = FileHandler::estimate_output_size(
@@ -541,7 +616,9 @@ impl<'a> Concat<'a> {
 
         Ok(ConcatPlan {
             request,
+            selected_sizes,
             left_out,
+            excluded,
             cancellation,
             on_progress,
         })
@@ -606,7 +683,7 @@ fn named_files_beside_the_listing(
     root: &Path,
     named: &HashSet<PathBuf>,
     items: &[FileItem],
-) -> Result<Vec<FileItem>, CoreError> {
+) -> Result<(Vec<FileItem>, HashSet<PathBuf>), CoreError> {
     let listed: HashMap<&Path, &FileItem> = items
         .iter()
         .map(|item| (item.path.as_path(), item))
@@ -616,6 +693,8 @@ fn named_files_beside_the_listing(
     named.sort();
 
     let mut beside = Vec::new();
+    // The files whose size is an estimate, not a size.
+    let mut sizes_unknown = HashSet::new();
     for path in named {
         let not_a_file = || CoreError::NotAFile { path: path.clone() };
         if let Some(item) = listed.get(path.as_path()) {
@@ -630,7 +709,10 @@ fn named_files_beside_the_listing(
         let size = match std::fs::metadata(path) {
             Ok(metadata) if metadata.is_dir() => return Err(not_a_file()),
             Ok(metadata) => metadata.len(),
-            Err(_) => UNREADABLE_SIZE_ESTIMATE,
+            Err(_) => {
+                sizes_unknown.insert(path.clone());
+                UNREADABLE_SIZE_ESTIMATE
+            }
         };
         beside.push(FileItem {
             path: path.clone(),
@@ -642,7 +724,36 @@ fn named_files_beside_the_listing(
             ..Default::default()
         });
     }
-    Ok(beside)
+    Ok((beside, sizes_unknown))
+}
+
+/// `file` (relative to `root`, or absolute) as the listing of a scan of `root` would
+/// name it: as it is written, if that is a path of the project, and as the file
+/// system resolves it, where the root or the path is spelled through a link.
+/// Nothing if it is no path of the project either way.
+fn paths_of_the_project(root: &Path, file: &Path) -> Vec<PathBuf> {
+    let written = root.join(file);
+    let mut paths = Vec::new();
+    if let Ok((path, depth)) = path_below(root, &written) {
+        if depth > 0 {
+            paths.push(path);
+        }
+    }
+    // The file itself need not exist (yet): its directory does.
+    let resolved = written.canonicalize().ok().or_else(|| {
+        let directory = written.parent()?.canonicalize().ok()?;
+        Some(directory.join(written.file_name()?))
+    });
+    let below_the_root = resolved.and_then(|resolved| {
+        let below = resolved.strip_prefix(root.canonicalize().ok()?).ok()?;
+        (!below.as_os_str().is_empty()).then(|| root.join(below))
+    });
+    if let Some(path) = below_the_root {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
 }
 
 /// The directory a run works on: `root` as an absolute path without `.` and `..`,
@@ -697,8 +808,13 @@ fn resolve_root(root: &Path) -> Result<PathBuf, CoreError> {
 /// ```
 pub struct ConcatPlan<'a> {
     request: GenerationRequest,
+    /// The sizes of `request.selected_files`, in their order; `None` where the
+    /// size of a file is not known.
+    selected_sizes: Vec<Option<u64>>,
     /// The files that pass the filters and get no block in the document.
     left_out: Vec<ReportedFile>,
+    /// The files of the project that were left aside ([`Concat::exclude_files`]).
+    excluded: Vec<PathBuf>,
     cancellation: CancellationToken,
     on_progress: Option<ProgressCallback<'a>>,
 }
@@ -722,6 +838,20 @@ impl ConcatPlan<'_> {
         &self.left_out
     }
 
+    /// The files of the project that were left aside because
+    /// [`Concat::exclude_files`] named them, sorted by path: files the scan listed,
+    /// which would have been part of the tree and candidates for the document.
+    pub fn excluded(&self) -> &[PathBuf] {
+        &self.excluded
+    }
+
+    /// The sum of the sizes of the files the document will have a block for, in
+    /// bytes, as far as they are known ([`ReportedFile::size`]): what the selection
+    /// weighs before it is laid out.
+    pub fn selected_bytes(&self) -> u64 {
+        self.selected_sizes.iter().flatten().sum()
+    }
+
     /// What the [`Report`] of a run is expected to list, before a file has been
     /// read: every file that passes the filters, sorted by path. The files of
     /// [`files`](Self::files) are named as being in the document with their content
@@ -732,10 +862,11 @@ impl ConcatPlan<'_> {
         let request = &self.request;
         let mut files = self.left_out.clone();
         files.reserve(request.selected_files.len());
-        for path in &request.selected_files {
+        for (path, size) in request.selected_files.iter().zip(&self.selected_sizes) {
             files.push(ReportedFile {
                 display_path: display_path(path, &request.root_path, request.use_relative_paths)?,
                 path: path.clone(),
+                size: *size,
                 in_document: true,
                 skipped: None,
             });
@@ -792,7 +923,9 @@ impl ConcatPlan<'_> {
     ) -> Result<(T, Report), CoreError> {
         let Self {
             request,
+            selected_sizes,
             left_out: mut files,
+            excluded: _,
             cancellation,
             mut on_progress,
         } = self;
@@ -802,10 +935,13 @@ impl ConcatPlan<'_> {
         let mut appended = 0;
 
         let (output, bytes) = generate(request, &cancellation, &mut |file| {
+            // The generation reports the files of the selection, in its order.
+            let size = selected_sizes.get(appended).copied().flatten();
             appended += 1;
             files.push(ReportedFile {
                 path: file.path.to_path_buf(),
                 display_path: file.display_path.to_string(),
+                size,
                 in_document: true,
                 skipped: file.skipped.cloned(),
             });
@@ -890,6 +1026,12 @@ pub struct ReportedFile {
     pub path: PathBuf,
     /// The path the document shows for it (or would show).
     pub display_path: String,
+    /// The size of the file in bytes, as the scan found it (for a file that was
+    /// named and that the scan did not list: as the file system reported it when
+    /// the run was planned). `None` if it is not known: the file is not there.
+    /// This is the file on disk, not what the document holds of it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub size: Option<u64>,
     /// `true` if the document has a block for the file: with its content, or with a
     /// marker if `skipped` names a reason.
     pub in_document: bool,
@@ -1614,18 +1756,21 @@ mod tests {
                     {
                         "path": "logo.png",
                         "display_path": "project/logo.png",
+                        "size": 7,
                         "in_document": false,
                         "skipped": { "reason": "binary" }
                     },
                     {
                         "path": "notes.txt",
                         "display_path": "project/notes.txt",
+                        "size": 12,
                         "in_document": true,
                         "skipped": null
                     },
                     {
                         "path": "src/main.rs",
                         "display_path": "project/src/main.rs",
+                        "size": 21,
                         "in_document": false,
                         "skipped": { "reason": "too_large", "size": 21 }
                     }
@@ -2046,5 +2191,128 @@ mod tests {
             size < 1000 && size <= estimate && estimate < size + 1000,
             "{size} vs. {estimate}"
         );
+    }
+
+    /// A file that is left aside is no part of the run: not in the document, not in
+    /// its tree, not in the report, and not even if it is asked for by name.
+    #[test]
+    fn a_file_that_is_left_aside_is_as_if_it_were_not_there() {
+        let (_dir, root) = project();
+        let without = |run: Concat<'static>| {
+            let plan = run.plan().unwrap();
+            let excluded = names(&root, plan.excluded());
+            let output = plan.run().unwrap();
+            (output, excluded)
+        };
+
+        // Relative to the root, absolute, and through `.`.
+        for notes in [
+            PathBuf::from("notes.txt"),
+            root.join("notes.txt"),
+            PathBuf::from("./docs/../notes.txt"),
+        ] {
+            let (output, excluded) = without(concat(&root).exclude_files([&notes]));
+            assert_eq!(excluded, ["notes.txt"], "{notes:?}");
+            assert!(!output.document.contains("notes.txt"), "{notes:?}");
+            assert_eq!(
+                embedded(&root, &output.report),
+                [".gitignore", "docs/guide.md", "src/lib.rs", "src/main.rs"]
+            );
+        }
+        // The rest of the document is what it is without the file on disk.
+        let (left_aside, _) = without(concat(&root).exclude_files(["notes.txt"]));
+        fs::remove_file(root.join("notes.txt")).unwrap();
+        assert_eq!(left_aside.document, concat(&root).run().unwrap().document);
+        fs::write(root.join("notes.txt"), "Main points\n").unwrap();
+
+        // Asked for by name all the same: left aside.
+        let (output, excluded) = without(
+            concat(&root)
+                .only_files(["notes.txt", "src/lib.rs"])
+                .exclude_files(["notes.txt"]),
+        );
+        assert_eq!(excluded, ["notes.txt"]);
+        assert_eq!(embedded(&root, &output.report), ["src/lib.rs"]);
+
+        // A binary file leaves the report as well; a directory, a file that is not
+        // there and a file outside the project exclude nothing.
+        let (output, excluded) = without(concat(&root).exclude_files([
+            "logo.png",
+            "src",
+            "missing.txt",
+            "../elsewhere.txt",
+        ]));
+        assert_eq!(excluded, ["logo.png"]);
+        assert!(output
+            .report
+            .files
+            .iter()
+            .all(|file| !file.path.ends_with("logo.png")));
+        assert!(embedded(&root, &output.report).contains(&"src/lib.rs".to_string()));
+    }
+
+    /// The root and the file may be spelled through a link: it is the same file.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_is_left_aside_however_the_way_to_it_is_spelled() {
+        let (dir, root) = project();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        let resolved = root.canonicalize().unwrap().join("notes.txt");
+
+        // The project through the link, the file by its resolved path; and the
+        // other way round.
+        for (project, file) in [(&link, &resolved), (&root, &link.join("notes.txt"))] {
+            let plan = concat(project).exclude_files([file]).plan().unwrap();
+            assert_eq!(plan.excluded(), [project.join("notes.txt")]);
+            assert!(!plan.files().contains(&project.join("notes.txt")));
+        }
+        // A file that will only be created is recognized as well.
+        let plan = concat(&link)
+            .exclude_files([root.canonicalize().unwrap().join("new.txt")])
+            .plan()
+            .unwrap();
+        assert!(plan.excluded().is_empty());
+        assert_eq!(
+            paths_of_the_project(&link, &root.canonicalize().unwrap().join("new.txt")),
+            [link.join("new.txt")]
+        );
+    }
+
+    /// A report names the size of each file as the scan found it.
+    #[test]
+    fn files_are_reported_with_their_sizes() {
+        let (_dir, root) = project();
+        let plan = concat(&root)
+            .only_files(["notes.txt", "src/lib.rs", "logo.png", "gone.txt"])
+            .binary_markers(true)
+            .plan()
+            .unwrap();
+        // "Main points\n" and "pub fn lib() {}\n"; the file that is not there has
+        // no size, and counts for nothing.
+        assert_eq!(plan.selected_bytes(), 7 + 12 + 16);
+        let expected = plan.expected_files().unwrap();
+        let report = plan.run().unwrap().report;
+        for files in [&expected, &report.files] {
+            let sizes: Vec<(String, Option<u64>)> = files
+                .iter()
+                .map(|file| (names(&root, [&file.path]).remove(0), file.size))
+                .collect();
+            assert_eq!(
+                sizes,
+                [
+                    ("gone.txt".to_string(), None),
+                    ("logo.png".to_string(), Some(7)),
+                    ("notes.txt".to_string(), Some(12)),
+                    ("src/lib.rs".to_string(), Some(16)),
+                ]
+            );
+        }
+        // A file that is left out for its size is named with it.
+        let report = concat(&root).max_file_size(16).run().unwrap().report;
+        let guide = report
+            .skipped()
+            .find(|file| file.path.ends_with("guide.md"));
+        assert_eq!(guide.unwrap().size, Some(18));
     }
 }
