@@ -59,7 +59,10 @@
 //! ([`Concat::cancel_with`], [`Concat::on_progress`]). Instead of returning the
 //! document, [`Concat::write_to`] streams it into any [`std::io::Write`], and
 //! [`Concat::plan`] tells which files a run would embed and how large the document
-//! would be before a single file is read.
+//! would be before a single file is read. A document that is streamed is counted on
+//! its way: [`token_counter::TokenCountingWriter`] is a writer that counts what is
+//! written through it, with the result of [`token_counter::count_tokens`] for the
+//! whole text.
 //!
 //! # Formats and reproducible documents
 //!
@@ -167,7 +170,8 @@
 //! (they are made through constructors and builders), [`CoreError`] names its
 //! fields, and a new [`Format`] is an addition.
 //!
-//! As a command line tool: `examples/concat.rs`.
+//! `examples/concat.rs` is the facade in a few lines. The command line tool `cfc`
+//! (`crates/cfc-cli`) is a caller of this crate like the desktop application.
 
 #![warn(missing_docs)]
 

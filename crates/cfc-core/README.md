@@ -44,8 +44,8 @@ fn main() -> Result<(), cfc_core::CoreError> {
 | cancel a run, follow its progress    | `cancel_with(CancellationToken)`, `on_progress(\|progress\| ...)`             |
 | get the document as a `String`       | `run()` → `Concatenation { document, report }`                               |
 | stream it into a file, a socket, ... | `write_to(impl io::Write)` → `Report`; the document is never in memory as a whole |
-| know beforehand what a run would do  | `plan()` → `ConcatPlan`: `files()`, `left_out()`, `estimated_size()`, then `run()` or `write_to()` |
-| count tokens                         | `token_counter::count_tokens(&output.document, &token)`                      |
+| know beforehand what a run would do  | `plan()` → `ConcatPlan`: `files()`, `left_out()`, `expected_files()`, `estimated_size()`, then `run()` or `write_to()` |
+| count tokens                         | `token_counter::count_tokens(&output.document, &token)`; while streaming: `write_to(TokenCountingWriter::new(file, &token))` |
 
 ### Formats
 
@@ -65,6 +65,27 @@ The only thing in a document that does not follow from the project is the time i
 
 A document never grows beyond `max_output_size`: the run ends with `CoreError::OutputTooLarge` before the part that would exceed it. `run()` then returns nothing. `write_to()` has written the beginning of the document by then, up to the end of the last part that fitted (header, tree, complete file blocks; never more than the limit, without what closes the document), and the same holds for a run that is cancelled. A caller that must not leave a partial document behind writes to a temporary file, or asks `plan()` for `estimated_size()` first.
 
+A streamed document does not have to be read again to count its tokens: `token_counter::TokenCountingWriter` wraps the writer the document goes to and counts what passes through it, on threads of its own. It cuts the text where `count_tokens` cuts a whole text (the same rule, not a copy of it), so the count is exactly the same however the text is divided among the writes; it holds a bounded number of pieces of about a megabyte, never the document.
+
+```rust
+use cfc_core::token_counter::TokenCountingWriter;
+use cfc_core::{CancellationToken, Concat};
+use std::io::{BufWriter, Write};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cancel = CancellationToken::new();
+    let file = BufWriter::new(std::fs::File::create("document.txt")?);
+    let mut output = TokenCountingWriter::new(file, &cancel);
+    let report = Concat::new("path/to/project")
+        .cancel_with(cancel.clone())
+        .write_to(&mut output)?;
+    output.flush()?;
+    let tokens = output.finish()?; // `None` if `cancel` was cancelled
+    println!("{} bytes, {tokens:?} tokens", report.bytes);
+    Ok(())
+}
+```
+
 ## The building blocks
 
 The facade composes these and holds no logic of its own; they are public for whatever it does not offer (a selection of your own, a listing that is kept and filtered several times, a scan that delivers its results while it runs).
@@ -75,10 +96,10 @@ The facade composes these and holds no logic of its own; they are public for wha
 | Ignore         | `IgnoreRules` (gitignore syntax, negations win)                                            |
 | Filter         | `FileNameMatcher`, `SearchEngine`, `ContentSearch`, `is_blank`, `select_files`             |
 | Generate       | `FileHandler::{generate, write, estimate_output_size}`, `GenerationRequest`, `Format`, `Header`, `AppendedFile`, `SkipReason`, `TreeGenerator` |
-| Count          | `token_counter::{prepare, count_tokens}`                                                   |
+| Count          | `token_counter::{prepare, count_tokens, TokenCountingWriter}`                              |
 | Text or binary | `file_detection::is_binary`, the one rule all of the above apply                           |
 
-Errors are `CoreError`. The facade is strict with what it is handed: a pattern that is not a valid glob, a named file outside the project or behind a linked directory, and a directory named as a file are errors before the scan begins or a file is read. Every operation is a plain function that blocks until it is done: the crate needs no async runtime. The long ones (scan, generation, content search, token count) use threads of their own, have ended all of their work when they return, and are cancelled through a `CancellationToken` (clone it, hand one to the operation, call `cancel()` on the other).
+Errors are `CoreError`. Its messages say what went wrong and leave to the caller what the caller knows better (what a path outside the project was meant to be, what to do about a document that is too large). The facade is strict with what it is handed: a pattern that is not a valid glob, a named file outside the project or behind a linked directory, and a directory named as a file are errors before the scan begins or a file is read. Every operation is a plain function that blocks until it is done: the crate needs no async runtime. The long ones (scan, generation, content search, token count) use threads of their own, have ended all of their work when they return, and are cancelled through a `CancellationToken` (clone it, hand one to the operation, call `cancel()` on the other).
 
 The types a caller receives or matches on are `#[non_exhaustive]` and made through constructors (`GenerationRequest::new(root, files).with_tree(...)`), so that fields, variants and formats can be added.
 
@@ -107,12 +128,16 @@ The crate documentation has complete examples for the facade and for the buildin
 cargo doc -p cfc-core --no-deps --all-features --open
 ```
 
-As a command line tool (`examples/concat.rs`, which lists its options):
+`examples/concat.rs` is the facade in a few lines (plan, stream, count):
 
 ```sh
-cargo run --release -p cfc-core --example concat -- path/to/project output.md --format markdown --tokens
-cargo run --release -p cfc-core --example concat -- path/to/project output.xml --format xml --stream
-cargo run --release -p cfc-core --example concat -- path/to/project --ext rs --no-header > rust.txt
+cargo run --release -p cfc-core --example concat -- path/to/project > project.md
+```
+
+The command line tool with all of the options is [`cfc`](../cfc-cli/README.md) (`crates/cfc-cli`), a caller of this crate:
+
+```sh
+cargo run --release -p cfc-cli -- path/to/project -o project.md --format markdown --tokens
 ```
 
 ## Tests
