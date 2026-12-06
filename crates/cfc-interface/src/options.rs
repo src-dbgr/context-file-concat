@@ -269,7 +269,7 @@ mod tests {
     #[test]
     fn the_ignore_files_above_the_project_are_left_to_the_facade() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().canonicalize().unwrap().join("repo");
+        let repo = dir.path().join("repo");
         fs::create_dir_all(repo.join(".git")).unwrap();
         fs::create_dir_all(repo.join("sub")).unwrap();
         fs::write(repo.join(".gitignore"), "*.env\n").unwrap();
