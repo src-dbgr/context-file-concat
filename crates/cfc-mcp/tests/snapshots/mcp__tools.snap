@@ -124,7 +124,7 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
         },
         "use_ignore_files": {
           "default": true,
-          "description": "Whether .gitignore and .ignore files decide what is listed. With `false` everything on disk is, build directories included. The content of `.git` is never listed.",
+          "description": "Whether .gitignore and .ignore files decide what is listed: those of the project and, where it lies below the root of its git repository, those of the directories above it (as far as the server serves them). With `false` everything on disk is, build directories included. The content of `.git` is never listed.",
           "type": "boolean"
         }
       },
@@ -511,7 +511,7 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
         },
         "use_ignore_files": {
           "default": true,
-          "description": "Whether .gitignore and .ignore files decide what is listed. With `false` everything on disk is, build directories included. The content of `.git` is never listed.",
+          "description": "Whether .gitignore and .ignore files decide what is listed: those of the project and, where it lies below the root of its git repository, those of the directories above it (as far as the server serves them). With `false` everything on disk is, build directories included. The content of `.git` is never listed.",
           "type": "boolean"
         }
       },

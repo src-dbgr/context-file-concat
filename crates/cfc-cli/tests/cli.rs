@@ -338,6 +338,66 @@ fn the_options_select_and_shape_as_the_facade_does() {
 
 // --- concat: the JSON -------------------------------------------------------
 
+/// A repository as git sees it: nothing of `.git`, and for a directory below the
+/// root of the repository the ignore files of the directories above it.
+#[test]
+fn a_repository_is_scanned_the_way_git_sees_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let backend = repo.join("backend");
+    fs::create_dir_all(repo.join(".git/info")).unwrap();
+    fs::create_dir_all(&backend).unwrap();
+    fs::write(
+        repo.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://user:hunter2@example.com/x.git\n",
+    )
+    .unwrap();
+    fs::write(repo.join(".git/info/exclude"), "local.txt\n").unwrap();
+    fs::write(repo.join(".gitignore"), ".env\n*.pem\n").unwrap();
+    fs::write(backend.join(".env"), "TOKEN=hunter2\n").unwrap();
+    fs::write(backend.join("server.pem"), "a key\n").unwrap();
+    fs::write(backend.join("local.txt"), "mine\n").unwrap();
+    fs::write(backend.join("app.rs"), "fn app() {}\n").unwrap();
+
+    for arguments in [
+        &["--json", "--include-document"][..],
+        &["--json", "--include-document", "--no-ignore-files"],
+    ] {
+        let result = cfc(at(&repo, arguments)).succeeded().json();
+        let document = result["document"].as_str().unwrap();
+        assert!(!document.contains(".git\n") && !document.contains("origin"));
+        assert!(embedded(&repo, &result)
+            .iter()
+            .all(|file| !file.starts_with(".git/")));
+    }
+
+    let of_the_repository = cfc(at(&repo, &["--json"])).succeeded().json();
+    assert_eq!(
+        embedded(&repo, &of_the_repository),
+        [".gitignore", "backend/app.rs"]
+    );
+    let of_the_directory = cfc(at(&backend, &["--json", "--include-document"]))
+        .succeeded()
+        .json();
+    assert_eq!(embedded(&backend, &of_the_directory), ["app.rs"]);
+    assert!(!of_the_directory["document"]
+        .as_str()
+        .unwrap()
+        .contains("hunter2"));
+    // Without the ignore files, and for a file that is named.
+    let all = cfc(at(&backend, &["--json", "--no-ignore-files"]))
+        .succeeded()
+        .json();
+    assert_eq!(
+        embedded(&backend, &all),
+        [".env", "app.rs", "local.txt", "server.pem"]
+    );
+    let named = cfc(at(&backend, &["--json", "--file", ".env"]))
+        .succeeded()
+        .json();
+    assert_eq!(embedded(&backend, &named), [".env"]);
+}
+
 #[test]
 fn the_json_of_concat() {
     let (dir, root) = project();

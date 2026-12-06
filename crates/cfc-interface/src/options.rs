@@ -7,7 +7,7 @@
 //! document is laid out: every option is handed to the method of [`Concat`] that it
 //! names, and what is not set keeps the default of the facade.
 
-use cfc_core::{CancellationToken, Concat, Format, Header};
+use cfc_core::{Boundary, CancellationToken, Concat, Format, Header};
 use std::path::PathBuf;
 
 /// The options of a run. A plan and a run that are made of the same options are a
@@ -27,6 +27,10 @@ pub struct RunOptions {
     /// nothing that is no file, and no ignore rules from outside
     /// ([`Concat::keep_to_project`]).
     pub keep_to_project: bool,
+    /// Where a run that keeps to its project may read the ignore files of the
+    /// directories above the project ([`Concat::parent_ignore_files_within`]).
+    /// `None`: nowhere.
+    pub parent_ignore_files_within: Option<Boundary>,
     /// Patterns (gitignore syntax) a file has to match to be embedded. None: every
     /// file is a candidate.
     pub include: Vec<String>,
@@ -73,6 +77,7 @@ impl RunOptions {
             ignore: Vec::new(),
             ignore_files: true,
             keep_to_project: false,
+            parent_ignore_files_within: None,
             include: Vec::new(),
             files: None,
             extensions: Vec::new(),
@@ -109,6 +114,9 @@ impl RunOptions {
             .format(self.format)
             .header(self.header.clone())
             .cancel_with(cancel.clone());
+        if let Some(readable) = &self.parent_ignore_files_within {
+            concat = concat.parent_ignore_files_within(readable.clone());
+        }
         if let Some(files) = &self.files {
             concat = concat.only_files(files);
         }
@@ -128,6 +136,7 @@ mod tests {
     use super::*;
     use cfc_core::CoreError;
     use std::fs;
+    use std::path::Path;
 
     fn project() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -249,6 +258,35 @@ mod tests {
         assert_eq!(embedded(None), 2);
         assert_eq!(embedded(Some(vec![PathBuf::from("notes.txt")])), 1);
         assert_eq!(embedded(Some(Vec::new())), 0);
+    }
+
+    /// Where a run that keeps to its project may read the ignore files above it is
+    /// handed to the facade as well.
+    #[test]
+    fn the_ignore_files_above_the_project_are_left_to_the_facade() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap().join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(repo.join("sub")).unwrap();
+        fs::write(repo.join(".gitignore"), "*.env\n").unwrap();
+        fs::write(repo.join("sub/a.env"), "A=1\n").unwrap();
+        fs::write(repo.join("sub/b.txt"), "b\n").unwrap();
+        let embedded = |readable: Option<&Path>| {
+            let options = RunOptions {
+                keep_to_project: true,
+                parent_ignore_files_within: readable.map(|directory| {
+                    let mut boundary = Boundary::new();
+                    boundary.add(directory).unwrap();
+                    boundary
+                }),
+                ..RunOptions::new(repo.join("sub"))
+            };
+            let report = options.to_concat(&never()).run().unwrap().report;
+            report.embedded().count()
+        };
+        assert_eq!(embedded(None), 2);
+        assert_eq!(embedded(Some(&repo.join("sub"))), 2);
+        assert_eq!(embedded(Some(&repo)), 1);
     }
 
     /// A run that keeps to its project is one of the facade that does.

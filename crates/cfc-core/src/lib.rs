@@ -186,6 +186,7 @@ pub mod file_detection;
 mod file_handler;
 mod format;
 mod header;
+mod ignore_files;
 mod ignore_rules;
 mod read_ahead;
 mod scanner;

@@ -6,6 +6,7 @@
 //! order the desktop application uses them,
 //! and adds what a caller wants to know afterwards ([`Report`]).
 
+use crate::boundary::Boundary;
 use crate::confinement::{Entry, Project};
 use crate::file_handler::display_path;
 use crate::scanner::{linked_directory_above, path_below};
@@ -114,6 +115,7 @@ pub struct Concat<'a> {
     ignore_patterns: HashSet<String>,
     ignore_files: bool,
     keep_to_project: bool,
+    parent_ignore_files_within: Option<Boundary>,
     include_patterns: HashSet<String>,
     only_files: Option<Vec<PathBuf>>,
     excluded_files: Vec<PathBuf>,
@@ -152,6 +154,7 @@ impl<'a> Concat<'a> {
             ignore_patterns: HashSet::new(),
             ignore_files: true,
             keep_to_project: false,
+            parent_ignore_files_within: None,
             include_patterns: HashSet::new(),
             only_files: None,
             excluded_files: Vec::new(),
@@ -196,7 +199,16 @@ impl<'a> Concat<'a> {
 
     /// Whether the ignore files decide what the scan lists: the `.gitignore` and
     /// `.ignore` files of the project, `.git/info/exclude` and the global gitignore
-    /// of the user. Default: `true`. With `false` only the patterns of
+    /// of the user. Default: `true`.
+    ///
+    /// They are the files git reads for the project: where the root is a directory
+    /// below the root of a Git repository, also the `.gitignore` and `.ignore`
+    /// files of the directories above it, up to the repository and not beyond, and
+    /// the `.git/info/exclude` of the repository. They decide about the entries of
+    /// the project, not about its root: a root the repository ignores is scanned
+    /// all the same. See [`DirectoryScanner::with_ignore_files`].
+    ///
+    /// With `false` only the patterns of
     /// [`ignore`](Self::ignore) hide anything, so the run sees what is on disk,
     /// build directories included. What a version control system keeps for itself
     /// (`.git`, `.hg`, `.svn`, `.jj`) is no part of a project and is not listed
@@ -232,7 +244,10 @@ impl<'a> Concat<'a> {
     /// - Of the ignore files ([`ignore_files`](Self::ignore_files)) only the
     ///   `.gitignore` and `.ignore` files inside the project decide, and none of
     ///   them through a link that leads out of it. The global gitignore of the user
-    ///   and `.git/info/exclude` are not read.
+    ///   and `.git/info/exclude` are not read, and neither are the ignore files of
+    ///   the directories above the project, unless
+    ///   [`parent_ignore_files_within`](Self::parent_ignore_files_within) says
+    ///   where the run may read them.
     ///
     /// This is for a caller that reads a project on behalf of somebody who must not
     /// read anything else, such as a server that answers the requests of a program.
@@ -240,6 +255,23 @@ impl<'a> Concat<'a> {
     /// project that is changed while the run reads it.
     pub fn keep_to_project(mut self, keep: bool) -> Self {
         self.keep_to_project = keep;
+        self
+    }
+
+    /// Where a run that keeps to its project
+    /// ([`keep_to_project`](Self::keep_to_project)) may read the ignore files of the
+    /// directories above the project: inside the directories of `readable`, and
+    /// nowhere else. Default: nowhere. A run that does not keep to its project
+    /// reads them as git does, whatever is set here.
+    ///
+    /// A caller that serves a set of directories and runs on projects inside them
+    /// passes those directories: a project below the root of its repository is then
+    /// seen as git sees it, as far as the repository lies inside them. Nothing
+    /// outside of them is looked at, not even to learn where the repository
+    /// begins; see [`DirectoryScanner::with_parent_ignore_files_within`] for what
+    /// that means where it begins outside.
+    pub fn parent_ignore_files_within(mut self, readable: Boundary) -> Self {
+        self.parent_ignore_files_within = Some(readable);
         self
     }
 
@@ -454,6 +486,7 @@ impl<'a> Concat<'a> {
             ignore_patterns,
             ignore_files,
             keep_to_project,
+            parent_ignore_files_within,
             include_patterns,
             only_files,
             excluded_files,
@@ -522,19 +555,22 @@ impl<'a> Concat<'a> {
 
         // 1. Scan. A scan that is cancelled returns what it has; a document of a
         //    part of the project is not what was asked for.
-        let mut listing = DirectoryScanner::new(ignore_patterns)
+        let mut scanner = DirectoryScanner::new(ignore_patterns)
             .with_ignore_files(ignore_files)
             .with_keep_to_project(keep_to_project)
-            .with_max_file_size(max_file_size)
-            .scan(
-                &ScanRequest::project(&root, None),
-                &cancellation,
-                |progress| {
-                    if let Some(on_progress) = on_progress.as_mut() {
-                        on_progress(Progress::Scanning(&progress));
-                    }
-                },
-            )?;
+            .with_max_file_size(max_file_size);
+        if let Some(readable) = parent_ignore_files_within {
+            scanner = scanner.with_parent_ignore_files_within(readable);
+        }
+        let mut listing = scanner.scan(
+            &ScanRequest::project(&root, None),
+            &cancellation,
+            |progress| {
+                if let Some(on_progress) = on_progress.as_mut() {
+                    on_progress(Progress::Scanning(&progress));
+                }
+            },
+        )?;
         cancelled()?;
         // What is left aside is no part of the run from here on.
         let mut excluded = Vec::new();
