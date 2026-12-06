@@ -261,6 +261,8 @@ impl<'a> Concat<'a> {
     }
 
     /// Embeds only these files. Several calls add up.
+    /// A file that is named more than once is embedded once, also where the names
+    /// differ and the file system takes them for the same (another case).
     ///
     /// A path is relative to the root, or absolute and then below the root as the
     /// run sees it (see [`new`](Self::new)); the rule is that of the scan
@@ -559,6 +561,15 @@ impl<'a> Concat<'a> {
         }
         let mut items = listing.items;
 
+        // A file may be named in another spelling than the disk has for it (another
+        // case, where the file system does not tell the cases apart). It is one
+        // file, under the name the scan lists it by, however often it is named.
+        let only_files = only_files.map(|files| {
+            let mut files = as_the_disk_spells_them(&root, files, &items);
+            files.retain(|file| !excluded_files.contains(file));
+            files
+        });
+
         // The files that were named and that the scan has not listed, as the file
         // system shows them now.
         let (named_beside_the_listing, sizes_unknown) = match &only_files {
@@ -759,6 +770,46 @@ fn name_matchers(
         matchers.push(FileNameMatcher::new(name_query, "", case_sensitive));
     }
     matchers
+}
+
+/// `named`, paths of the project ([`path_below`]), each under the name the disk has
+/// for it, so that a file that is named in several spellings is named once.
+///
+/// A path the scan has listed is spelled as the disk spells it already. Any other
+/// is asked of the file system: a file or a directory resolves to itself under its
+/// name on disk; a link keeps its own name (what it leads to is another entry) in
+/// its directory as the disk spells that. What is not there, what lies behind a
+/// linked directory (which is refused afterwards, as it was named) and what does
+/// not resolve to a path of the project stays as it was written.
+fn as_the_disk_spells_them(
+    root: &Path,
+    named: HashSet<PathBuf>,
+    items: &[FileItem],
+) -> HashSet<PathBuf> {
+    let listed: HashSet<&Path> = items.iter().map(|item| item.path.as_path()).collect();
+    if named.iter().all(|path| listed.contains(path.as_path())) {
+        return named;
+    }
+    let resolved_root = root.canonicalize().ok();
+    let spelled = |path: &Path| -> Option<PathBuf> {
+        let resolved_root = resolved_root.as_deref()?;
+        if linked_directory_above(root, path).is_some() {
+            return None;
+        }
+        let resolved = match path.symlink_metadata().ok()?.file_type().is_symlink() {
+            true => path.parent()?.canonicalize().ok()?.join(path.file_name()?),
+            false => path.canonicalize().ok()?,
+        };
+        let below = resolved.strip_prefix(resolved_root).ok()?;
+        (!below.as_os_str().is_empty()).then(|| root.join(below))
+    };
+    named
+        .into_iter()
+        .map(|path| match listed.contains(path.as_path()) {
+            true => path,
+            false => spelled(&path).unwrap_or(path),
+        })
+        .collect()
 }
 
 /// What the estimate of a document counts for a named file that cannot be looked
@@ -2893,5 +2944,47 @@ mod tests {
             .run()
             .unwrap_err();
         assert!(matches!(refused, CoreError::OutsideProject { .. }));
+    }
+
+    /// A file that is named in several spellings (where the file system does not
+    /// tell the cases apart) is one file: embedded once, under the name the disk has
+    /// for it, whether the scan lists it or an ignore file hides it. Where the
+    /// cases are told apart, another case is another file, which is not there.
+    #[test]
+    fn a_file_that_is_named_in_several_spellings_is_embedded_once() {
+        let (_dir, root) = project();
+        let tells_cases_apart = !root.join("SRC").exists();
+        let named = [
+            "src/main.rs",
+            "SRC/main.rs",
+            "Src/MAIN.RS",
+            "target/out.log",
+            "TARGET/OUT.LOG",
+        ];
+        let run = concat(&root).tree(false).only_files(named).run().unwrap();
+        let blocks = |name: &str| run.document.matches(name).count();
+
+        assert_eq!(blocks("fn main() { lib(); }"), 1);
+        assert_eq!(blocks("built\n"), 1);
+        let reported = names(&root, run.report.files.iter().map(|file| &file.path));
+        match tells_cases_apart {
+            // The other spellings are files that are not there, and are said to be.
+            true => {
+                assert_eq!(reported.len(), 5);
+                assert_eq!(run.report.embedded().count(), 2);
+            }
+            false => assert_eq!(reported, ["src/main.rs", "target/out.log"]),
+        }
+
+        // Named once each, as they are spelled: what it always was.
+        let plain = concat(&root)
+            .tree(false)
+            .only_files(["src/main.rs", "target/out.log", "missing.txt"])
+            .run()
+            .unwrap();
+        assert_eq!(
+            names(&root, plain.report.files.iter().map(|file| &file.path)),
+            ["missing.txt", "src/main.rs", "target/out.log"]
+        );
     }
 }
