@@ -404,7 +404,10 @@ fn a_repository_is_scanned_the_way_git_sees_it() {
 #[test]
 fn an_ignore_file_above_the_project_that_hides_everything_is_named() {
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().canonicalize().unwrap().join("home");
+    // As the temporary directory is spelled, which is not how the file system
+    // resolves it on every system (`/var` on macOS, a short name on Windows): the
+    // file is named the way the project was.
+    let home = dir.path().join("home");
     let notes = home.join("dev/notes");
     fs::create_dir_all(&notes).unwrap();
     fs::create_dir_all(home.join(".git")).unwrap();

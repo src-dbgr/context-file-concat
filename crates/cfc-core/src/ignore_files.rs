@@ -52,7 +52,12 @@ pub(crate) struct IgnoreFiles {
 #[non_exhaustive]
 pub struct HiddenFromAbove {
     /// The ignore file: a `.gitignore` or `.ignore` of a directory above the
-    /// project, or the `.git/info/exclude` of its repository.
+    /// project, or the `.git/info/exclude` of its repository. It is named the way
+    /// the project was named to the scan, as far as that spelling leads to its
+    /// directory (`/var/repo/.gitignore` for a project `/var/repo/src`, also
+    /// where the file system resolves `/var` to `/private/var`), and by the path
+    /// the file system resolves it to otherwise, never in the verbatim form of
+    /// Windows (`\\?\C:\...`).
     pub ignore_file: PathBuf,
     /// How many entries of the project it hid. A directory counts once, whatever
     /// lies in it: a scan does not enter it.
@@ -120,13 +125,15 @@ impl IgnoreFiles {
             .hidden_from_above
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        hidden
+        let mut hidden: Vec<HiddenFromAbove> = hidden
             .iter()
-            .map(|(ignore_file, entries)| HiddenFromAbove {
-                ignore_file: ignore_file.clone(),
+            .map(|(read_from, entries)| HiddenFromAbove {
+                ignore_file: self.above.name_of(read_from),
                 entries: *entries,
             })
-            .collect()
+            .collect();
+        hidden.sort_by(|a, b| a.ignore_file.cmp(&b.ignore_file));
+        hidden
     }
 
     /// `true` if the ignore files hide the entry at `path`, a path below the root.
@@ -263,6 +270,89 @@ struct Above {
     levels: Vec<Level>,
     /// `.git/info/exclude` of the repository.
     exclude: Gitignore,
+    /// The ignore files that were read, by the paths they were read from, each
+    /// with the path it is named by to a caller ([`Spelling`]).
+    names: HashMap<PathBuf, PathBuf>,
+}
+
+/// How the directories above a project are named to a caller.
+///
+/// The rules above a project are those of directories as the file system
+/// resolves them: that is where git finds a repository, and what a boundary is
+/// made of. A resolved path is not one to show: it need not be the path the
+/// caller knows the project by (`/private/var/...` for `/var/...`), and on
+/// Windows it has a form (`\\?\C:\...`) hardly a tool takes. So a directory above
+/// the project is named the way the caller spelled the project, as far as that
+/// spelling leads to it: by the path that has as many names less than the
+/// project as was given as the resolved directory has less than the resolved
+/// project, if that is the same directory. Where it is not (the project was named
+/// through a link that leads elsewhere), the resolved path is shown, in its usual
+/// form.
+struct Spelling<'a> {
+    /// The project as it was given, absolute.
+    root: PathBuf,
+    resolved_root: &'a Path,
+    /// Who says what a path above the project as it was given resolves to: the
+    /// file system, or, for a scan that keeps to its project and looks at nothing
+    /// it has not placed inside what it may read, the boundary around that.
+    asked: Option<&'a Boundary>,
+}
+
+impl Spelling<'_> {
+    /// The name to show for `directory`, a directory above the project as the
+    /// file system resolves it.
+    fn of(&self, directory: &Path) -> PathBuf {
+        let levels_up = self
+            .resolved_root
+            .ancestors()
+            .position(|above| above == directory);
+        let as_given = levels_up.and_then(|levels_up| self.root.ancestors().nth(levels_up));
+        let resolved = usual_form(directory);
+        let leads_there = |as_given: &Path| match self.asked {
+            None => as_given
+                .canonicalize()
+                .is_ok_and(|leads_to| leads_to == directory),
+            Some(boundary) => {
+                matches!(boundary.locate(as_given), Place::Inside(leads_to) if leads_to == directory)
+            }
+        };
+        match as_given {
+            Some(as_given) if usual_form(as_given) == resolved || leads_there(as_given) => {
+                as_given.to_path_buf()
+            }
+            _ => resolved,
+        }
+    }
+}
+
+/// `path`, a path the file system has resolved, in the form paths usually have.
+/// On Windows that is `C:\dir` for `\\?\C:\dir` and `\\server\share\dir` for
+/// `\\?\UNC\server\share\dir` (the verbatim form, which resolving produces);
+/// everywhere else it is the path.
+fn usual_form(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let mut components = path.components();
+        let usual_prefix = match components.next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::VerbatimDisk(letter) => Some(format!("{}:", char::from(letter))),
+                Prefix::VerbatimUNC(server, share) => Some(format!(
+                    r"\\{}\{}",
+                    server.to_string_lossy(),
+                    share.to_string_lossy()
+                )),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(prefix) = usual_prefix {
+            let mut usual = PathBuf::from(prefix);
+            usual.extend(components);
+            return usual;
+        }
+    }
+    path.to_path_buf()
 }
 
 /// The rules of the ignore files of one directory above a project.
@@ -295,7 +385,17 @@ impl Above {
             resolved_root: PathBuf::new(),
             levels: Vec::new(),
             exclude: Gitignore::empty(),
+            names: HashMap::new(),
         }
+    }
+
+    /// The path the ignore file that was read from `read_from` is named by to a
+    /// caller.
+    fn name_of(&self, read_from: &Path) -> PathBuf {
+        self.names
+            .get(read_from)
+            .cloned()
+            .unwrap_or_else(|| usual_form(read_from))
     }
 
     /// The rules above the project at `root` as git has them: the `.ignore` and
@@ -320,10 +420,20 @@ impl Above {
         else {
             return Self::none();
         };
-        let read = |directory: &Path, name: &str| {
+        let spelling = Spelling {
+            root: std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf()),
+            resolved_root: &resolved_root,
+            asked: None,
+        };
+        let mut names = HashMap::new();
+        let mut read = |directory: &Path, name: &str| {
             let file = directory.join(name);
             match file.exists() {
-                true => rules_of_file(directory, &file),
+                true => {
+                    let rules = rules_of_file(directory, &file);
+                    names.insert(file, spelling.of(directory).join(name));
+                    rules
+                }
                 false => Gitignore::empty(),
             }
         };
@@ -331,19 +441,24 @@ impl Above {
             .ancestors()
             .skip(1)
             .take_while(|directory| directory.starts_with(repository))
-            .filter_map(|directory| Level::of(directory, read))
+            .filter_map(|directory| Level::of(directory, &mut read))
             .collect();
         // Where the walk looks for it in a directory of the project: a worktree
         // and a submodule, whose `.git` is a file, keep it elsewhere.
-        let exclude = vcs::exclude_file(repository);
-        let exclude = match exclude.is_file() {
-            true => rules_of_file(repository, &exclude),
+        let exclude_file = vcs::exclude_file(repository);
+        let exclude = match exclude_file.is_file() {
+            true => {
+                let rules = rules_of_file(repository, &exclude_file);
+                names.insert(exclude_file, vcs::exclude_file(&spelling.of(repository)));
+                rules
+            }
             false => Gitignore::empty(),
         };
         Self {
             resolved_root,
             levels,
             exclude,
+            names,
         }
     }
 
@@ -370,11 +485,23 @@ impl Above {
         if vcs::has_repository(&resolved_root) {
             return Self::none();
         }
-        let read = |directory: &Path, name: &str| match regular_file_within(
+        let spelling = Spelling {
+            root: std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf()),
+            resolved_root: &resolved_root,
+            asked: Some(readable),
+        };
+        let mut names = HashMap::new();
+        let mut read = |directory: &Path, name: &str| match regular_file_within(
             readable,
             &directory.join(name),
         ) {
-            Some(file) => rules_of_file(directory, &file),
+            Some(file) => {
+                let rules = rules_of_file(directory, &file);
+                // Named as the ignore file of its directory, also where it is a
+                // link and was read from the file the link leads to.
+                names.insert(file, spelling.of(directory).join(name));
+                rules
+            }
             None => Gitignore::empty(),
         };
         let mut levels = Vec::new();
@@ -384,7 +511,7 @@ impl Above {
             if !matches!(readable.locate(directory), Place::Inside(_)) {
                 break;
             }
-            levels.extend(Level::of(directory, read));
+            levels.extend(Level::of(directory, &mut read));
             if vcs::has_repository(directory) {
                 break;
             }
@@ -393,6 +520,7 @@ impl Above {
             resolved_root,
             levels,
             exclude: Gitignore::empty(),
+            names,
         }
     }
 
@@ -436,7 +564,7 @@ impl Above {
 impl Level {
     /// The rules of the ignore files of `directory`, which `read` reads; `None`
     /// if it has none.
-    fn of(directory: &Path, read: impl Fn(&Path, &str) -> Gitignore) -> Option<Self> {
+    fn of(directory: &Path, mut read: impl FnMut(&Path, &str) -> Gitignore) -> Option<Self> {
         let level = Self {
             ignore: read(directory, ".ignore"),
             gitignore: read(directory, ".gitignore"),
@@ -773,7 +901,9 @@ mod tests {
                 .collect();
             hidden
         };
-        let resolved = repo.canonicalize().unwrap();
+        // The files are named as the project was named, not as the file system
+        // resolves the way to them (which need not be the same: `/var` on macOS).
+        let resolved = &repo;
         // `.env`, `server.pem`, `main.log`, `build`, `vendor`, `src/.env`,
         // `src/deep/key.pem`, `src/deep/trace.log`, `src/generated/code.rs` by the
         // `.gitignore` of the repository (`kept.log` and `keep.rs` are taken back
@@ -802,6 +932,114 @@ mod tests {
         assert_eq!(hidden(kept_within(&backend), &backend), []);
         assert_eq!(hidden(scanner(), &repo), []);
         assert_eq!(hidden(scanner().with_ignore_files(false), &backend), []);
+    }
+
+    /// An ignore file above the project is named the way the project was named,
+    /// as far as that spelling leads to it; where the project was named through
+    /// a link that leads elsewhere, by the path the file system resolves it to.
+    /// A scan that keeps to its project asks the boundary it may read inside, not
+    /// the file system.
+    #[cfg(unix)]
+    #[test]
+    fn an_ignore_file_above_the_project_is_named_as_the_project_was_named() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let resolved = dir.path().canonicalize().unwrap();
+        // A spelling of the temporary directory that is not the resolved one.
+        let spelled = resolved.join("spelled");
+        symlink(&resolved, &spelled).unwrap();
+        for base in [&resolved, &spelled] {
+            write(base, "repo/.git/HEAD", "ref: refs/heads/main\n");
+            write(base, "repo/.gitignore", "*.log\n");
+            write(base, "repo/project/a.log", "log\n");
+        }
+        symlink(resolved.join("repo/project"), resolved.join("elsewhere")).unwrap();
+        let named = |scanner: DirectoryScanner, root: &Path| {
+            let listing = scanner
+                .scan(
+                    &ScanRequest::project(root, None),
+                    &CancellationToken::new(),
+                    |_| {},
+                )
+                .unwrap();
+            let files: Vec<PathBuf> = listing
+                .hidden_from_above
+                .into_iter()
+                .map(|hidden| hidden.ignore_file)
+                .collect();
+            files
+        };
+
+        for base in [&resolved, &spelled] {
+            assert_eq!(
+                named(scanner(), &base.join("repo/project")),
+                [base.join("repo/.gitignore")]
+            );
+        }
+        // The link is no spelling of the directory above the project.
+        assert_eq!(
+            named(scanner(), &resolved.join("elsewhere")),
+            [resolved.join("repo/.gitignore")]
+        );
+        // Keeping to the project: the same, by the rule of the boundary.
+        for base in [&resolved, &spelled] {
+            assert_eq!(
+                named(kept_within(&resolved), &base.join("repo/project")),
+                [base.join("repo/.gitignore")]
+            );
+        }
+        assert_eq!(
+            named(kept_within(&resolved), &resolved.join("elsewhere")),
+            [resolved.join("repo/.gitignore")]
+        );
+    }
+
+    /// The form a resolved path is shown in is the one paths usually have.
+    #[test]
+    fn a_resolved_path_is_shown_in_its_usual_form() {
+        #[cfg(windows)]
+        for (resolved, usual) in [
+            (
+                r"\\?\C:\Users\me\repo\.gitignore",
+                r"C:\Users\me\repo\.gitignore",
+            ),
+            (r"\\?\C:\", r"C:\"),
+            (r"\\?\UNC\server\share\repo", r"\\server\share\repo"),
+            (r"C:\Users\me", r"C:\Users\me"),
+            (r"\\server\share\repo", r"\\server\share\repo"),
+        ] {
+            assert_eq!(
+                usual_form(Path::new(resolved)),
+                Path::new(usual),
+                "{resolved}"
+            );
+        }
+        #[cfg(not(windows))]
+        assert_eq!(
+            usual_form(Path::new("/private/var/repo")),
+            Path::new("/private/var/repo")
+        );
+        // On every system: what a scan names is never in the verbatim form.
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap().join("repo");
+        write(&repo, ".git/HEAD", "ref: refs/heads/main\n");
+        write(&repo, ".gitignore", "*.log\n");
+        write(&repo, "project/a.log", "log\n");
+        let listing = scanner()
+            .scan(
+                &ScanRequest::project(usual_form(&repo.join("project")), None),
+                &CancellationToken::new(),
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(listing.hidden_from_above.len(), 1);
+        let named = listing.hidden_from_above[0].ignore_file.to_string_lossy();
+        assert!(!named.starts_with(r"\\?\"), "{named}");
+        assert_eq!(
+            listing.hidden_from_above[0].ignore_file,
+            usual_form(&repo.join(".gitignore"))
+        );
     }
 
     /// The custom patterns of a scan are reported as active by the entries they
