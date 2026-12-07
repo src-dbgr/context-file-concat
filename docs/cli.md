@@ -8,6 +8,7 @@
 
 The tool holds no logic of its own. It reads its arguments, hands them to the facade of the core (`cfc_core::Concat`, see [`crates/cfc-core`](../crates/cfc-core/README.md)) and writes what comes back; which files are taken, how they are decoded and what a document looks like is decided by the core, for the tool exactly as for the desktop application.
 
+- [Install](#install), with the [package managers](#package-managers)
 - [Commands](#commands)
 - [Streams](#streams)
 - [Exit codes](#exit-codes)
@@ -16,6 +17,42 @@ The tool holds no logic of its own. It reads its arguments, hands them to the fa
 - [The output file](#the-output-file)
 - [Signals and a closed pipe](#signals-and-a-closed-pipe)
 - [For tools that run `cfc`](#for-tools-that-run-cfc)
+
+## Install
+
+`cfc` is released together with the MCP server [`cfc-mcp`](./mcp.md): one archive for a platform, `cfc-<version>-<target>.tar.gz` (`.zip` for Windows), holds both. The targets are `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-musl` (linked statically, runs on any distribution), `x86_64-unknown-linux-gnu` and `x86_64-pc-windows-msvc`.
+
+- **Download.** Take the archive for your platform from the [releases](https://github.com/src-dbgr/context-file-concat/releases/latest), unpack it and put `cfc` and `cfc-mcp` on your `PATH`. `SHA256SUMS` on the same page holds the checksums (`sha256sum -c SHA256SUMS --ignore-missing`). On macOS a downloaded binary is quarantined: `xattr -d com.apple.quarantine cfc cfc-mcp`.
+- **From source**, with the [Rust toolchain](https://www.rust-lang.org/tools/install) and nothing else: `cargo build --release --locked -p cfc-cli` (and `-p cfc-mcp`); the binaries are in `target/release`.
+- **With a package manager**, below.
+
+### Package managers
+
+**`cargo binstall`** ([cargo-binstall](https://github.com/cargo-bins/cargo-binstall)) installs the binaries of a release into `~/.cargo/bin` without compiling them:
+
+```sh
+cargo binstall --git https://github.com/src-dbgr/context-file-concat cfc-cli    # cfc
+cargo binstall --git https://github.com/src-dbgr/context-file-concat cfc-mcp    # cfc-mcp
+```
+
+The crates are not on crates.io, hence `--git`: binstall reads the manifest of the crate on the default branch of the repository, which says where the archives are (the tag of 0.7.0 does not say it yet, its archives are found all the same), and fetches the archive of the version that manifest names. Where there is no archive for that (a platform no release is built for, such as Linux on ARM, or the time between a new version on the branch and its release) it offers to build from source, which is what `cargo install --git` does.
+
+Once set up, **Homebrew** (macOS on Apple Silicon and Intel, Linux on x86_64) and **winget** (Windows on x86_64) each install both binaries:
+
+```sh
+brew install src-dbgr/tap/cfc
+winget install src-dbgr.cfc
+```
+
+> **Not set up yet.** Neither command works today: the first needs the tap `src-dbgr/homebrew-tap`, which does not exist yet, the second a package winget has accepted, which has not been handed in yet. Until this note is gone, use one of the other ways.
+
+How a release reaches them, with nothing done by hand:
+
+- **`cargo binstall`** reads `[package.metadata.binstall]` in the manifests of `cfc-cli` and `cfc-mcp`: the name of the archive and the place of a binary in it. A release has nothing to do for it, the version is that of the manifest (a release whose tag is another version fails before it builds). The name of an archive and what it holds are decided by `scripts/package-cfc.sh` alone; CI packs the archive of every target with it and holds the metadata against each (`scripts/check-binstall-metadata.sh`), and so does the release with the archives it publishes.
+- **Homebrew** reads `Formula/cfc.rb` in the tap, with the checksums of the three archives it installs from. A release writes the formula anew from its version and its `SHA256SUMS` (`scripts/homebrew-formula.sh`) and pushes it to the tap, unless the tap has a newer version already.
+- **winget** reads the manifest of the version in [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs). A release writes the manifest of its version from its `SHA256SUMS` (`scripts/winget-manifest.sh`) and opens a pull request with it there, unless winget has the version or a pull request for it is open already; the version can be installed once the maintainers of winget have merged it.
+
+The last two are the jobs of [`.github/workflows/package-managers.yml`](../.github/workflows/package-managers.yml), which runs after a release is published and says in its head which secret each needs; without the secret a job shows what it would have handed over and does nothing more. A prerelease reaches neither. The workflow can also be started by hand for the tag of a published release, which is how the first version gets to the tap and to winget; a second run for the same version changes nothing. CI writes the formula and the manifest for archives it packed itself and holds them against these: the downloads, the checksums, the files they name (`scripts/check-package-managers.sh`).
 
 ## Commands
 
