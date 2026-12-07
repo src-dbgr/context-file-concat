@@ -11,6 +11,10 @@
 
   Tests hold both against `git ls-files --others --exclude-standard` in repositories git has made (where git is installed). Unchanged: a run that keeps to its project (the MCP server) reads neither the exclude file nor the global gitignore.
 
+### Documentation
+
+- `docs/cli.md` says which paths have the separators of the platform. It said so for `path` and that `relative_path` always has `/`, and nothing about `display_path`, while every example shows `/`: an editor plugin that compared `display_path` with a text built with `/` worked everywhere but on Windows, where it is `project\src\main.rs`. A new section, Path separators, lists every path of the JSON, of the progress events, of the document (the path that heads the block of a file is `display_path`) and of the lines of `cfc plan` for both kinds of platform, with a Windows example, and says what to compare (`relative_path`). Nothing in the output changes.
+
 ## [0.7.0] - 2026-12-06
 
 ### Highlights
