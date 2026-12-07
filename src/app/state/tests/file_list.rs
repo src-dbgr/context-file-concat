@@ -147,6 +147,79 @@ fn test_the_search_brings_the_number_of_a_scan_ended_by_a_cancel_up_to_date() {
     );
 }
 
+/// A cancellation that comes when the scan has repeated its search (in the moment
+/// before the scan is reported as complete) has the final number, and no search to
+/// wait for: a search that is started later, for another query, is not the business
+/// of that scan and leaves its notice alone.
+#[test]
+fn test_a_cancel_after_the_repeated_search_waits_for_no_search() {
+    let (mut state, token) = state_after_walk();
+    state.content_search_query = "needle".to_string();
+    state.set_filtered_file_list(vec![scanned_file("/p/a/x.txt")]);
+    state.repeated_search_has_ended(&token);
+
+    state.cancel_current_scan();
+    let complete = StatusNotice::IndexingComplete { visible_items: 1 };
+    assert_eq!(state.status, complete);
+
+    // The user enters another query; its search ends and filters the list anew.
+    state.content_search_query = "other".to_string();
+    let search = state.begin_content_search();
+    assert!(state.finish_content_search(&search, HashSet::new()));
+    state.set_filtered_file_list(Vec::new());
+    state.recount_after_content_search();
+    assert_eq!(state.status, complete);
+}
+
+/// The exception: a search that is running at that moment (a query entered while
+/// the scan repeated the search for the one before) is still to deliver for the
+/// list of the scan, and brings the number up to date.
+#[test]
+fn test_a_cancel_after_the_repeated_search_waits_for_a_search_that_is_running() {
+    let (mut state, token) = state_after_walk();
+    state.content_search_query = "needle".to_string();
+    state.set_filtered_file_list(vec![scanned_file("/p/a/x.txt")]);
+    let newer = state.begin_content_search();
+    state.repeated_search_has_ended(&token);
+
+    state.cancel_current_scan();
+    assert_eq!(
+        state.status,
+        StatusNotice::IndexingComplete { visible_items: 1 }
+    );
+
+    assert!(state.finish_content_search(&newer, HashSet::new()));
+    state.set_filtered_file_list(Vec::new());
+    state.recount_after_content_search();
+    assert_eq!(
+        state.status,
+        StatusNotice::IndexingComplete { visible_items: 0 }
+    );
+}
+
+/// What a stale scan says about its search is not about the scan that is running.
+#[test]
+fn test_the_repeated_search_of_a_stale_scan_does_not_count() {
+    let (mut state, stale) = state_after_walk();
+    let token = state.begin_scan();
+    state.begin_scan_walk(&token);
+    state.replace_with_shallow_file_list(Path::new("/p"), vec![scanned_file("/p/f.txt")]);
+    assert!(state.complete_scanned_file_list(&token, HashSet::new()));
+    state.content_search_query = "needle".to_string();
+    state.set_filtered_file_list(vec![scanned_file("/p/f.txt")]);
+    state.repeated_search_has_ended(&stale);
+
+    state.cancel_current_scan();
+    state.set_filtered_file_list(Vec::new());
+    state.recount_after_content_search();
+
+    // The search of the running scan was still to come, and has been waited for.
+    assert_eq!(
+        state.status,
+        StatusNotice::IndexingComplete { visible_items: 0 }
+    );
+}
+
 /// The number of a scan that a cancellation ended as complete is only brought up to
 /// date for as long as the notice is the one of that scan.
 #[test]

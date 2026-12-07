@@ -560,6 +560,58 @@ fn snapshot_of_a_huge_expanded_project_is_bounded_by_the_window() {
     }
 }
 
+/// The times the test above prints, held against a budget: for a look at whether a
+/// click or a scroll in a huge project has become slower, which the counters of that
+/// test cannot tell (they say that no pass over the tree is made, not how long what
+/// is left takes).
+///
+/// On request, because a time on the wall clock is not something the suite can
+/// assert on a machine that is busy:
+///
+///     cargo test --release -p context-file-concat --lib \
+///         updates_of_a_huge_project_stay_within_their_time_budget -- --ignored --nocapture
+///
+/// In a release build each of the updates takes well under a millisecond. The budget
+/// is fifty times that, and each update gets five attempts of which the fastest
+/// counts, so a thread that is kept from running for a moment does not fail it.
+#[test]
+#[ignore = "a time budget, run on request"]
+fn updates_of_a_huge_project_stay_within_their_time_budget() {
+    const BUDGET: Duration = Duration::from_millis(50);
+    const ATTEMPTS: usize = 5;
+
+    let mut state = expanded_project(50, 500, 20);
+    state.tree_view.set_viewport(Viewport::new(0, 200));
+    generate_ui_state(&state);
+
+    let mut fastest = |what: &str, change: &mut dyn FnMut(&mut AppState, usize)| {
+        let took = (0..ATTEMPTS)
+            .map(|attempt| {
+                change(&mut state, attempt);
+                let cost = cost_of_snapshot(&state);
+                cost.build + cost.serialize
+            })
+            .min()
+            .expect("at least one attempt");
+        println!("  {what}: {took:?}");
+        assert!(
+            took < BUDGET,
+            "{what} took {took:?}, the budget is {BUDGET:?}"
+        );
+    };
+
+    fastest("click on a checkbox", &mut |state, attempt| {
+        state.selected_files.insert(PathBuf::from(format!(
+            "/root/package_000/module_000/source_file_{attempt:02}.rs"
+        )));
+    });
+    fastest("scroll (setViewport)", &mut |state, attempt| {
+        state
+            .tree_view
+            .set_viewport(Viewport::new(400_000 - attempt * 50_000, 200));
+    });
+}
+
 /// The size of a snapshot follows the window, not the project: the same window on a
 /// project twenty times as large is the same payload.
 #[test]
