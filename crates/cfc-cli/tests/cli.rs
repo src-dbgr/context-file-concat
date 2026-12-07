@@ -101,10 +101,9 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_cfc"));
-    // What `cfc` asks git is answered the same on every machine.
-    cfc_test_support::repository::without_the_configuration_of_the_machine(&mut command);
-    let mut child = command
+    // What `cfc` reads of a home directory, and what the git it asks reads there,
+    // is the same on every machine: nothing.
+    let mut child = cfc_test_support::repository::at_no_home(env!("CARGO_BIN_EXE_cfc"))
         .args(arguments)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

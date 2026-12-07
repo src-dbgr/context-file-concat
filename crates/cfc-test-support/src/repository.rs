@@ -6,6 +6,7 @@
 //! tests must not be skipped (CI, which sets `CI`), a machine without git fails
 //! the test instead.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -56,7 +57,7 @@ impl Repository {
     /// Runs git in the repository and returns what it wrote. Panics, with what git
     /// said, if it fails.
     pub fn git(&self, arguments: &[&str]) -> String {
-        let output = isolated(Command::new("git"))
+        let output = at_no_home("git")
             .current_dir(&self.root)
             .args(arguments)
             .output()
@@ -86,28 +87,35 @@ impl Repository {
 
 /// `true` if this machine has a git that runs.
 pub fn available() -> bool {
-    isolated(Command::new("git"))
+    at_no_home("git")
         .arg("--version")
         .output()
         .is_ok_and(|output| output.status.success())
 }
 
-/// Keeps what the machine and its user have configured for git from every git
-/// `command` starts, itself or through what it runs: a test answers the same on
-/// every machine. For the programs a test starts that ask git.
-pub fn without_the_configuration_of_the_machine(command: &mut Command) {
+/// A command that runs in a home directory of the test, for git and for every
+/// program that asks git (`cfc`, the MCP server) alike: the configuration of git
+/// and the global gitignore are those of `home`, and nothing of the machine, of
+/// its user or of the process that runs the tests has a say. A test answers the
+/// same on every machine.
+///
+/// The configuration of the user is `home/.gitconfig`, the global ignore file
+/// `home/.config/git/ignore`; a test writes them if it wants any. There is none
+/// of the system, and no repository named by the environment (a test may run
+/// inside a hook of git).
+pub fn at_home(home: &Path, program: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(program);
     command
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0");
-}
-
-/// `command` without what the machine and the surroundings of the test would tell
-/// git: no configuration of the user or the system, and no repository named by the
-/// environment (a test may run inside a hook of git).
-fn isolated(mut command: Command) -> Command {
     for variable in [
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
         "GIT_DIR",
         "GIT_WORK_TREE",
         "GIT_INDEX_FILE",
@@ -118,6 +126,14 @@ fn isolated(mut command: Command) -> Command {
     ] {
         command.env_remove(variable);
     }
-    without_the_configuration_of_the_machine(&mut command);
     command
+}
+
+/// [`at_home`] in a home directory that is not there, for a test that has nothing
+/// to configure: there is no configuration at all.
+pub fn at_no_home(program: impl AsRef<OsStr>) -> Command {
+    at_home(
+        &std::env::temp_dir().join("cfc-tests-home-that-is-not-there"),
+        program,
+    )
 }

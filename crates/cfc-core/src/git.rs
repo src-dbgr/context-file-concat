@@ -10,7 +10,8 @@
 //! - **A fixed number of processes per question**, whatever the number of files:
 //!   one that resolves the revision, one that lists what differs from it, one that
 //!   lists the files git has not been told about, and, when a document with the
-//!   diff is built, one that writes the diff. (A run that keeps to its project
+//!   diff is built, one that writes the diff. One more hashes the binary files
+//!   that may only have been touched, if there are any. (A run that keeps to its project
 //!   asks two more questions first, see [`Confinement`].)
 //! - **No shell, and nothing of the caller as an option.** The arguments are an
 //!   array of this file's own words. The one text of a caller, the revision, must
@@ -53,7 +54,7 @@ use crate::changes::{
 use crate::file_handler::decode_any_text;
 use crate::ignore_files::usual_form;
 use crate::{vcs, CancellationToken, CoreError, Place};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -93,7 +94,20 @@ const NOT_PASSED_ON: [&str; 12] = [
 
 /// The transports git knows by name. None is allowed: nothing is to be fetched,
 /// and a repository can name a program as a transport (`ext::`).
-const TRANSPORTS: [&str; 6] = ["ext", "file", "http", "https", "ssh", "git"];
+const TRANSPORTS: [&str; 9] = [
+    "ext", "fd", "file", "ftp", "ftps", "git", "http", "https", "ssh",
+];
+
+/// Where git is told to look for hooks, so that it finds none: this program, a
+/// file, below which there is nothing on any platform. (A name like `/dev/null`
+/// is a path only where there is such a thing.) Should the program not know where
+/// it is, the name that is nothing where it is one.
+fn no_hooks() -> OsString {
+    std::env::current_exe()
+        .ok()
+        .filter(|program| program.is_file())
+        .map_or_else(|| OsString::from(NO_FILE), OsString::from)
+}
 
 /// The oldest git a run that keeps to its project asks: the first that fetches
 /// nothing when it is told so (`GIT_NO_LAZY_FETCH`), whatever the repository
@@ -144,9 +158,10 @@ pub(crate) fn changes(
     match &commit {
         Some(commit) => {
             let listing = git.listing(commit, request.since.as_deref(), cancel)?;
-            let tracked = parse_listing(&listing).map_err(|problem| {
+            let mut tracked = parse_listing(&listing).map_err(|problem| {
                 git.failure(format!("git diff answered unexpectedly: {problem}"))
             })?;
+            git.without_the_untouched(&mut tracked, cancel)?;
             for file in tracked {
                 // A name that is no path of the project names no file of it.
                 let Some(path) = path_of(file.path).map(|path| git.root.join(path)) else {
@@ -397,13 +412,15 @@ impl Git {
             .env("GIT_CONFIG_SYSTEM", NO_FILE)
             .env("GIT_CONFIG_NOSYSTEM", "1");
         command.args(["--no-pager", "--no-optional-locks"]);
+        // No hook: git runs one where it writes the index.
+        let mut hooks = OsString::from("core.hooksPath=");
+        hooks.push(no_hooks());
+        command.arg("-c").arg(hooks);
         let mut set = |setting: &str| {
             command.args(["-c", setting]);
         };
         set("core.quotePath=false");
         set("core.fsmonitor=false");
-        // No hook: `git diff` runs one where it writes the index.
-        set(&format!("core.hooksPath={NO_FILE}"));
         // And it does not write the index, see `parse_listing`.
         set("diff.autoRefreshIndex=false");
         // A directory of the project that looks like a repository is none.
@@ -450,8 +467,22 @@ impl Git {
         cancel: &CancellationToken,
         consume: impl FnOnce(&mut dyn BufRead) -> Result<T, CoreError> + Send,
     ) -> Result<Finished<T>, CoreError> {
+        self.run_fed(arguments, &[], cancel, consume)
+    }
+
+    /// [`run`](Self::run), with `input` for git to read, if there is any.
+    fn run_fed<T: Send>(
+        &self,
+        arguments: &[OsString],
+        input: &[u8],
+        cancel: &CancellationToken,
+        consume: impl FnOnce(&mut dyn BufRead) -> Result<T, CoreError> + Send,
+    ) -> Result<Finished<T>, CoreError> {
         let mut command = self.command();
         command.args(arguments);
+        if !input.is_empty() {
+            command.stdin(Stdio::piped());
+        }
         let mut child = command.spawn().map_err(|error| {
             self.failure(format!(
                 "git is needed to tell what has changed and could not be started ({error}): \
@@ -459,6 +490,7 @@ impl Git {
             ))
         })?;
         let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+        let stdin = child.stdin.take();
         let end = |child: &mut std::process::Child| {
             let _ = child.kill();
             let _ = child.wait();
@@ -469,6 +501,14 @@ impl Git {
             // through: git is at its end then, or its answer is not wanted any more
             // (the pipe is closed with the thread).
             let (through, answered) = mpsc::channel::<()>();
+            if let Some(mut stdin) = stdin {
+                // Written beside the reading, and closed when all of it is written.
+                // Without the thread git reads nothing, and says so by failing.
+                let _ = thread::Builder::new().spawn_scoped(scope, move || {
+                    use std::io::Write;
+                    let _ = stdin.write_all(input);
+                });
+            }
             let reading = thread::Builder::new()
                 .spawn_scoped(scope, move || {
                     let _through = through;
@@ -631,7 +671,11 @@ impl Git {
         since: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<Vec<u8>, CoreError> {
-        let arguments = Self::comparison(&["--raw", "--numstat", "-z"], commit, since.is_some());
+        let arguments = Self::comparison(
+            &["--raw", "--no-abbrev", "--numstat", "-z"],
+            commit,
+            since.is_some(),
+        );
         let finished = self.run(&arguments, cancel, everything)?;
         if finished.status.success() {
             return Ok(finished.answer);
@@ -648,6 +692,50 @@ impl Git {
             }
             _ => Err(self.failed(&finished.stderr, finished.status)),
         }
+    }
+
+    /// Takes out of `files` those that [`parse_listing`] could not tell to have
+    /// changed and that have not: binary files that are listed as modified, for
+    /// which git has a count whatever is in them. Git is asked what each of them
+    /// would be recorded as now, all of them in one process, and a file that would
+    /// be recorded as what it was has not changed. No process if there is no
+    /// such file.
+    ///
+    /// The files are hashed as the comparison reads them: by a run that reads
+    /// wherever it is led with the filters of the repository, by one that keeps
+    /// to its project without any. A question git cannot answer (a file is gone
+    /// since it was listed) leaves the files listed.
+    fn without_the_untouched(
+        &self,
+        files: &mut Vec<Tracked<'_>>,
+        cancel: &CancellationToken,
+    ) -> Result<(), CoreError> {
+        let mut names = Vec::new();
+        for file in files.iter().filter(|file| file.unchanged_if.is_some()) {
+            c_quoted(b"", file.path, &mut names);
+            names.push(b'\n');
+        }
+        if names.is_empty() {
+            return Ok(());
+        }
+        let arguments: &[&str] = match self.confinement {
+            Some(_) => &["hash-object", "--no-filters", "--stdin-paths"],
+            None => &["hash-object", "--stdin-paths"],
+        };
+        let finished = self.run_fed(&words(arguments), &names, cancel, everything)?;
+        if !finished.status.success() {
+            return Ok(());
+        }
+        let mut recorded_now = finished
+            .answer
+            .split(|&byte| byte == b'\n')
+            .map(|object| object.strip_suffix(b"\r").unwrap_or(object));
+        // One object per name, in the order of the names.
+        files.retain(|file| match file.unchanged_if {
+            Some(recorded) => recorded_now.next() != Some(recorded),
+            None => true,
+        });
+        Ok(())
     }
 
     /// The diff of the wanted files of `query`, each by its path: the parts of
@@ -801,6 +889,10 @@ struct Tracked<'a> {
     path: &'a [u8],
     /// The name it had before, if it was renamed.
     from: Option<&'a [u8]>,
+    /// For a file the listing cannot tell to have changed (a binary file that is
+    /// listed as modified): the object it was recorded as. It has changed unless
+    /// it would be recorded as that again.
+    unchanged_if: Option<&'a [u8]>,
 }
 
 impl Tracked<'_> {
@@ -828,9 +920,9 @@ impl Tracked<'_> {
 /// record for every file whose time stamp differs from the one the index knows,
 /// also where the content is what it was. Those are told by the count: git has
 /// none for a file that is listed as modified and in which nothing differs, mode
-/// included. Such a record is no change and is left out. (A binary file is not
-/// compared line by line and has a count whatever is in it: one whose time stamp
-/// alone has changed stays listed.)
+/// included. Such a record is no change and is left out. A binary file is not
+/// compared line by line and has a count whatever is in it: for one that is listed
+/// as modified the listing cannot tell, and says so ([`Tracked::unchanged_if`]).
 fn parse_listing(output: &[u8]) -> Result<Vec<Tracked<'_>>, String> {
     fn field<'a>(rest: &mut &'a [u8]) -> Result<&'a [u8], String> {
         let end = memchr::memchr(0, rest).ok_or("a record that does not end")?;
@@ -840,14 +932,18 @@ fn parse_listing(output: &[u8]) -> Result<Vec<Tracked<'_>>, String> {
     }
     let mut rest = output;
     // The records, each with whether it could be one of a file in which nothing
-    // differs: listed as modified, with the mode it had.
-    let mut files: Vec<(Tracked<'_>, bool)> = Vec::new();
+    // differs: listed as modified, with the mode it had. And with the object it
+    // was recorded as, if git has not said what it is now (it does not, for a
+    // file it has not hashed) and it is a file (what a link is recorded as is
+    // where it leads, not what is there).
+    let mut files: Vec<(Tracked<'_>, bool, Option<&[u8]>)> = Vec::new();
     while rest.first() == Some(&b':') {
         let record = field(&mut rest)?;
         let mut words = record[1..].split(|&byte| byte == b' ');
         let (before, after) = (words.next(), words.next());
+        let (recorded, now) = (words.next(), words.next());
         let status = words
-            .next_back()
+            .next()
             .and_then(|status| status.first().copied())
             .ok_or("a record without a status")?;
         let first = field(&mut rest)?;
@@ -856,14 +952,25 @@ fn parse_listing(output: &[u8]) -> Result<Vec<Tracked<'_>>, String> {
             _ => (first, None),
         };
         let may_be_the_same = status == b'M' && before.is_some() && before == after;
-        files.push((Tracked { status, path, from }, may_be_the_same));
+        let not_hashed = now.is_some_and(|now| now.iter().all(|&digit| digit == b'0'));
+        let recorded = recorded.filter(|_| not_hashed && before != Some(b"120000"));
+        let file = Tracked {
+            status,
+            path,
+            from,
+            unchanged_if: None,
+        };
+        files.push((file, may_be_the_same, recorded));
     }
-    let mut counted: HashSet<&[u8]> = HashSet::new();
+    // The files git has a count for, each with whether the count is that of a
+    // binary file, which is none (`-`).
+    let mut counted: HashMap<&[u8], bool> = HashMap::new();
     while rest
         .first()
         .is_some_and(|byte| byte.is_ascii_digit() || *byte == b'-')
     {
         let count = field(&mut rest)?;
+        let binary = count.starts_with(b"-");
         let name = count
             .splitn(3, |&byte| byte == b'\t')
             .nth(2)
@@ -872,10 +979,10 @@ fn parse_listing(output: &[u8]) -> Result<Vec<Tracked<'_>>, String> {
             // A rename: the two names follow, and it is listed whatever its count.
             true => {
                 field(&mut rest)?;
-                counted.insert(field(&mut rest)?);
+                counted.insert(field(&mut rest)?, binary);
             }
             false => {
-                counted.insert(name);
+                counted.insert(name, binary);
             }
         }
     }
@@ -884,8 +991,16 @@ fn parse_listing(output: &[u8]) -> Result<Vec<Tracked<'_>>, String> {
     }
     Ok(files
         .into_iter()
-        .filter(|(file, may_be_the_same)| !may_be_the_same || counted.contains(file.path))
-        .map(|(file, _)| file)
+        .filter_map(|(mut file, may_be_the_same, recorded)| {
+            if !may_be_the_same {
+                return Some(file);
+            }
+            // Counted as a binary file: whether it has changed is yet to be told.
+            if *counted.get(file.path)? {
+                file.unchanged_if = recorded;
+            }
+            Some(file)
+        })
         .collect())
 }
 
@@ -906,37 +1021,41 @@ const UNMERGED: &[u8] = b"* Unmerged path ";
 /// put in double quotes with its prefix, and such bytes are escaped as C writes
 /// them. (Bytes beyond ASCII are left alone: git is asked not to quote them.)
 fn header(before: &[u8], after: &[u8]) -> Vec<u8> {
-    fn quoted(prefix: &[u8], name: &[u8], line: &mut Vec<u8>) {
-        let plain = |byte: &u8| *byte >= 0x20 && *byte != 0x7f && *byte != b'"' && *byte != b'\\';
-        if name.iter().all(plain) {
-            line.extend_from_slice(prefix);
-            line.extend_from_slice(name);
-            return;
-        }
-        line.push(b'"');
-        line.extend_from_slice(prefix);
-        for &byte in name {
-            match byte {
-                0x07 => line.extend_from_slice(b"\\a"),
-                0x08 => line.extend_from_slice(b"\\b"),
-                b'\t' => line.extend_from_slice(b"\\t"),
-                b'\n' => line.extend_from_slice(b"\\n"),
-                0x0b => line.extend_from_slice(b"\\v"),
-                0x0c => line.extend_from_slice(b"\\f"),
-                b'\r' => line.extend_from_slice(b"\\r"),
-                b'"' => line.extend_from_slice(b"\\\""),
-                b'\\' => line.extend_from_slice(b"\\\\"),
-                byte if plain(&byte) => line.push(byte),
-                byte => line.extend_from_slice(format!("\\{byte:03o}").as_bytes()),
-            }
-        }
-        line.push(b'"');
-    }
     let mut line = DIFF_OF_A_FILE.to_vec();
-    quoted(b"a/", before, &mut line);
+    c_quoted(b"a/", before, &mut line);
     line.push(b' ');
-    quoted(b"b/", after, &mut line);
+    c_quoted(b"b/", after, &mut line);
     line
+}
+
+/// Appends `name` behind `prefix` to `line` as git writes a name where it is one
+/// of a line, and as it reads one there: as it is, or in double quotes (with its
+/// prefix) if it holds a control character, `"` or `\`.
+fn c_quoted(prefix: &[u8], name: &[u8], line: &mut Vec<u8>) {
+    let plain = |byte: &u8| *byte >= 0x20 && *byte != 0x7f && *byte != b'"' && *byte != b'\\';
+    if name.iter().all(plain) {
+        line.extend_from_slice(prefix);
+        line.extend_from_slice(name);
+        return;
+    }
+    line.push(b'"');
+    line.extend_from_slice(prefix);
+    for &byte in name {
+        match byte {
+            0x07 => line.extend_from_slice(b"\\a"),
+            0x08 => line.extend_from_slice(b"\\b"),
+            b'\t' => line.extend_from_slice(b"\\t"),
+            b'\n' => line.extend_from_slice(b"\\n"),
+            0x0b => line.extend_from_slice(b"\\v"),
+            0x0c => line.extend_from_slice(b"\\f"),
+            b'\r' => line.extend_from_slice(b"\\r"),
+            b'"' => line.extend_from_slice(b"\\\""),
+            b'\\' => line.extend_from_slice(b"\\\\"),
+            byte if plain(&byte) => line.push(byte),
+            byte => line.extend_from_slice(format!("\\{byte:03o}").as_bytes()),
+        }
+    }
+    line.push(b'"');
 }
 
 /// The most of a line of a diff that is read at once: a line may be as long as a
