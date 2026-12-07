@@ -171,7 +171,7 @@ cfc plan . --ext rs                                  # a dry run: which files, h
 cfc tokens context.txt                               # the tokens (cl100k_base) of a file
 git diff | cfc tokens                                # ... or of standard input
 git diff --name-only main | cfc . --files-from -     # the files a list names
-cfc . --changed --diff --tree selection              # what has changed since the last commit, with the diff
+cfc . --changed --diff                               # what has changed since the last commit, with the diff
 cfc . --changed --since main -f markdown             # what the branch has changed since it left main
 ```
 
@@ -240,7 +240,7 @@ claude mcp add cfc -- cfc-mcp --root ~/src/app        # ... or for a directory t
 (The second form is what Claude Desktop, Cursor and other clients take as their configuration.)
 
 - **Read-only**: no tool writes, changes or deletes anything; the document is returned, not written to a file.
-- **What has changed**: `changed` (with `since` and `diff`) narrows `plan` and `concat` down to the files git reports as changed. For that, and for nothing else, the server runs git, read-only, in a repository inside its roots; `--no-git` switches it off.
+- **What has changed**: on a server started with `--git`, `changed` (with `since` and `diff`) narrows `plan` and `concat` down to the files git reports as changed. For that, and for nothing else, the server runs git: read-only, in a repository inside its roots, without the configuration of the user and without the filters of the repository. Without `--git` the server starts no process.
 - **Scoped**: the tools read only inside the directories given with `--root` (default: the working directory). A path is followed step by step and refused at the first step out of them, so a path outside gets the same answer whether it exists or not. Inside a project no symbolic link is followed out of it, nothing but regular files is opened, and no ignore rules are read from outside.
 - **Bounded**: an answer larger than `--max-output` (default `4M`; the document and the list of its files count) is refused with a hint to narrow the selection, instead of flooding the context of the agent.
 - **Cancellable**: a request the client cancels, and a client that goes away, end the run they started. A client that asks for it is sent the progress of a run.
