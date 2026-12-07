@@ -7,7 +7,7 @@
 //! (a file name may hold one) is shown escaped, by the rule of the tree.
 
 use super::{missing_line_end, Overhead, Part, Renderer, Summary};
-use crate::tree_generator::on_one_line;
+use crate::one_line::on_one_line;
 use crate::SkipReason;
 
 /// What precedes the directory tree.

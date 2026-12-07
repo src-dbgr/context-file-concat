@@ -1290,6 +1290,20 @@ fn a_name_with_a_line_end_is_one_line_of_a_plan_and_of_the_plain_format() {
     );
     assert!(!run.stderr.contains(['\r', '\u{1b}']), "{}", run.stderr);
 
+    // A failure that names a path is one line as well, and so is a path whose
+    // characters would turn the direction of the text around.
+    let run = cfc([
+        "plan".as_ref(),
+        root.join("no\nsuch\u{202e}dir").as_os_str(),
+    ]);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert_eq!(run.stderr.lines().count(), 1, "{}", run.stderr);
+    assert!(
+        run.stderr.contains("no\\nsuch\\u{202e}dir"),
+        "{}",
+        run.stderr
+    );
+
     // The paths as they are: for a program.
     let planned = cfc(["plan".as_ref(), root.as_os_str(), "--json".as_ref()]).json();
     let shown: Vec<&str> = planned["files"]

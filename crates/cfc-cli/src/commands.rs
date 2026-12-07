@@ -288,7 +288,8 @@ pub fn plan(args: &PlanArgs, context: &Context) -> Result<(), Failure> {
     // The files of the document on standard output, one per line, for a pipe to
     // take; everything else is for the person in front of it. A file is one line
     // also where its name holds a line end: the path is written as the tree of
-    // the core writes a name (`--json` has the paths as they are).
+    // the core writes a name (`--json` has the paths as they are). What goes to
+    // standard error is kept on its line where it is written (`diagnostics`).
     let mut stdout = BufWriter::new(io::stdout().lock());
     let listed = files
         .iter()
@@ -303,7 +304,7 @@ pub fn plan(args: &PlanArgs, context: &Context) -> Result<(), Failure> {
                 .skipped
                 .as_ref()
                 .map_or("left out", |reason| reason.name());
-            format!("left out ({reason}): {}", on_one_line(&file.display_path))
+            format!("left out ({reason}): {}", file.display_path)
         });
     }
     for warning in Warning::of_plan(&plan) {

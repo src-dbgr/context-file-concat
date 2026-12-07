@@ -911,8 +911,12 @@ impl FileHandler {
                 } else {
                     item.size
                 };
-                // The path as it is shown (at most the whole path, on one line)
-                // and the frame of the block.
+                // The path (at most the whole path) as the plain format shows it,
+                // on one line, and the frame of the block. That is an upper bound
+                // for the plain format only: Markdown and XML write a path by
+                // rules of their own (a longer delimiter around backticks;
+                // entities and character references), a few bytes more for a path
+                // with such characters, which the estimate does not count.
                 (shown_name_len(item.path.as_os_str()) as u64)
                     .saturating_add(overhead.file)
                     .saturating_add(body)
