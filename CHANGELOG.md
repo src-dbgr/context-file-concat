@@ -11,6 +11,10 @@
 
 - **A release whose tag is not the version of the workspace fails before it builds.** The binaries say the version of the workspace and the archives carry that of the tag, so the two were only the same as long as nobody tagged a commit with another version; `cargo binstall` asks for the archive of the version a manifest names. CI reads the version the same way on every system a release is built on (`scripts/crate-version.sh`).
 
+### Security
+
+- `serde_json` 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650). Both advisories need the `raw_value` feature of `serde_json`, which no build of the application, of `cfc` or of `cfc-mcp` enables, so no release was affected.
+
 ## [0.7.0] - 2026-12-06
 
 ### Highlights
