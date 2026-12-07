@@ -7,8 +7,16 @@
 //!
 //! Nothing written here can fail a command: if standard error is gone, what was to
 //! be said is not said.
+//!
+//! What a person reads is one line per thing said, whatever it names: a summary,
+//! a warning and a failure may hold the path of a file, and a path may hold a
+//! line end or an escape sequence for the terminal. Every line for a person is
+//! written by the rule of the core for a text on one line
+//! ([`cfc_core::on_one_line`]), in the one place that writes them
+//! ([`person_line`]). An event is JSON, which has an escaping of its own and
+//! carries the texts as they are.
 
-use cfc_core::Progress;
+use cfc_core::{on_one_line, Progress};
 use cfc_interface::error::{ErrorKind, Failure};
 use cfc_interface::json::{Event, Warning};
 use std::io::{self, Write};
@@ -147,12 +155,20 @@ impl Diagnostics {
     }
 }
 
-/// Writes one line to standard error, in one piece, so that lines written from
-/// different threads do not run into each other.
+/// Writes one line for a person to standard error, in one piece, so that lines
+/// written from different threads do not run into each other.
 fn write_line(line: std::fmt::Arguments<'_>) {
-    let mut text = line.to_string();
-    text.push('\n');
-    let _ = io::stderr().lock().write_all(text.as_bytes());
+    let _ = io::stderr()
+        .lock()
+        .write_all(person_line(&line.to_string()).as_bytes());
+}
+
+/// `text` as the one line a person reads: whatever in it would end the line or
+/// speak to the terminal is shown escaped ([`on_one_line`]), and the line ends.
+fn person_line(text: &str) -> String {
+    let mut line = on_one_line(text).into_owned();
+    line.push('\n');
+    line
 }
 
 fn write_event(event: &Event<'_>) {
@@ -170,6 +186,31 @@ fn event_line(event: &Event<'_>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A line for a person is one line, whatever the path it names holds; an
+    /// event carries the text as it is, in the escaping of JSON.
+    #[test]
+    fn a_line_for_a_person_is_one_line() {
+        assert_eq!(
+            person_line("cfc: 5 files selected"),
+            "cfc: 5 files selected\n"
+        );
+        let message = "Cannot read new\nline\u{1b}[2J.txt: gone\r";
+        let line = person_line(message);
+        assert_eq!(line, "Cannot read new\\nline\\u{1b}[2J.txt: gone\\r\n");
+        assert_eq!(line.lines().count(), 1);
+
+        let warning = Warning {
+            kind: "output_in_project",
+            message: message.to_string(),
+            path: Some("new\nline.txt".to_string()),
+        };
+        let event = event_line(&Event::Warning(&warning));
+        assert_eq!(event.lines().count(), 1);
+        let read: serde_json::Value = serde_json::from_str(&event).unwrap();
+        assert_eq!(read["message"], message);
+        assert_eq!(read["path"], "new\nline.txt");
+    }
 
     #[test]
     fn the_options_choose_who_standard_error_is_for() {

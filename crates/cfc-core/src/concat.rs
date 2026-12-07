@@ -3780,6 +3780,51 @@ mod tests {
             .any(|file| file.path == root.join("sub/new\nline.txt")));
     }
 
+    /// The path of a file is the first line of its block in the plain format, and
+    /// one line also where a name holds a line end: every block has its three
+    /// marker lines around one line of content, and the report names the file as
+    /// it is named.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_with_a_line_end_is_one_line_of_the_plain_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir_all(root.join("sub\rdir")).unwrap();
+        fs::write(root.join("sub\rdir/new\nline.txt"), "content\n").unwrap();
+        fs::write(root.join("esc\u{1b}[2Jape.txt"), "content\n").unwrap();
+        fs::write(root.join("plain.txt"), "content\n").unwrap();
+
+        let plan = Concat::new(&root)
+            .header(Header::None)
+            .tree(false)
+            .plan()
+            .unwrap();
+        let estimate = plan.estimated_size();
+        let output = plan.run().unwrap();
+        assert_eq!(
+            output.document,
+            "project/esc\\u{1b}[2Jape.txt\n===FILE-START===\ncontent\n---FILE-END-----\n\n\
+             project/plain.txt\n===FILE-START===\ncontent\n---FILE-END-----\n\n\
+             project/sub\\rdir/new\\nline.txt\n===FILE-START===\ncontent\n---FILE-END-----\n\n"
+        );
+        assert!(estimate >= output.report.bytes);
+        // The report is for a program: its paths are the paths.
+        let shown: Vec<&str> = output
+            .report
+            .files
+            .iter()
+            .map(|file| file.display_path.as_str())
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "project/esc\u{1b}[2Jape.txt",
+                "project/plain.txt",
+                "project/sub\rdir/new\nline.txt"
+            ]
+        );
+    }
+
     /// A directory without a file, and one that is not there (which nobody can
     /// tell from a file that is not there).
     #[test]

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Security
+
+- `serde_json` 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650). Both advisories need the `raw_value` feature of `serde_json`, which no build of the application, of `cfc` or of `cfc-mcp` enables, so no release was affected.
+
 ### Added
 
 - **`cargo binstall` installs `cfc` and `cfc-mcp` from the archives of a release**, without compiling: `cargo binstall --git https://github.com/src-dbgr/context-file-concat cfc-cli` (and `cfc-mcp`). The manifests of the two crates say where the archive of a version and target is and where a binary lies in it (`[package.metadata.binstall]`); the crates are not on crates.io, hence `--git`, which reads the manifest on the default branch. The archives are unchanged, so those of 0.7.0 are found as well. The name of an archive and what it holds are decided by `scripts/package-cfc.sh`; CI packs the archive of every target of a release with it (of files that stand in for the binaries) and holds the metadata against each, and the release does the same with the archives it publishes (`scripts/check-binstall-metadata.sh`).
@@ -11,9 +15,23 @@
 
 - **A release whose tag is not the version of the workspace fails before it builds.** The binaries say the version of the workspace and the archives carry that of the tag, so the two were only the same as long as nobody tagged a commit with another version; `cargo binstall` asks for the archive of the version a manifest names. CI reads the version the same way on every system a release is built on (`scripts/crate-version.sh`).
 
-### Security
+### Fixed
 
-- `serde_json` 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650). Both advisories need the `raw_value` feature of `serde_json`, which no build of the application, of `cfc` or of `cfc-mcp` enables, so no release was affected.
+- **A file name with a line feed no longer breaks the plain format or the list of `cfc plan`.** 0.7.0 escaped control characters in the names of the directory tree; the path that heads the block of a file in the plain format, and the lines `cfc` writes for a person (the files of `cfc plan` on standard output; on standard error what is left out, the warnings and the failures that name a path), still wrote a path with a line feed in it on two lines, the second of which read like a path of its own. Both now write the path by the rule of the tree (`sub/new\nline.txt` for a name with a line feed; `\r`, `\t`, `\u{1b}`, the Unicode line and paragraph separators), so a file is one heading line and one line of a plan. The rule is one function of the core, now public (`cfc_core::on_one_line`, in a module of its own), which the tree, the plain format and `cfc` share; the time of a header, which shows such a character as a space, goes by the same definition of the characters. The rule now also covers the characters that change the direction of the text (U+202A to U+202E, U+2066 to U+2069: `\u{202e}` in a name shows `exe.png` as `gnp.exe`), in the tree as well. Paths without such characters are unchanged, byte for byte; Markdown and XML were safe already and are unchanged; the JSON (`path`, `relative_path`, `display_path`) keeps the paths as they are.
+- **Differences from git in the ignore files a scan reads beside the files of the project are gone.** They concern the ignore files above a `ROOT` below the root of its repository, which are read since 0.7.0, and the exclude file of a repository:
+  - A pattern above `ROOT` that takes something back (`!keep.log` in `repo/.gitignore`) now also takes back what the global gitignore of the user hides, as it does for git, where the global file is the last to decide. `cfc repo/backend` left such a file out while `cfc repo` and git listed it. The global gitignore is still read once per scan: by the scan itself where a file above `ROOT` or the exclude file of its repository has a pattern that takes back, by its walk everywhere else, so that a run on a machine whose global gitignore hides `.DS_Store` costs what it did.
+  - The exclude file of a repository whose `.git` is a file is read: for a linked worktree (`git worktree add`) the `info/exclude` of the repository it belongs to (its common directory), for a submodule the `info/exclude` of its own directory. Only a `.git` directory was looked into before, so `cfc worktree/backend` embedded what `info/exclude` hides. `ignored_from_above` names such a file by its own path.
+  - The exclude file is found the same way wherever the repository begins: above `ROOT`, at `ROOT` (`cfc worktree`, `cfc repo/submodule`) or inside it (`cfc repo` with a submodule), so a run on a repository and a run on a directory of it list the same files. The scan reads the exclude file of a linked worktree and of a submodule itself (its walk finds the file only in a `.git` directory, where it goes on reading it); for that it asks each directory it goes on into for a `.git` entry, one `stat` per directory (about 2 % of a scan of 15,500 directories and 94,000 files, 25 ms of 1.25 s). A `.git` file or a `commondir` that is no regular file, or larger than a megabyte, names nothing and is not read.
+
+  What this costs, where it applies: the global gitignore is read once, and so is the exclude file of a worktree or a submodule; the one in a `.git` directory is read by the walk and, for the repository that begins at `ROOT` and wherever the scan reads the global gitignore itself, a second time by the scan. The `.ignore` and `.gitignore` files of a directory of the project are read a second time (the walk has read them, and does not say whether they took an entry back) in a directory with an entry that a file above `ROOT`, an exclude file or the global gitignore read by the scan hides, once per such directory. A scan in which none of these hides anything reads no file twice.
+
+  Still different from git: an anchored pattern of the global gitignore (`/build`) does not apply; `GIT_DIR`, `GIT_COMMON_DIR` and a `core.excludesFile` of the repository's configuration are not asked; and the exclude file of a linked worktree or a submodule *inside* `ROOT` (a `.git` file) takes back what the global gitignore hides only where the scan reads the global file itself; that of a `.git` directory inside `ROOT` does, as in 0.7.0.
+
+  Tests hold this against `git ls-files --others --exclude-standard` in repositories git has made (where git is installed), with a home directory of their own for git and for the scan. Unchanged: a run that keeps to its project (the MCP server) reads neither the exclude file nor the global gitignore.
+
+### Documentation
+
+- `docs/cli.md` says which paths have the separators of the platform. It said so for `path` and that `relative_path` always has `/`, and nothing about `display_path`, while every example shows `/`: an editor plugin that compared `display_path` with a text built with `/` worked everywhere but on Windows, where it is `project\src\main.rs`. A new section, Path separators, lists every path of the JSON, of the progress events, of the document (the path that heads the block of a file is `display_path`) and of the lines of `cfc plan` for both kinds of platform, with a Windows example, and says what to compare (`relative_path`). Nothing in the output changes.
 
 ## [0.7.0] - 2026-12-06
 

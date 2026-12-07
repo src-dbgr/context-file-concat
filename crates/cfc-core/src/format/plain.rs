@@ -1,8 +1,13 @@
 //! [`Format::Plain`](super::Format::Plain): plain text with marker lines, the layout
 //! of the desktop application. Nothing of it may change: documents are compared with
 //! those of earlier versions byte by byte.
+//!
+//! The one thing that is not written as it is given is a path that would not be a
+//! line: the path of a file is the first line of its block, and a line end in it
+//! (a file name may hold one) is shown escaped, by the rule of the tree.
 
 use super::{missing_line_end, Overhead, Part, Renderer, Summary};
+use crate::one_line::on_one_line;
 use crate::SkipReason;
 
 /// What precedes the directory tree.
@@ -43,7 +48,8 @@ impl Renderer for Plain {
             .with(TREE_SECTION_END)
     }
 
-    /// A file that was skipped looks like any other: its marker is its body.
+    /// A file that was skipped looks like any other: its marker is its body. The
+    /// path is one line, whatever it holds ([`on_one_line`]).
     fn file<'a>(
         &self,
         display_path: &'a str,
@@ -51,7 +57,7 @@ impl Renderer for Plain {
         _skipped: Option<&SkipReason>,
     ) -> Part<'a> {
         Part::new()
-            .with(display_path)
+            .with(on_one_line(display_path))
             .with(FILE_BLOCK_START)
             .with(body)
             // The content block ends with a line end, for consistent formatting.
@@ -107,5 +113,29 @@ mod tests {
             "project/c.png\n===FILE-START===\n[MARKER]\n---FILE-END-----\n\n"
         );
         assert_eq!(Plain.closing(), "");
+    }
+
+    /// The path of a file is the first line of its block, and one line: a control
+    /// character in it is shown as the tree shows it.
+    #[test]
+    fn a_path_with_a_line_end_is_one_line() {
+        assert_eq!(
+            Plain
+                .file("project/sub/new\nline.txt", "content\n", None)
+                .text(),
+            "project/sub/new\\nline.txt\n===FILE-START===\ncontent\n---FILE-END-----\n\n"
+        );
+        for path in [
+            "a\r\nb",
+            "tab\there",
+            "esc\u{1b}[2J",
+            "sep\u{2028}x\u{2029}",
+        ] {
+            let block = Plain.file(path, "x\n", None).text();
+            let heading = block.strip_suffix("\n===FILE-START===\nx\n---FILE-END-----\n\n");
+            assert_eq!(heading, Some(&*on_one_line(path)), "{path:?}");
+            assert_eq!(block.lines().count(), 5, "{path:?}");
+            assert!(!block.contains(['\r', '\t', '\u{1b}', '\u{2028}', '\u{2029}']));
+        }
     }
 }

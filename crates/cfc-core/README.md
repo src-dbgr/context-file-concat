@@ -52,7 +52,7 @@ fn main() -> Result<(), cfc_core::CoreError> {
 
 | `Format`   | Layout                                                                                          | Escaping                                                                 |
 | ---------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| `Plain`    | The layout of the desktop application: `# DIRECTORY TREE`, `===FILE-START===`, `---FILE-END-----` | none                                                                     |
+| `Plain`    | The layout of the desktop application: `# DIRECTORY TREE`, `===FILE-START===`, `---FILE-END-----` | none of the content; a control character in the path of a file is shown escaped, as in the tree |
 | `Markdown` | `## path` (a code span) and a fenced code block per file                                        | the fence is longer than every run of backticks in the content           |
 | `Xml`      | `<cfc_output>` with `<directory_tree>` and `<file path="…">`, content in CDATA; a file without content is `<file path="…" skipped="binary\|too_large\|unreadable"/>` | `]]>` is split over two sections, attribute values are escaped, characters XML cannot hold become U+FFFD |
 
