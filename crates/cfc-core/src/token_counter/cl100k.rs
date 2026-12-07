@@ -35,6 +35,13 @@ const SPECIAL_TOKENS: [&str; 5] = [
 /// What every special token starts with.
 const SPECIAL_TOKEN_START: &str = "<|";
 
+/// The most bytes of a text one token stands for: the length of the longest token
+/// of the vocabulary (no special token is longer). A text of `n` bytes therefore
+/// has at least `n / LONGEST_TOKEN` tokens, whatever it holds: every byte of it
+/// belongs to exactly one token (a word is encoded with tokens of the vocabulary,
+/// a special token is one token). A test holds the number against the vocabulary.
+pub(super) const LONGEST_TOKEN: usize = 128;
+
 /// The patterns that cut a text into words. At every place the first pattern that
 /// matches decides, and a pattern matches as much as it can.
 ///
@@ -433,6 +440,22 @@ mod tests {
     }
 
     #[test]
+    fn no_token_is_longer_than_the_longest() {
+        let longest = tokens(VOCABULARY).map(|token| token.len()).max().unwrap();
+        assert_eq!(longest, LONGEST_TOKEN);
+        assert!(SPECIAL_TOKENS
+            .iter()
+            .all(|token| token.len() <= LONGEST_TOKEN));
+        // The text that needs the fewest tokens for its bytes: that token, again
+        // and again.
+        let token = tokens(VOCABULARY)
+            .find(|token| token.len() == LONGEST_TOKEN)
+            .unwrap();
+        let text = String::from_utf8(token).unwrap().repeat(50);
+        assert!(count(&text) * LONGEST_TOKEN >= text.len());
+    }
+
+    #[test]
     fn a_vocabulary_that_ends_within_a_token_ends_there() {
         assert_eq!(tokens(&[1, b'a', 2, b'b', b'c']).count(), 2);
         assert_eq!(tokens(&[1, b'a', 2, b'b']).count(), 1);
@@ -610,6 +633,14 @@ mod tests {
         ) {
             let text = fragments.concat();
             prop_assert_eq!(words(&text), reference_words(&text));
+        }
+
+        #[test]
+        fn any_text_has_at_least_a_token_per_longest_token(
+            fragments in prop::collection::vec(fragment(), 0..40)
+        ) {
+            let text = fragments.concat();
+            prop_assert!(count(&text) * LONGEST_TOKEN >= text.len());
         }
 
         #[test]

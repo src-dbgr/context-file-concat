@@ -28,15 +28,19 @@ pub struct Update {
 }
 
 /// The reports of the core as updates for a client: one unit of progress per entry
-/// the scan has visited, then one per selected file.
+/// the scan has visited, then, for a run with a budget of tokens, one per file
+/// that has been offered a place, then one per selected file.
 ///
-/// A run reports its scan in entries and its document in files. A client is told
-/// one number that only grows, so the files are counted on from the entries of the
-/// last report of the scan; the message says what the number is made of.
+/// A run reports its scan in entries, the fitting of its files into a budget in
+/// files, and its document in files. A client is told one number that only grows,
+/// so each is counted on from the last report of what came before; the message
+/// says what the number is made of.
 #[derive(Debug, Default)]
 struct Scale {
     /// The entries the scan had visited when it last reported.
     scanned: usize,
+    /// The files that had been offered a place when the fitting last reported.
+    offered: usize,
 }
 
 impl Scale {
@@ -50,6 +54,21 @@ impl Scale {
                     progress: self.scanned as f64,
                     total: None,
                     message: format!("Scanning: {} entries", self.scanned),
+                })
+            }
+            Progress::Fitting {
+                offered,
+                candidates,
+                taken,
+            } => {
+                self.offered = self.offered.max(*offered);
+                Some(Update {
+                    progress: (self.scanned + self.offered) as f64,
+                    total: None,
+                    message: format!(
+                        "Fitting into the token budget: {} of {candidates} files, {taken} fit",
+                        self.offered
+                    ),
                 })
             }
             Progress::Appended {
@@ -68,9 +87,10 @@ impl Scale {
     }
 
     fn file(&self, appended: usize, selected: usize, display_path: &str) -> Update {
+        let before = self.scanned + self.offered;
         Update {
-            progress: (self.scanned + appended) as f64,
-            total: Some((self.scanned + selected) as f64),
+            progress: (before + appended) as f64,
+            total: Some((before + selected) as f64),
             message: format!("File {appended} of {selected}: {display_path}"),
         }
     }
@@ -173,6 +193,34 @@ mod tests {
 
     /// Without a pause between them, every report the channel has room for is an
     /// update: the progress grows, and ends at the total.
+    /// The fitting of a run with a budget lies between its scan and its files:
+    /// the number goes on from the one to the other.
+    #[test]
+    fn the_fitting_of_a_budget_is_counted_on_from_the_scan_and_the_files_from_it() {
+        let scan = cfc_core::ScanProgress {
+            files_scanned: 100,
+            large_files_skipped: 0,
+            current_scanning_path: String::new(),
+        };
+        let mut scale = Scale::default();
+        scale.update(&Progress::Scanning(&scan)).unwrap();
+        let fitting = |offered, taken| Progress::Fitting {
+            offered,
+            candidates: 60,
+            taken,
+        };
+        let update = scale.update(&fitting(20, 5)).unwrap();
+        assert_eq!((update.progress, update.total), (120.0, None));
+        assert_eq!(
+            update.message,
+            "Fitting into the token budget: 20 of 60 files, 5 fit"
+        );
+        let update = scale.update(&fitting(60, 9)).unwrap();
+        assert_eq!(update.progress, 160.0);
+        let file = scale.file(3, 9, "p/a.rs");
+        assert_eq!((file.progress, file.total), (163.0, Some(169.0)));
+    }
+
     #[test]
     fn the_updates_of_a_run_grow_up_to_its_total() {
         let updates = updates_of_a_run(40, Duration::ZERO);

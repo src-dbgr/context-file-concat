@@ -11,7 +11,7 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
       "readOnlyHint": true,
       "title": "Concatenate files into a document"
     },
-    "description": "Concatenates the text files of a project directory into one document for a language model and returns it: the directory tree of the project, then every selected file under its path. The second text block of the result is a JSON summary of the run: the files in the document, the files left out and why, its size, and its token count if `count_tokens` is set. Respects .gitignore, leaves out binary files. With `changed` (on a server started with --git) the document holds only the files that have changed (in the working tree, or since a revision: `since`) and lists the changes; with `diff` it shows their unified diff as well: for a review of the work at hand. Fails with the error kind `output_too_large` if the answer (the document and the summary with its list of files) would be larger than the output limit of the server (or `max_output_bytes`): call `plan` with the same arguments first to see the size and to narrow the selection. Read-only: the document is returned, nothing is written to disk.",
+    "description": "Concatenates the text files of a project directory into one document for a language model and returns it: the directory tree of the project, then every selected file under its path. The second text block of the result is a JSON summary of the run: the files in the document, the files left out and why, its size, and its token count if `count_tokens` is set. Respects .gitignore, leaves out binary files. With `changed` (on a server started with --git) the document holds only the files that have changed (in the working tree, or since a revision: `since`) and lists the changes; with `diff` it shows their unified diff as well: for a review of the work at hand. With `token_budget` the document is made of the files that fit into that many tokens (cl100k_base), the tree and the changes included: pass what your context has room for, and read in the summary which files were left out (`over_budget`). Fails with the error kind `output_too_large` if the answer (the document and the summary with its list of files) would be larger than the output limit of the server (or `max_output_bytes`): call `plan` with the same arguments first to see the size and to narrow the selection. Read-only: the document is returned, nothing is written to disk.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -123,6 +123,11 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
           "description": "With `changed`: tell the changes from this revision instead of the last commit: a tag, a branch or a commit (`v1.2.0`, `main`, `HEAD~3`). The changes are what the work has changed since it left that revision, committed or not (for a branch: since the merge base with it).",
           "type": "string"
         },
+        "token_budget": {
+          "description": "Make the document of the files that fit into this many tokens (cl100k_base), with everything else it holds: the tree, the list of the changes and their diff, the header. Pass what your context has room for. The selected files are offered a place in this order, and each is taken if the document with it still fits (one that does not fit is passed over and the next is tried): files named in `files` first; then the README and the manifests of the project (`package.json`, `Cargo.toml`, `pyproject.toml` and the like, on the level nearest to the root that has one); lock files, minified and generated files, snapshots, data and logs (`*.lock`, `*.min.js`, `*.js.map`, `*.pb.go`, `*.csv`, `vendor/`, `node_modules/`, `dist/` and the like) last; in between, files nearer to the root before deeper ones, smaller before larger ones, and by path. The run holds about as much text in memory as the budget allows. A file that did not fit is reported (`skipped.reason`: `over_budget`) and has no block. The result names the tokens of the document (`tokens`) and the budget (`token_budget`). Fails with the error kind `token_budget_too_small` if not even the document without a file fits. Default: no budget.",
+          "minimum": 0,
+          "type": "integer"
+        },
         "tree": {
           "default": true,
           "description": "Whether the document begins with a directory tree.",
@@ -137,7 +142,7 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
           "type": "array"
         },
         "tree_scope": {
-          "description": "What the directory tree shows: `project` (every entry of the project, whatever is selected, so the tree is as large as the project) or `selection` (only the files of the document and the directories that lead to them). Default: `project`, and `selection` with `changed`. Ask for `selection` when you name a few files of a large project.",
+          "description": "What the directory tree shows: `project` (every entry of the project, whatever is selected, so the tree is as large as the project) or `selection` (only the files of the document and the directories that lead to them). Default: `project`, and `selection` with `changed` or `token_budget`. Ask for `selection` when you name a few files of a large project.",
           "enum": [
             "project",
             "selection"
@@ -342,6 +347,12 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
         "schema_version": {
           "type": "integer"
         },
+        "token_budget": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "tokens": {
           "anyOf": [
             {
@@ -457,7 +468,7 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
       "readOnlyHint": true,
       "title": "Plan a document"
     },
-    "description": "Lists what a `concat` call with the same arguments would do, without generating the document: every file of the project directory that passes the filters (path, size, whether it would be in the document, and if not why: binary, too_large, link_out_of_project, special_file, ignored, vcs_metadata, deleted), and the size the document would have (`estimated_bytes`). Respects .gitignore. With `changed` (on a server started with --git) only the files git reports as changed (in the working tree, or since a revision: `since`), each with what became of it (`change`). The scan looks at the beginning of each file to tell text from binary; files are read in full only if `content_contains` is set. Call this first: check `estimated_bytes` against the output limit of the server, and narrow the selection (include, extensions, ignore, files) until the document is as small as you need it. The list itself counts against the limit too: a project of very many files has to be narrowed down to be listed. Read-only.",
+    "description": "Lists what a `concat` call with the same arguments would do, without generating the document: every file of the project directory that passes the filters (path, size, whether it would be in the document, and if not why: binary, too_large, link_out_of_project, special_file, ignored, vcs_metadata, deleted, over_budget), and the size the document would have (`estimated_bytes`). Respects .gitignore. With `token_budget` the plan is of the document that fits into that many tokens: it reads the files, says which of them fit and which do not (`over_budget`), and names the tokens (`tokens`) and the exact size of the document. With `changed` (on a server started with --git) only the files git reports as changed (in the working tree, or since a revision: `since`), each with what became of it (`change`). The scan looks at the beginning of each file to tell text from binary; files are read in full only if `content_contains` is set. Call this first: check `estimated_bytes` against the output limit of the server, and narrow the selection (include, extensions, ignore, files) until the document is as small as you need it. The list itself counts against the limit too: a project of very many files has to be narrowed down to be listed. Read-only.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -559,6 +570,11 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
           "description": "With `changed`: tell the changes from this revision instead of the last commit: a tag, a branch or a commit (`v1.2.0`, `main`, `HEAD~3`). The changes are what the work has changed since it left that revision, committed or not (for a branch: since the merge base with it).",
           "type": "string"
         },
+        "token_budget": {
+          "description": "Make the document of the files that fit into this many tokens (cl100k_base), with everything else it holds: the tree, the list of the changes and their diff, the header. Pass what your context has room for. The selected files are offered a place in this order, and each is taken if the document with it still fits (one that does not fit is passed over and the next is tried): files named in `files` first; then the README and the manifests of the project (`package.json`, `Cargo.toml`, `pyproject.toml` and the like, on the level nearest to the root that has one); lock files, minified and generated files, snapshots, data and logs (`*.lock`, `*.min.js`, `*.js.map`, `*.pb.go`, `*.csv`, `vendor/`, `node_modules/`, `dist/` and the like) last; in between, files nearer to the root before deeper ones, smaller before larger ones, and by path. The run holds about as much text in memory as the budget allows. A file that did not fit is reported (`skipped.reason`: `over_budget`) and has no block. The result names the tokens of the document (`tokens`) and the budget (`token_budget`). Fails with the error kind `token_budget_too_small` if not even the document without a file fits. Default: no budget.",
+          "minimum": 0,
+          "type": "integer"
+        },
         "tree": {
           "default": true,
           "description": "Whether the document begins with a directory tree.",
@@ -573,7 +589,7 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
           "type": "array"
         },
         "tree_scope": {
-          "description": "What the directory tree shows: `project` (every entry of the project, whatever is selected, so the tree is as large as the project) or `selection` (only the files of the document and the directories that lead to them). Default: `project`, and `selection` with `changed`. Ask for `selection` when you name a few files of a large project.",
+          "description": "What the directory tree shows: `project` (every entry of the project, whatever is selected, so the tree is as large as the project) or `selection` (only the files of the document and the directories that lead to them). Default: `project`, and `selection` with `changed` or `token_budget`. Ask for `selection` when you name a few files of a large project.",
           "enum": [
             "project",
             "selection"
@@ -703,6 +719,21 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
           ],
           "type": "object"
         },
+        "Tokens": {
+          "properties": {
+            "count": {
+              "type": "integer"
+            },
+            "encoding": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "encoding",
+            "count"
+          ],
+          "type": "object"
+        },
         "Warning": {
           "properties": {
             "kind": {
@@ -750,6 +781,22 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
         },
         "schema_version": {
           "type": "integer"
+        },
+        "token_budget": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "tokens": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Tokens"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "total_bytes": {
           "type": "integer"

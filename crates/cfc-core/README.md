@@ -41,7 +41,7 @@ fn main() -> Result<(), cfc_core::CoreError> {
 | narrow the selection down            | `include` (patterns, gitignore syntax), `only_files` (an explicit list of files and directories; such a run scans what is named, not the project), `extension`/`extensions`, `name_contains`, `content_contains`, `case_sensitive` |
 | keep what the run writes out of it   | `exclude_files` (the file the document goes to, if it lies in the project)   |
 | shape the document                   | `format`, `header`, `tree`, `tree_scope` (the tree of the project, or of the selection), `tree_ignore`, `prune_empty_directories`, `relative_paths`, `binary_markers` |
-| limit it                             | `max_file_size`, `max_output_size`                                           |
+| limit it                             | `max_file_size`, `max_output_size` (bytes), `token_budget` (tokens: the document holds the files that fit, in a documented order; the others are reported with `SkipReason::OverBudget`, and `Report::tokens` is the count) |
 | cancel a run, follow its progress    | `cancel_with(CancellationToken)`, `on_progress(\|progress\| ...)`             |
 | get the document as a `String`       | `run()` → `Concatenation { document, report }`                               |
 | stream it into a file, a socket, ... | `write_to(impl io::Write)` → `Report`; the document is never in memory as a whole |

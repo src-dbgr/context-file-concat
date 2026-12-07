@@ -88,6 +88,15 @@ impl Diagnostics {
                 entries: scan.files_scanned,
                 path: &scan.current_scanning_path,
             }),
+            Progress::Fitting {
+                offered,
+                candidates,
+                taken,
+            } => write_event(&Event::Fit {
+                offered,
+                total: candidates,
+                taken,
+            }),
             Progress::Appended {
                 file,
                 appended,

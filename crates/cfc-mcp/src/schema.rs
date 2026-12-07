@@ -124,7 +124,7 @@ mod tests {
         assert_eq!(concat["type"], "object");
         assert_eq!(concat["additionalProperties"], false);
         let properties = concat["properties"].as_object().unwrap();
-        assert_eq!(properties.len(), 23);
+        assert_eq!(properties.len(), 24);
         for (name, property) in properties {
             let description = property["description"].as_str().unwrap_or_default();
             assert!(!description.is_empty(), "{name} is described");
@@ -138,6 +138,8 @@ mod tests {
         assert_eq!(properties["files"]["type"], "array");
         assert_eq!(properties["max_output_bytes"]["type"], "integer");
         assert_eq!(properties["max_output_bytes"]["minimum"], 0);
+        assert_eq!(properties["token_budget"]["type"], "integer");
+        assert_eq!(properties["token_budget"]["minimum"], 0);
         assert_eq!(properties["include"]["default"], json!([]));
         assert_eq!(properties["tree"]["default"], true);
         assert_eq!(properties["use_ignore_files"]["default"], true);
@@ -154,7 +156,7 @@ mod tests {
         assert!(concat.get("required").is_none(), "{concat:?}");
 
         let plan = arguments::<PlanParams>();
-        assert_eq!(plan["properties"].as_object().unwrap().len(), 21);
+        assert_eq!(plan["properties"].as_object().unwrap().len(), 22);
         let count = arguments::<CountTokensParams>();
         assert_eq!(count["required"], json!(["text"]));
     }

@@ -67,6 +67,34 @@ pub fn count_tokens(text: &str, cancel: &CancellationToken) -> Option<usize> {
     )
 }
 
+/// Counts one text after the other on the thread it is on, with one working memory
+/// for all of them: for many short texts (the blocks of the files of a document
+/// that has to fit a budget), where [`count_tokens`] would set up a counter per
+/// text. The count of a text is the one [`count_tokens`] returns for it.
+pub(crate) struct TextCounter(cl100k::Counter);
+
+impl TextCounter {
+    pub(crate) fn new() -> Self {
+        Self(cl100k::Counter::new())
+    }
+
+    /// The tokens of `text`; `None` if `cancel` was cancelled before the count was
+    /// complete.
+    pub(crate) fn count(&mut self, text: &str, cancel: &CancellationToken) -> Option<usize> {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        self.0.count(text, || cancel.is_cancelled())
+    }
+}
+
+/// No text of `bytes` bytes has fewer tokens than this: a token stands for at most
+/// as many bytes as the longest token of the vocabulary has. What a text holds
+/// makes no difference, so the bound is known before the text is read.
+pub(crate) fn fewest_tokens_of(bytes: u64) -> u64 {
+    bytes.div_ceil(cl100k::LONGEST_TOKEN as u64)
+}
+
 /// Adds up the counts of `pieces` on up to `workers` threads, or returns `None` once
 /// `cancel` is cancelled.
 ///
@@ -205,6 +233,31 @@ mod tests {
         assert_eq!(count_tokens("hello world", &never), Some(2));
         // Special tokens count as the one token they are.
         assert_eq!(count_tokens("<|endoftext|>", &never), Some(1));
+    }
+
+    #[test]
+    fn a_text_has_at_least_the_tokens_its_size_tells() {
+        assert_eq!(fewest_tokens_of(0), 0);
+        assert_eq!(fewest_tokens_of(1), 1);
+        assert_eq!(fewest_tokens_of(128), 1);
+        assert_eq!(fewest_tokens_of(129), 2);
+        let never = CancellationToken::new();
+        for text in [
+            " ".repeat(5000),
+            "-".repeat(5000),
+            "=".repeat(777),
+            "\n".repeat(3000),
+            "a".repeat(4000),
+            "<|endoftext|>".repeat(100),
+            include_str!("token_counter.rs").to_string(),
+        ] {
+            let tokens = count_tokens(&text, &never).unwrap() as u64;
+            assert!(
+                tokens >= fewest_tokens_of(text.len() as u64),
+                "{:?}",
+                &text[..8]
+            );
+        }
     }
 
     #[test]

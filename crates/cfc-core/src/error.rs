@@ -128,6 +128,22 @@ pub enum CoreError {
         /// The most the document was allowed to weigh, in bytes.
         limit: u64,
     },
+
+    /// The document cannot be fitted into its budget of tokens
+    /// (`Concat::token_budget`): what it holds before its first file (the header,
+    /// the tree, the list of the changes and their diff) and what closes it take
+    /// more tokens than the budget allows. What to do about it is for the caller
+    /// to say.
+    #[error(
+        "The token budget of {budget} tokens is too small: the document takes {needed} \
+         tokens before its first file"
+    )]
+    TokenBudgetTooSmall {
+        /// The most tokens the document was allowed to hold.
+        budget: u64,
+        /// The tokens of the document without any file.
+        needed: u64,
+    },
 }
 
 /// A number of bytes as a person reads it: in bytes below 1 KiB, else in KiB, MiB or
