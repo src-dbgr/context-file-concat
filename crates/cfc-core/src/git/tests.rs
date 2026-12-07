@@ -3,7 +3,7 @@
 //! which skips a test where there is no git, unless the machine is CI).
 
 use super::*;
-use crate::{Concat, Format, Header, Report, SkipReason, TreeScope};
+use crate::{Boundary, Concat, Format, Header, Report, SkipReason, TreeScope};
 use cfc_test_support::repository::Repository;
 use std::fs;
 use tempfile::TempDir;
@@ -17,17 +17,20 @@ fn tracked<'a>(status: u8, path: &'a str, from: Option<&'a str>) -> Tracked<'a> 
         status,
         path: path.as_bytes(),
         from: from.map(str::as_bytes),
-        diff: None,
     }
 }
 
 #[test]
 fn the_records_of_a_listing_are_read_with_their_names_as_they_are() {
-    let output = b":100644 100644 1111111 2222222 M\0sub/a b.txt\0\
+    let output = b":100644 100644 1111111 0000000 M\0sub/a b.txt\0\
         :100644 000000 1111111 0000000 D\0gone.txt\0\
         :100644 100644 1111111 1111111 R100\0old name.txt\0new\nname.txt\0\
-        :000000 100644 0000000 3333333 A\0:colon.txt\0";
-    let (files, rest) = parse_raw(output).unwrap();
+        :000000 100644 0000000 3333333 A\0:colon.txt\0\
+        1\t1\tsub/a b.txt\0\
+        0\t1\tgone.txt\0\
+        0\t0\t\0old name.txt\0new\nname.txt\0\
+        1\t0\t:colon.txt\0";
+    let files = parse_listing(output).unwrap();
     assert_eq!(
         files,
         [
@@ -37,7 +40,6 @@ fn the_records_of_a_listing_are_read_with_their_names_as_they_are() {
             tracked(b'A', ":colon.txt", None),
         ]
     );
-    assert_eq!(rest, b"");
     let kinds: Vec<ChangeKind> = files.iter().map(Tracked::kind).collect();
     assert_eq!(
         kinds,
@@ -49,54 +51,178 @@ fn the_records_of_a_listing_are_read_with_their_names_as_they_are() {
         ]
     );
 
-    assert_eq!(parse_raw(b"").unwrap(), (Vec::new(), &b""[..]));
-    // A listing that was cut off is none.
-    assert!(parse_raw(b":100644 100644 1 2 M\0a.txt").is_err());
-    assert!(parse_raw(b":100644 100644 1 2 R90\0a.txt\0").is_err());
+    assert_eq!(parse_listing(b"").unwrap(), []);
+    // A listing that was cut off is none, and neither is one with more in it.
+    assert!(parse_listing(b":100644 100644 1 2 M\0a.txt").is_err());
+    assert!(parse_listing(b":100644 100644 1 2 R90\0a.txt\0").is_err());
+    assert!(parse_listing(b":100644 100644 1 2 M\0a.txt\x001\t1\ta.txt\0\0diff").is_err());
 }
 
+/// Git is not to write the index, so it lists a file whose time stamp alone has
+/// changed. It has no count for it, and that is how such a file is told.
 #[test]
-fn the_parts_of_a_diff_belong_to_the_records_in_their_order() {
-    let output = b":100644 100644 1 2 M\0a.txt\0:100644 000000 1 0 D\0b.txt\0\0\
-        diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+diff --git x\n\
-        diff --git a/b.txt b/b.txt\ndeleted file mode 100644\n@@ -1 +0,0 @@\n-two\n";
-    let files = parse_tracked(output, true).unwrap();
-    assert_eq!(files.len(), 2);
-    // A line of content that looks like the first line of a part begins with a
-    // sign, and so is none.
-    assert_eq!(
-        files[0].diff.as_deref(),
-        Some("diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+diff --git x\n")
-    );
-    assert!(files[1]
-        .diff
-        .as_deref()
+fn a_file_in_which_nothing_differs_is_no_change() {
+    let output = b":100644 100644 1 0 M\0touched.txt\0\
+        :100644 100644 1 0 M\0changed.txt\0\
+        :100644 100755 1 0 M\0mode.sh\0\
+        :100644 120000 1 0 T\0link\0\
+        :100644 100644 1 0 M\0binary.png\0\
+        :000000 000000 0 0 U\0conflict.txt\0\
+        2\t1\tchanged.txt\0\
+        -\t-\tbinary.png\0";
+    let listed: Vec<&[u8]> = parse_listing(output)
         .unwrap()
-        .starts_with("diff --git a/b.txt b/b.txt\ndeleted file"));
-
-    // Without a diff the records are all there is.
-    let files = parse_tracked(b":100644 100644 1 2 M\0a.txt\0", false).unwrap();
-    assert_eq!(files, [tracked(b'M', "a.txt", None)]);
-    // A path with a conflict may have a record without a part of its own.
-    let conflict = b":000000 000000 0 0 U\0a.txt\0:100644 100644 1 2 M\0a.txt\0\0\
-        diff --git a/a.txt b/a.txt\n-one\n+two\n";
-    let files = parse_tracked(conflict, true).unwrap();
-    assert_eq!(files[0].diff, None);
-    assert!(files[1].diff.is_some());
-    // Parts that cannot be told to belong to the records belong to none.
-    let odd = b":100644 100644 1 2 M\0a.txt\0\0diff --git a/a b/a\n-1\ndiff --git a/b b/b\n-2\n";
-    assert!(parse_tracked(odd, true).is_err());
+        .iter()
+        .map(|file| file.path)
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            &b"changed.txt"[..],
+            b"mode.sh",
+            b"link",
+            b"binary.png",
+            b"conflict.txt"
+        ]
+    );
 }
 
 #[test]
-fn a_diff_is_decoded_as_the_files_it_is_made_of() {
-    let mut output = b":100644 100644 1 2 M\0a.txt\0\0diff --git a/a.txt b/a.txt\n-caf".to_vec();
-    output.extend([0xE9, b'\n']);
-    let files = parse_tracked(&output, true).unwrap();
+fn the_first_line_of_a_part_is_written_as_git_writes_it() {
+    let line = |before: &str, after: &str| {
+        String::from_utf8(header(before.as_bytes(), after.as_bytes())).unwrap()
+    };
+    assert_eq!(line("a.txt", "a.txt"), "diff --git a/a.txt b/a.txt");
     assert_eq!(
-        files[0].diff.as_deref(),
-        Some("diff --git a/a.txt b/a.txt\n-caf\u{e9}\n")
+        line("old name.txt", "sub/new \u{fc}.txt"),
+        "diff --git a/old name.txt b/sub/new \u{fc}.txt"
     );
+    // What a line cannot hold, and what the quoting is written with.
+    assert_eq!(
+        line("a.txt", "ta\tb \"q\" \\ \n\u{1}\u{7f}.txt"),
+        "diff --git a/a.txt \"b/ta\\tb \\\"q\\\" \\\\ \\n\\001\\177.txt\""
+    );
+}
+
+/// The parts of a diff, read as git writes them.
+fn parts_of(
+    diff: &[u8],
+    wanted: &[(&str, &str)],
+    limit: u64,
+) -> Result<Vec<(String, String)>, CoreError> {
+    let paths: Vec<(Vec<u8>, PathBuf)> = wanted
+        .iter()
+        .map(|(header, path)| (header.as_bytes().to_vec(), PathBuf::from(path)))
+        .collect();
+    let wanted: HashMap<&[u8], &PathBuf> = paths
+        .iter()
+        .map(|(header, path)| (header.as_slice(), path))
+        .collect();
+    let mut parts: Vec<(String, String)> = wanted_parts(&mut &diff[..], &wanted, limit)?
+        .into_iter()
+        .map(|(path, part)| (path.display().to_string(), String::from_utf8(part).unwrap()))
+        .collect();
+    parts.sort();
+    Ok(parts)
+}
+
+#[test]
+fn the_parts_of_a_diff_are_kept_for_the_files_that_are_wanted() {
+    let diff =
+        b"diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+diff --git x\n\
+        * Unmerged path c.txt\n\
+        diff --git a/b.txt b/b.txt\ndeleted file mode 100644\n@@ -1 +0,0 @@\n-two\n\
+        diff --git a/link b/link\ndeleted file mode 100644\n-file\n\
+        diff --git a/link b/link\nnew file mode 120000\n+target\n\\ No newline at end of file\n";
+    let a = ("diff --git a/a.txt b/a.txt", "a.txt");
+    let b = ("diff --git a/b.txt b/b.txt", "b.txt");
+    let link = ("diff --git a/link b/link", "link");
+
+    // A line of content that looks like the first line of a part begins with a
+    // sign, and so is none; what git says about a conflict is no line of a part.
+    let parts = parts_of(diff, &[a, link], u64::MAX).unwrap();
+    assert_eq!(
+        parts,
+        [
+            (
+                "a.txt".to_string(),
+                "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+diff --git x\n"
+                    .to_string()
+            ),
+            // A file whose type has changed: both of its parts.
+            (
+                "link".to_string(),
+                "diff --git a/link b/link\ndeleted file mode 100644\n-file\n\
+                 diff --git a/link b/link\nnew file mode 120000\n+target\n\\ No newline at end of file\n"
+                    .to_string()
+            ),
+        ]
+    );
+    assert_eq!(parts_of(diff, &[], u64::MAX).unwrap(), []);
+    assert_eq!(parts_of(b"", &[a], u64::MAX).unwrap(), []);
+
+    // The limit is that of what is kept, and ends the reading.
+    let part_of_b = parts_of(diff, &[b], u64::MAX).unwrap()[0].1.len() as u64;
+    assert!(parts_of(diff, &[b], part_of_b).is_ok());
+    assert_eq!(
+        parts_of(diff, &[b], part_of_b - 1).unwrap_err(),
+        CoreError::OutputTooLarge {
+            limit: part_of_b - 1
+        }
+    );
+    assert_eq!(
+        parts_of(diff, &[a, b, link], 100).unwrap_err(),
+        CoreError::OutputTooLarge { limit: 100 }
+    );
+
+    // A line longer than what is read at once is one line: what looks like the
+    // beginning of a part inside of it is none.
+    let mut long = b"diff --git a/a.txt b/a.txt\n+".to_vec();
+    long.extend(std::iter::repeat_n(b'x', PIECE_OF_A_LINE as usize - 2));
+    long.extend(b"diff --git a/b.txt b/b.txt\n+next\n");
+    let parts = parts_of(&long, &[a, b], u64::MAX).unwrap();
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].1.len(), long.len());
+}
+
+#[test]
+fn the_filters_of_a_repository_are_switched_off_by_their_names() {
+    let configured =
+        b"filter.lfs.clean\0filter.lfs.smudge\0filter.lfs.required\0filter.My Filter.process\0";
+    assert_eq!(
+        without_filters(configured).unwrap(),
+        [
+            "filter.lfs.clean=",
+            "filter.lfs.smudge=",
+            "filter.lfs.process=",
+            "filter.lfs.required=false",
+            "filter.My Filter.clean=",
+            "filter.My Filter.smudge=",
+            "filter.My Filter.process=",
+            "filter.My Filter.required=false",
+        ]
+    );
+    assert_eq!(without_filters(b"").unwrap(), Vec::<String>::new());
+    // A name a setting cannot be written with.
+    assert_eq!(
+        without_filters(b"filter.a=b.clean\0").unwrap_err(),
+        "filter.a=b.clean"
+    );
+    assert!(without_filters(b"filter.a\nb.clean\0").is_err());
+    assert!(without_filters(b"filter.\xff.clean\0").is_err());
+}
+
+#[test]
+fn the_version_of_git_is_its_first_two_numbers() {
+    assert_eq!(version_of("git version 2.45.1\n"), Some((2, 45)));
+    assert_eq!(
+        version_of("git version 2.39.3 (Apple Git-146)"),
+        Some((2, 39))
+    );
+    assert_eq!(version_of("git version 2.47.0.windows.2"), Some((2, 47)));
+    assert_eq!(version_of("git version two"), None);
+    assert_eq!(version_of(""), None);
+    assert!((2, 39) < OLDEST_FOR_A_CONFINED_RUN && (3, 0) > OLDEST_FOR_A_CONFINED_RUN);
 }
 
 #[test]
@@ -314,9 +440,7 @@ fn a_plan_expects_the_changes_its_run_reports() {
                 .unwrap();
             let expected = plan.expected_files().unwrap();
             let estimate = plan.estimated_size();
-            let section = plan.changes().unwrap();
-            assert_eq!(section.len(), 6);
-            assert_eq!(section.diff().is_some(), diff);
+            assert_eq!(plan.changes().unwrap().len(), 6);
             let left_out: Vec<String> = plan
                 .left_out()
                 .iter()
@@ -326,9 +450,16 @@ fn a_plan_expects_the_changes_its_run_reports() {
 
             let output = plan.run().unwrap();
             assert_eq!(output.report.files, expected);
-            // (On the high side by what the estimate allows for the path of a file.)
+            assert_eq!(
+                output.document.contains("# DIFF")
+                    || output.document.contains("iff>")
+                    || output.document.contains("## Diff"),
+                diff
+            );
+            // On the high side by what the estimate allows for the path of a file.
+            // The diff is not fetched for a plan, and not in its estimate.
             assert!(
-                estimate >= output.report.bytes,
+                diff || estimate >= output.report.bytes,
                 "{format}, diff {diff}: {estimate} for {}",
                 output.report.bytes
             );
@@ -968,14 +1099,10 @@ fn the_repository_is_that_of_the_project_whatever_the_environment_names() {
     let query = ChangeQuery {
         root: repository.root(),
         ignore_files: true,
-        keep_within: None,
+        keep_within: KeepWithin::Anywhere,
         cancel: &CancellationToken::new(),
     };
-    let git = Git {
-        root: query.root,
-        confinement: None,
-        cancel: query.cancel,
-    };
+    let git = Git::asked_by(&query).unwrap();
     let command = git.command();
     let environment: Vec<(String, Option<String>)> = command
         .get_envs()
@@ -994,9 +1121,552 @@ fn the_repository_is_that_of_the_project_whatever_the_environment_names() {
     }
     assert!(environment.contains(&("GIT_OPTIONAL_LOCKS".to_string(), Some("0".to_string()))));
     assert_eq!(command.get_current_dir(), Some(repository.root()));
-    // Asking changes nothing: the index is as it was.
+    // Asking changes nothing: the index is as it was, also after the diff.
     let index = repository.root().join(".git/index");
     let before = fs::read(&index).unwrap();
-    changes(&query, &ChangedFiles::in_working_tree().with_diff(true)).unwrap();
+    let answered = changes(&query, &ChangedFiles::in_working_tree().with_diff(true)).unwrap();
+    let wanted: HashSet<PathBuf> = answered.set.present().cloned().collect();
+    let parts = (answered.diff.unwrap())(&DiffQuery {
+        wanted: &wanted,
+        limit: u64::MAX,
+        cancel: query.cancel,
+    })
+    .unwrap();
+    assert_eq!(parts.len(), 4, "{:?}", parts.keys());
     assert_eq!(fs::read(&index).unwrap(), before);
+}
+
+// ---------------------------------------------------------------------------
+// What asking git must not do, and what it must not miss
+// ---------------------------------------------------------------------------
+
+/// A run that keeps to the project at `root`, which is its repository.
+fn kept(root: &Path) -> Concat<'static> {
+    concat(root).keep_to_project(true)
+}
+
+/// A program a repository names for git to run, which leaves `marker` (a path
+/// from the working tree) behind when it is run.
+fn leaves(marker: &str) -> String {
+    format!("echo ran > {marker}")
+}
+
+/// Sets the time stamp of the file at `path` back, so that it is another than the
+/// one the index of its repository knows.
+fn touch(path: &Path) {
+    let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(earlier).unwrap();
+}
+
+/// `git diff` brings the index up to date for a file whose time stamp has changed
+/// and whose content has not, writes it, and runs a hook then. Asking does
+/// neither, and such a file is no change.
+#[test]
+fn asking_writes_no_index_and_runs_no_hook() {
+    let Some((_dir, repository)) = repository() else {
+        return;
+    };
+    let root = repository.root();
+    repository.write("touched.txt", "same\n");
+    repository.write("touched.png", [0x89, b'P', b'N', b'G', 0, 1, 2]);
+    repository.write("changed.txt", "one\n");
+    repository.commit_all("first");
+    let hooks = root.join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    for hook in ["post-index-change", "pre-auto-gc", "post-checkout"] {
+        let script = format!("#!/bin/sh\n{}\n", leaves(".git/hook-ran"));
+        fs::write(hooks.join(hook), script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(hooks.join(hook), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    // The same content, at another time.
+    repository.write("touched.txt", "same\n");
+    touch(&root.join("touched.txt"));
+    touch(&root.join("touched.png"));
+    repository.write("changed.txt", "two\n");
+
+    let index = root.join(".git/index");
+    let before = fs::read(&index).unwrap();
+    for keep_to_project in [false, true] {
+        for diff in [false, true] {
+            let output = concat(root)
+                .keep_to_project(keep_to_project)
+                .binary_markers(true)
+                .changed(in_working_tree().with_diff(diff))
+                .run()
+                .unwrap();
+            // (A binary file is not compared line by line: it stays listed.)
+            assert_eq!(
+                told(root, &output.report),
+                ["modified changed.txt", "modified touched.png (binary)"],
+                "kept to the project: {keep_to_project}, diff: {diff}"
+            );
+            assert!(!output.document.contains("touched.txt b/touched.txt"));
+            assert_eq!(fs::read(&index).unwrap(), before, "the index was written");
+            assert!(!root.join(".git/hook-ran").exists(), "a hook was run");
+        }
+    }
+}
+
+/// A repository names programs that git runs to compare a file of the working
+/// tree with what it has recorded. A run that keeps to its project runs none.
+#[test]
+fn a_run_that_keeps_to_its_project_runs_no_filter_of_the_repository() {
+    let Some((_dir, repository)) = repository() else {
+        return;
+    };
+    let root = repository.root();
+    repository.write("a.txt", "one\n");
+    repository.write("b.md", "one\n");
+    repository.commit_all("first");
+    repository.write(".gitattributes", "*.txt filter=mark\n*.md filter=other\n");
+    let clean = format!("sh -c '{}; cat'", leaves(".git/clean-ran"));
+    let process = format!("sh -c '{}'", leaves(".git/process-ran"));
+    repository.git(&["config", "filter.mark.clean", &clean]);
+    repository.git(&["config", "filter.mark.required", "true"]);
+    repository.git(&["config", "filter.other.process", &process]);
+    repository.git(&["config", "filter.other.required", "true"]);
+    repository.write("a.txt", "two\n");
+    repository.write("b.md", "two\n");
+
+    for diff in [false, true] {
+        let output = kept(root)
+            .changed(in_working_tree().with_diff(diff))
+            .tree(false)
+            .run()
+            .unwrap();
+        assert_eq!(
+            told(root, &output.report),
+            [
+                "untracked .gitattributes",
+                "modified a.txt",
+                "modified b.md"
+            ]
+        );
+        assert_eq!(output.document.contains("-one\n+two\n"), diff);
+        for marker in [".git/clean-ran", ".git/process-ran"] {
+            assert!(!root.join(marker).exists(), "{marker}: a filter was run");
+        }
+    }
+}
+
+/// A repository can name another directory as its working tree. For a run that
+/// keeps to its project the working tree is the directory of the repository.
+#[test]
+fn a_run_that_keeps_to_its_project_compares_the_project_whatever_the_repository_names() {
+    let Some((dir, repository)) = repository() else {
+        return;
+    };
+    let root = repository.root();
+    repository.write("a.txt", "one\n");
+    repository.write("sub/b.txt", "one\n");
+    repository.commit_all("first");
+    repository.write("a.txt", "two\n");
+    repository.write("sub/b.txt", "two\n");
+    let elsewhere = dir.path().join("elsewhere");
+    fs::create_dir_all(elsewhere.join("sub")).unwrap();
+    fs::write(elsewhere.join("a.txt"), "not of this project\n").unwrap();
+    fs::write(elsewhere.join("secret.txt"), "not of this project\n").unwrap();
+    repository.git(&["config", "core.worktree", elsewhere.to_str().unwrap()]);
+
+    let output = kept(root)
+        .changed(in_working_tree().with_diff(true))
+        .run()
+        .unwrap();
+    assert_eq!(
+        told(root, &output.report),
+        ["modified a.txt", "modified sub/b.txt"]
+    );
+    assert!(output.document.contains("-one\n+two\n"));
+    assert!(!output.document.contains("not of this project"));
+    assert!(!output.document.contains("secret.txt"));
+    // And from a directory of it.
+    let sub = root.join("sub");
+    let output = kept(&sub)
+        .parent_ignore_files_within(within(root))
+        .changed(in_working_tree().with_diff(true))
+        .run()
+        .unwrap();
+    assert_eq!(told(&sub, &output.report), ["modified b.txt"]);
+    assert!(output.document.contains("diff --git a/b.txt b/b.txt\n"));
+}
+
+/// A repository can say that what it lacks is to be fetched, and name a program
+/// as the place to fetch it from. Nothing is fetched, by any run.
+#[cfg(unix)]
+#[test]
+fn nothing_is_fetched_and_no_transport_is_run() {
+    let Some((dir, repository)) = repository() else {
+        return;
+    };
+    let root = repository.root();
+    repository.write("a.txt", "one\n");
+    repository.commit_all("first");
+    let blob = repository.git(&["rev-parse", "HEAD:a.txt"]);
+    let blob = blob.trim();
+    let marker = dir.path().join("fetch-ran");
+    // (In the address of such a transport a space of the command is written `% `.)
+    let transport = format!("ext::sh -c echo% ran% >% {}", marker.display());
+    repository.git(&["config", "core.repositoryformatversion", "1"]);
+    repository.git(&["config", "extensions.partialClone", "origin"]);
+    repository.git(&["config", "remote.origin.url", &transport]);
+    repository.git(&["config", "remote.origin.promisor", "true"]);
+    repository.git(&["config", "remote.origin.partialclonefilter", "blob:none"]);
+    repository.git(&["config", "protocol.ext.allow", "always"]);
+    // The object the file is to be compared with is gone: git would fetch it.
+    fs::remove_file(root.join(".git/objects").join(&blob[..2]).join(&blob[2..])).unwrap();
+    repository.write("a.txt", "two\n");
+
+    for keep_to_project in [false, true] {
+        for diff in [false, true] {
+            // Whatever git makes of the missing object: it does not go and get it.
+            let _ = concat(root)
+                .keep_to_project(keep_to_project)
+                .changed(in_working_tree().with_diff(diff))
+                .run();
+            assert!(!marker.exists(), "a transport was run");
+        }
+    }
+}
+
+/// A file that became a link has two parts in a diff, one that takes the file
+/// away and one that adds the link: both are its diff.
+#[cfg(unix)]
+#[test]
+fn a_file_whose_type_has_changed_has_both_parts_of_its_diff() {
+    let Some((_dir, repository)) = repository() else {
+        return;
+    };
+    let root = repository.root();
+    repository.write("a.txt", "a file\n");
+    repository.write("b.txt", "another\n");
+    repository.write("z.txt", "one\n");
+    repository.commit_all("first");
+    fs::remove_file(root.join("a.txt")).unwrap();
+    std::os::unix::fs::symlink("b.txt", root.join("a.txt")).unwrap();
+    repository.write("z.txt", "two\n");
+
+    let output = concat(root)
+        .changed(in_working_tree().with_diff(true))
+        .tree(false)
+        .run()
+        .unwrap();
+    assert_eq!(
+        told(root, &output.report),
+        ["modified a.txt", "modified z.txt"]
+    );
+    let document = &output.document;
+    let part = "diff --git a/a.txt b/a.txt\n";
+    assert_eq!(document.matches(part).count(), 2, "{document}");
+    assert!(document.contains("deleted file mode 100644"), "{document}");
+    assert!(document.contains("new file mode 120000"), "{document}");
+    assert!(document.contains("-a file\n") && document.contains("+b.txt\n"));
+    // And the part of the file after it is that file's.
+    assert!(document.contains("diff --git a/z.txt b/z.txt\n"));
+    assert!(document.contains("-one\n+two\n"));
+}
+
+/// A name with what a line of a diff cannot hold is written in quotes there: the
+/// part is still that of the file.
+#[cfg(unix)]
+#[test]
+fn the_part_of_a_file_is_found_whatever_its_name_holds() {
+    let Some((_dir, repository)) = repository() else {
+        return;
+    };
+    let root = repository.root();
+    let name = "ta\tb \"q\" \\ \u{fc}.txt";
+    repository.write(name, "one\n");
+    repository.write("plain.txt", "1\n2\n3\n4\n5\n6\n7\n8\n");
+    repository.commit_all("first");
+    repository.write(name, "two\n");
+    repository.git(&["mv", "plain.txt", "li\nne.txt"]);
+    repository.write("li\nne.txt", "1\n2\n3\n4\n5\n6\n7\n8\nmore\n");
+
+    let output = concat(root)
+        .changed(in_working_tree().with_diff(true))
+        .format(Format::Xml)
+        .tree(false)
+        .run()
+        .unwrap();
+    assert_eq!(output.report.files.len(), 2);
+    let diff = &xml_children(&output.document, "diff")[0].1;
+    assert!(diff.contains("-one\n+two\n"), "{diff}");
+    assert!(diff.contains("rename from plain.txt\n"), "{diff}");
+    assert!(diff.contains("+more\n"), "{diff}");
+}
+
+/// Git records the name of a file as it was written when it was added, and on
+/// some systems in a form of its own (macOS: characters composed), while the disk
+/// has the name as it was created. The file is one, and its change is not lost.
+#[test]
+fn a_file_git_spells_otherwise_than_the_disk_is_the_file_on_disk() {
+    let Some((_dir, repository)) = repository() else {
+        return;
+    };
+    let root = repository.root();
+    // "ü" as a "u" and the combining dots: what an older Mac wrote.
+    let decomposed = "u\u{308}ber uns.txt";
+    repository.write(decomposed, "one\n");
+    repository.write("other.txt", "one\n");
+    repository.commit_all("first");
+    repository.write(decomposed, "two\n");
+
+    for tree in [true, false] {
+        let output = concat(root)
+            .changed(in_working_tree().with_diff(true))
+            .tree(tree)
+            .run()
+            .unwrap();
+        let files = &output.report.files;
+        assert_eq!(files.len(), 1, "{:?}", told(root, &output.report));
+        assert_eq!(
+            files[0].change.as_ref().map(|change| change.kind),
+            Some(ChangeKind::Modified)
+        );
+        assert!(files[0].in_document && files[0].path.exists());
+        // Under the name the disk has for it.
+        let on_disk: Vec<PathBuf> = fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert!(on_disk.contains(&files[0].path), "{:?}", files[0].path);
+        assert!(
+            output.document.contains("-one\n+two\n"),
+            "{}",
+            output.document
+        );
+    }
+}
+
+#[test]
+fn the_diff_follows_the_selection_and_says_what_it_leaves_out() {
+    let Some((_dir, repository)) = repository() else {
+        return;
+    };
+    let root = repository.root();
+    repository.write("large.txt", "x".repeat(4096) + "\n");
+    repository.write("logo.png", [0x89, b'P', b'N', b'G', 0, 1, 2]);
+    repository.write("small.txt", "one\n");
+    repository.write("other.md", "one\n");
+    repository.commit_all("first");
+    repository.write("large.txt", "y".repeat(4096) + "\n");
+    repository.write("logo.png", [0x89, b'P', b'N', b'G', 0, 3, 4]);
+    repository.write("small.txt", "two\n");
+    repository.write("other.md", "two\n");
+
+    let output = concat(root)
+        .changed(in_working_tree().with_diff(true))
+        .max_file_size(1024)
+        .extension("txt")
+        .extension("png")
+        .tree(false)
+        .run()
+        .unwrap();
+    assert_eq!(
+        told(root, &output.report),
+        [
+            "modified large.txt (too_large)",
+            "modified logo.png (binary)",
+            "modified small.txt"
+        ]
+    );
+    let document = portable(&output.document);
+    let diff = document
+        .split_once("# DIFF\n=====================\n")
+        .and_then(|(_, rest)| rest.split_once("=====================\n\n"))
+        .map(|(diff, _)| diff)
+        .unwrap_or_else(|| panic!("{document}"));
+    let lines: Vec<&str> = diff
+        .lines()
+        .filter(|line| line.starts_with("diff --git ") || line.starts_with("# no diff"))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "# no diff for project/large.txt: left out (too_large)",
+            "# no diff for project/logo.png: left out (binary)",
+            "diff --git a/small.txt b/small.txt",
+        ]
+    );
+    // Nothing of what was left out, by its size or by a filter.
+    assert!(!diff.contains("yyyy") && !diff.contains("other.md"));
+}
+
+#[test]
+fn a_diff_beyond_the_limit_of_the_document_is_not_read_to_its_end() {
+    let Some((_dir, repository)) = repository() else {
+        return;
+    };
+    let root = repository.root();
+    let lines = |word: &str| format!("{word} line\n").repeat(200_000);
+    repository.write("large.txt", lines("one"));
+    repository.write("small.txt", "one\n");
+    repository.commit_all("first");
+    repository.write("large.txt", lines("two"));
+    repository.write("small.txt", "two\n");
+    let changed = || concat(root).tree(false).max_output_size(64 * 1024);
+
+    let error = changed()
+        .changed(in_working_tree().with_diff(true))
+        .max_file_size(u64::MAX)
+        .run()
+        .unwrap_err();
+    assert_eq!(error, CoreError::OutputTooLarge { limit: 64 * 1024 });
+    // What the diff is not wanted of does not count: the part of a file that is
+    // left out is passed over.
+    let output = changed()
+        .changed(in_working_tree().with_diff(true))
+        .extension("txt")
+        .max_file_size(1024)
+        .run()
+        .unwrap();
+    assert!(output.document.contains("-one\n+two\n"));
+    assert!(output.document.contains("large.txt: left out (too_large)"));
+    // A plan fetches no diff at all.
+    let plan = changed()
+        .changed(in_working_tree().with_diff(true))
+        .plan()
+        .unwrap();
+    assert_eq!(plan.files().len(), 2);
+    assert!(plan.estimated_size() < 10 * 1024 * 1024);
+}
+
+/// A repository inside the project is not entered, and one that git records as a
+/// submodule is not among the changes when it has moved on.
+#[test]
+fn a_submodule_that_has_changed_is_not_among_the_changes() {
+    let Some((_dir, repository)) = repository() else {
+        return;
+    };
+    let root = repository.root();
+    repository.write("a.txt", "one\n");
+    let Some(library) = Repository::init(&root.join("library")) else {
+        return;
+    };
+    library.write("lib.txt", "one\n");
+    library.commit_all("first of the library");
+    // Recorded as git records a repository inside another: by its commit.
+    repository.commit_all("first");
+    library.write("lib.txt", "two\n");
+    library.commit_all("second of the library");
+    library.write("not committed.txt", "new\n");
+    repository.write("a.txt", "two\n");
+
+    for keep_to_project in [false, true] {
+        let output = concat(root)
+            .keep_to_project(keep_to_project)
+            .changed(in_working_tree().with_diff(true))
+            .tree(false)
+            .run()
+            .unwrap();
+        assert_eq!(told(root, &output.report), ["modified a.txt"]);
+        assert!(!output.document.contains("lib.txt"));
+    }
+}
+
+#[test]
+fn a_revision_without_a_common_history_is_none_the_changes_can_be_told_from() {
+    let Some((_dir, repository)) = repository() else {
+        return;
+    };
+    let root = repository.root();
+    repository.write("a.txt", "one\n");
+    repository.commit_all("first");
+    repository.git(&["checkout", "--quiet", "--orphan", "unrelated"]);
+    repository.write("a.txt", "two\n");
+    repository.commit_all("of another history");
+
+    for diff in [false, true] {
+        let error = concat(root)
+            .changed(in_working_tree().since("main").with_diff(diff))
+            .run()
+            .unwrap_err();
+        assert_eq!(
+            error,
+            CoreError::InvalidRevision {
+                revision: "main".to_string()
+            }
+        );
+    }
+    assert_eq!(
+        error_text(&CoreError::InvalidRevision {
+            revision: "main".to_string()
+        }),
+        "Not a revision the changes can be told from: `main` (it names no commit of the \
+         repository, or one without a common history)"
+    );
+}
+
+fn error_text(error: &CoreError) -> String {
+    error.to_string()
+}
+
+/// What git is asked with, for a run that reads wherever it is led and for one
+/// that keeps to its project.
+#[test]
+fn git_is_told_what_it_must_not_do() {
+    let Some((_dir, repository)) = changed_working_tree() else {
+        return;
+    };
+    let cancel = CancellationToken::new();
+    let arguments = |keep_within| {
+        let git = Git::asked_by(&ChangeQuery {
+            root: repository.root(),
+            ignore_files: true,
+            keep_within,
+            cancel: &cancel,
+        })
+        .unwrap();
+        let command = git.command();
+        let arguments: Vec<String> = command
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        let environment: Vec<String> = command
+            .get_envs()
+            .filter_map(|(name, value)| Some(format!("{}={}", name.to_str()?, value?.to_str()?)))
+            .collect();
+        (arguments, environment)
+    };
+    let (anywhere, environment) = arguments(KeepWithin::Anywhere);
+    for setting in [
+        "core.hooksPath=/dev/null",
+        "diff.autoRefreshIndex=false",
+        "core.fsmonitor=false",
+        "protocol.allow=never",
+        "protocol.ext.allow=never",
+        "protocol.file.allow=never",
+        "protocol.https.allow=never",
+        "protocol.ssh.allow=never",
+    ] {
+        assert!(
+            anywhere.iter().any(|argument| argument == setting),
+            "{setting}"
+        );
+    }
+    assert!(environment.contains(&"GIT_NO_LAZY_FETCH=1".to_string()));
+    assert!(!environment
+        .iter()
+        .any(|set| set.starts_with("GIT_WORK_TREE=")));
+
+    let (kept, environment) = arguments(KeepWithin::Project);
+    assert!(kept
+        .iter()
+        .any(|argument| argument == "core.excludesFile=/dev/null"));
+    for name in [
+        "GIT_WORK_TREE",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_CONFIG_GLOBAL",
+    ] {
+        let set = format!("{name}=");
+        assert!(
+            environment.iter().any(|entry| entry.starts_with(&set)),
+            "{name}"
+        );
+    }
 }

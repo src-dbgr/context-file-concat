@@ -92,6 +92,17 @@ pub fn available() -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
+/// Keeps what the machine and its user have configured for git from every git
+/// `command` starts, itself or through what it runs: a test answers the same on
+/// every machine. For the programs a test starts that ask git.
+pub fn without_the_configuration_of_the_machine(command: &mut Command) {
+    command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0");
+}
+
 /// `command` without what the machine and the surroundings of the test would tell
 /// git: no configuration of the user or the system, and no repository named by the
 /// environment (a test may run inside a hook of git).
@@ -107,9 +118,6 @@ fn isolated(mut command: Command) -> Command {
     ] {
         command.env_remove(variable);
     }
-    command
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0");
+    without_the_configuration_of_the_machine(&mut command);
     command
 }
