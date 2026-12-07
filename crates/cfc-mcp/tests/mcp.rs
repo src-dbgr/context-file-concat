@@ -51,10 +51,9 @@ struct Ended {
 impl Client {
     /// Starts the server with `arguments`, without the handshake.
     fn spawn(arguments: &[&std::ffi::OsStr]) -> Self {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_cfc-mcp"));
-        // What the server asks git is answered the same on every machine.
-        cfc_test_support::repository::without_the_configuration_of_the_machine(&mut command);
-        let mut child = command
+        // What the git the server asks reads of a home directory is the same on
+        // every machine: nothing.
+        let mut child = cfc_test_support::repository::at_no_home(env!("CARGO_BIN_EXE_cfc-mcp"))
             .args(arguments)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

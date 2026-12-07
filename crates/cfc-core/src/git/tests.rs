@@ -5,6 +5,7 @@
 use super::*;
 use crate::{Boundary, Concat, Format, Header, Report, SkipReason, TreeScope};
 use cfc_test_support::repository::Repository;
+use std::collections::HashSet;
 use std::fs;
 use tempfile::TempDir;
 
@@ -17,6 +18,7 @@ fn tracked<'a>(status: u8, path: &'a str, from: Option<&'a str>) -> Tracked<'a> 
         status,
         path: path.as_bytes(),
         from: from.map(str::as_bytes),
+        unchanged_if: None,
     }
 }
 
@@ -70,11 +72,8 @@ fn a_file_in_which_nothing_differs_is_no_change() {
         :000000 000000 0 0 U\0conflict.txt\0\
         2\t1\tchanged.txt\0\
         -\t-\tbinary.png\0";
-    let listed: Vec<&[u8]> = parse_listing(output)
-        .unwrap()
-        .iter()
-        .map(|file| file.path)
-        .collect();
+    let files = parse_listing(output).unwrap();
+    let listed: Vec<&[u8]> = files.iter().map(|file| file.path).collect();
     assert_eq!(
         listed,
         [
@@ -85,6 +84,19 @@ fn a_file_in_which_nothing_differs_is_no_change() {
             b"conflict.txt"
         ]
     );
+    // A binary file has a count whatever is in it: whether it has changed is yet
+    // to be told, by the object it was recorded as. Of no other file.
+    let unsure: Vec<(&[u8], &[u8])> = files
+        .iter()
+        .filter_map(|file| Some((file.path, file.unchanged_if?)))
+        .collect();
+    assert_eq!(unsure, [(&b"binary.png"[..], &b"1"[..])]);
+    // Not of one git has hashed (it says what it is now), and not of a link.
+    let hashed = b":100644 100644 1 2 M\0staged.png\0:120000 120000 1 0 M\0link\0\
+        -\t-\tstaged.png\0-\t-\tlink\0";
+    let files = parse_listing(hashed).unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().all(|file| file.unchanged_if.is_none()));
 }
 
 #[test]
@@ -1171,6 +1183,8 @@ fn asking_writes_no_index_and_runs_no_hook() {
     repository.write("touched.txt", "same\n");
     repository.write("touched.png", [0x89, b'P', b'N', b'G', 0, 1, 2]);
     repository.write("changed.txt", "one\n");
+    repository.write("changed.png", [0x89, b'P', b'N', b'G', 0, 1, 2]);
+    repository.write("na\u{fc} \"me\".bin", [0u8, 1, 2, 3]);
     repository.commit_all("first");
     let hooks = root.join(".git/hooks");
     fs::create_dir_all(&hooks).unwrap();
@@ -1187,7 +1201,9 @@ fn asking_writes_no_index_and_runs_no_hook() {
     repository.write("touched.txt", "same\n");
     touch(&root.join("touched.txt"));
     touch(&root.join("touched.png"));
+    touch(&root.join("na\u{fc} \"me\".bin"));
     repository.write("changed.txt", "two\n");
+    repository.write("changed.png", [0x89, b'P', b'N', b'G', 0, 3, 4]);
 
     let index = root.join(".git/index");
     let before = fs::read(&index).unwrap();
@@ -1199,10 +1215,11 @@ fn asking_writes_no_index_and_runs_no_hook() {
                 .changed(in_working_tree().with_diff(diff))
                 .run()
                 .unwrap();
-            // (A binary file is not compared line by line: it stays listed.)
+            // Of the binary files, which git does not compare line by line, the
+            // one whose content is another, and none that was only touched.
             assert_eq!(
                 told(root, &output.report),
-                ["modified changed.txt", "modified touched.png (binary)"],
+                ["modified changed.png (binary)", "modified changed.txt"],
                 "kept to the project: {keep_to_project}, diff: {diff}"
             );
             assert!(!output.document.contains("touched.txt b/touched.txt"));
@@ -1634,12 +1651,20 @@ fn git_is_told_what_it_must_not_do() {
         (arguments, environment)
     };
     let (anywhere, environment) = arguments(KeepWithin::Anywhere);
+    // Hooks are looked for below a file, where there is nothing on any platform.
+    let hooks = anywhere
+        .iter()
+        .find_map(|argument| argument.strip_prefix("core.hooksPath="))
+        .unwrap();
+    assert!(Path::new(hooks).is_file(), "{hooks}");
     for setting in [
-        "core.hooksPath=/dev/null",
         "diff.autoRefreshIndex=false",
         "core.fsmonitor=false",
         "protocol.allow=never",
         "protocol.ext.allow=never",
+        "protocol.fd.allow=never",
+        "protocol.ftp.allow=never",
+        "protocol.ftps.allow=never",
         "protocol.file.allow=never",
         "protocol.https.allow=never",
         "protocol.ssh.allow=never",
@@ -1669,4 +1694,54 @@ fn git_is_told_what_it_must_not_do() {
             "{name}"
         );
     }
+}
+
+/// Git runs a hook where it writes the index. No command of this file writes it;
+/// should one ever do, it still runs no hook: shown with a command that does
+/// write the index, on every platform.
+#[test]
+fn git_finds_no_hook_of_the_repository() {
+    let Some((_dir, repository)) = repository() else {
+        return;
+    };
+    let root = repository.root();
+    repository.write("a.txt", "same\n");
+    repository.commit_all("first");
+    let hooks = root.join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("post-index-change");
+    fs::write(&hook, format!("#!/bin/sh\n{}\n", leaves(".git/hook-ran"))).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let index = root.join(".git/index");
+    let cancel = CancellationToken::new();
+    let record = words(&["add", "--", "a.txt"]);
+    for (keep_within, content) in [
+        (KeepWithin::Anywhere, "another\n"),
+        (KeepWithin::Project, "and another\n"),
+    ] {
+        let git = Git::asked_by(&ChangeQuery {
+            root,
+            ignore_files: true,
+            keep_within,
+            cancel: &cancel,
+        })
+        .unwrap();
+        repository.write("a.txt", content);
+        let before = fs::read(&index).unwrap();
+        git.read(&record, &cancel).unwrap();
+        assert_ne!(
+            fs::read(&index).unwrap(),
+            before,
+            "the index was to be written"
+        );
+        assert!(!root.join(".git/hook-ran").exists(), "a hook was run");
+    }
+    // The hook is one git runs, left to itself.
+    repository.write("a.txt", "one more\n");
+    repository.git(&["add", "--", "a.txt"]);
+    assert!(root.join(".git/hook-ran").exists(), "the hook is none");
 }
