@@ -449,7 +449,7 @@ impl<'a> Concat<'a> {
     /// directory above it inside
     /// [`parent_ignore_files_within`](Self::parent_ignore_files_within)) and is
     /// kept there; git reads no configuration and no ignore rules of the user and
-    /// runs no filter the repository configures; and it has to be git 2.45 or
+    /// runs no filter the repository configures; and it has to be git 2.32 or
     /// newer. See docs/mcp.md.
     #[cfg(feature = "git")]
     pub fn changed(mut self, changes: crate::ChangedFiles) -> Self {

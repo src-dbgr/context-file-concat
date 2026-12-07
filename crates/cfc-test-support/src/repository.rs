@@ -85,6 +85,19 @@ impl Repository {
     }
 }
 
+/// The version of the git of this machine, its first two numbers; `None` without
+/// git. For a test of what takes a git of some age.
+pub fn version() -> Option<(u32, u32)> {
+    let output = at_no_home("git").arg("version").output().ok()?;
+    let written = String::from_utf8_lossy(&output.stdout);
+    let mut numbers = written
+        .trim()
+        .strip_prefix("git version ")?
+        .split('.')
+        .map(|number| number.parse::<u32>().ok());
+    Some((numbers.next()??, numbers.next()??))
+}
+
 /// `true` if this machine has a git that runs.
 pub fn available() -> bool {
     at_no_home("git")

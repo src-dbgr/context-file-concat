@@ -141,7 +141,7 @@ pub fn hint(kind: ErrorKind, roots: &str) -> Option<String> {
                 .to_string(),
         ),
         ErrorKind::Git => Some(format!(
-            "`changed` asks git (2.45 or newer), which has to be installed where the server runs, about the \
+            "`changed` asks git (2.32 or newer), which has to be installed where the server runs, about the \
              repository the project lies in. The repository has to begin inside {roots} (the \
              project, or a directory above it that the server serves) and to be kept there: \
              the server follows no worktree or submodule to a repository elsewhere. Without \
