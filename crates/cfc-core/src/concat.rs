@@ -32,6 +32,19 @@ use std::path::{Component, Path, PathBuf};
 pub enum Progress<'a> {
     /// The project is being scanned. Reported from time to time, not per entry.
     Scanning(&'a ScanProgress),
+    /// The selected files are being fitted into a budget of tokens
+    /// ([`Concat::token_budget`]): they are read and offered a place in the
+    /// document, one after the other. Reported from time to time, not per file,
+    /// and once more when the last file has been offered a place; only by a run
+    /// with a budget, between its scan and its document.
+    Fitting {
+        /// How many of the selected files have been offered a place.
+        offered: usize,
+        /// How many files were selected, before the budget.
+        candidates: usize,
+        /// How many of the files that were offered a place fit so far.
+        taken: usize,
+    },
     /// The block of a file has been appended to the document.
     Appended {
         /// The file.
@@ -605,17 +618,28 @@ impl<'a> Concat<'a> {
     ///
     /// 1. A file that was named itself ([`only_files`](Self::only_files)) before
     ///    every file that was not.
-    /// 2. A file a tool has written after every other file: lock files (`*.lock`,
+    /// 2. Then what introduces the project: its README (`README` with any
+    ///    ending) and its manifests (`Cargo.toml`, `package.json`,
+    ///    `pyproject.toml`, `go.mod`, `pom.xml`, `build.gradle`,
+    ///    `build.gradle.kts`, `Gemfile`, `composer.json`, `deno.json`, `mix.exs`,
+    ///    `*.csproj`), on the level nearest to the root that has such a file and
+    ///    on that level alone. Those of the packages further down are files like
+    ///    any others.
+    /// 3. A file a tool has written after every other file: lock files (`*.lock`,
     ///    `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`,
-    ///    `packages.lock.json`, `go.sum`), minified code and source maps
-    ///    (`*.min.js`, `*.min.css`, `*.map`), snapshots (`*.snap`), bulk data and
-    ///    logs (`*.csv`, `*.tsv`, `*.jsonl`, `*.ndjson`, `*.log`), and what lies in
-    ///    a directory named `vendor`, `third_party`, `node_modules`, `dist`,
-    ///    `generated`, `__generated__` or `__snapshots__` (names in any ASCII
-    ///    case).
-    /// 3. A file nearer to the root before one further down.
-    /// 4. A smaller file before a larger one.
-    /// 5. What is still equal by path.
+    ///    `packages.lock.json`, `go.sum`), minified and bundled code and its
+    ///    source maps (`*.min.js`, `*.min.mjs`, `*.min.css`, `*.bundle.js`,
+    ///    `*.js.map`, `*.mjs.map`, `*.css.map`), generated code (`*.pb.go`,
+    ///    `*_pb2.py`, `*.g.dart`, `*.designer.cs`), snapshots (`*.snap`), bulk
+    ///    data and logs (`*.csv`, `*.tsv`, `*.jsonl`, `*.ndjson`, `*.log`), and
+    ///    what lies in a directory named `vendor`, `third_party`, `node_modules`,
+    ///    `dist`, `generated`, `__generated__` or `__snapshots__`.
+    /// 4. A file nearer to the root before one further down.
+    /// 5. A smaller file before a larger one, by its size on disk.
+    /// 6. What is still equal by path.
+    ///
+    /// The names are compared in any ASCII case, and nothing is read to order
+    /// the files.
     ///
     /// The document keeps its order, that of the paths. A file that did not fit
     /// is reported with [`SkipReason::OverBudget`] and has no block. In the
@@ -630,7 +654,11 @@ impl<'a> Concat<'a> {
     ///   therefore holds about as much text as the budget allows, knows the
     ///   tokens of its document ([`ConcatPlan::tokens`]) and its exact size, and
     ///   says of every file whether it is in the document.
+    /// - While the files are fitted, the run reports [`Progress::Fitting`].
     /// - A header with the time ([`Header::Now`]) names the time of the plan.
+    /// - The size of the document is known before it is generated: one that
+    ///   would exceed [`max_output_size`](Self::max_output_size) is refused
+    ///   before anything of it is written.
     /// - A document that does not fit without any file (a tree of a large
     ///   project, a diff) fails the run with
     ///   [`CoreError::TokenBudgetTooSmall`].
@@ -1345,6 +1373,15 @@ impl<'a> Concat<'a> {
                 &known_text,
                 &order,
                 &cancellation,
+                |fitting| {
+                    if let Some(on_progress) = on_progress.as_mut() {
+                        on_progress(Progress::Fitting {
+                            offered: fitting.offered,
+                            candidates: fitting.candidates,
+                            taken: fitting.taken,
+                        });
+                    }
+                },
             )?;
             drop(generated_at);
 
@@ -2080,6 +2117,16 @@ impl ConcatPlan<'_> {
             cancellation,
             mut on_progress,
         } = self;
+        // A plan that has fitted its files into a budget knows the size of its
+        // document: one that is too large is refused before a byte of it is
+        // written.
+        if let Some(fitted) = &fitted {
+            if fitted.bytes > request.max_output_size {
+                return Err(CoreError::OutputTooLarge {
+                    limit: request.max_output_size,
+                });
+            }
+        }
         // The diff, for the files it turned out to be of: fetched now that a
         // document is built, and held to the limit of that document.
         if let (Some(diff), Some(section)) = (diff, request.changes.as_mut()) {

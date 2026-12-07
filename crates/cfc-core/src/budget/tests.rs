@@ -46,6 +46,8 @@ fn project() -> (TempDir, PathBuf) {
     write(&root, "docs/no line end.txt", "the last line has no end");
     write(&root, "web/app.min.js", text("min", 20));
     write(&root, "vendor/lib/code.rs", text("vendored", 3));
+    write(&root, "assets/logo.png", [0x89, b'P', b'N', b'G', 0, 1, 2]);
+    write(&root, "assets/app.ico", [0, 0, 1, 0, 1, 0, 16, 16]);
     (dir, root)
 }
 
@@ -58,6 +60,11 @@ fn relative(root: &Path, path: &Path) -> String {
         .unwrap()
         .to_string_lossy()
         .replace('\\', "/")
+}
+
+/// How many files the document has a block for.
+fn blocks(report: &Report) -> usize {
+    report.files.iter().filter(|file| file.in_document).count()
 }
 
 fn embedded(root: &Path, report: &Report) -> Vec<String> {
@@ -93,6 +100,13 @@ fn files_a_tool_has_written_come_last() {
         "web/app.min.js",
         "web/app.MIN.CSS",
         "web/app.js.map",
+        "web/app.min.mjs",
+        "web/styles.css.map",
+        "web/app.bundle.js",
+        "api/service.pb.go",
+        "api/service_pb2.py",
+        "lib/model.g.dart",
+        "Form1.Designer.cs",
         "tests/__snapshots__/a.txt",
         "tests/cli.snap",
         "data.csv",
@@ -116,9 +130,102 @@ fn files_a_tool_has_written_come_last() {
         "docs/log.md",
         "minjs",
         "",
+        // A map somebody drew, and directories whose names say too little.
+        "data/world.map",
+        "build/gulpfile.js",
+        "out/main.rs",
+        "target/release.md",
     ] {
         assert!(!comes_last(Path::new(path)), "{path}");
     }
+}
+
+#[test]
+fn a_readme_and_the_manifests_introduce_a_project() {
+    for path in [
+        "README",
+        "README.md",
+        "readme.de.txt",
+        "docs/ReadMe.rst",
+        "Cargo.toml",
+        "package.json",
+        "pyproject.toml",
+        "go.mod",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "Gemfile",
+        "composer.json",
+        "deno.json",
+        "mix.exs",
+        "src/App/App.csproj",
+    ] {
+        assert!(introduces_a_project(Path::new(path)), "{path}");
+    }
+    for path in [
+        "readme_generator.py",
+        "README-old/notes.txt",
+        "package.json.bak",
+        "cargo.toml.rs",
+        "tsconfig.json",
+        "Cargo.lock",
+        "",
+    ] {
+        assert!(!introduces_a_project(Path::new(path)), "{path}");
+    }
+}
+
+/// Only the level nearest to the root that has such a file is that of the
+/// project: the manifests of the packages below it are files like any others.
+#[test]
+fn what_introduces_the_project_is_on_one_level() {
+    let root = Path::new("/p");
+    let ordered = |paths: &[&str]| -> Vec<String> {
+        let mut files: Vec<PathBuf> = paths.iter().map(|path| root.join(path)).collect();
+        files.sort();
+        let sizes = vec![Some(100); files.len()];
+        order(root, &files, &sizes, |_| false)
+            .into_iter()
+            .map(|index| relative(root, &files[index]))
+            .collect()
+    };
+    assert_eq!(
+        ordered(&[
+            ".editorconfig",
+            "package.json",
+            "README.md",
+            "a.ts",
+            "packages/a/package.json",
+            "packages/a/README.md",
+            "packages/a/index.ts",
+            "vendor/README.md",
+        ]),
+        [
+            "README.md",
+            "package.json",
+            ".editorconfig",
+            "a.ts",
+            "packages/a/README.md",
+            "packages/a/index.ts",
+            "packages/a/package.json",
+            "vendor/README.md",
+        ]
+    );
+    // A project whose manifests lie one level down: that level is the one.
+    assert_eq!(
+        ordered(&[
+            "notes.txt",
+            "app/main.py",
+            "app/pyproject.toml",
+            "app/sub/README.md"
+        ]),
+        [
+            "app/pyproject.toml",
+            "notes.txt",
+            "app/main.py",
+            "app/sub/README.md"
+        ]
+    );
 }
 
 #[test]
@@ -160,11 +267,12 @@ fn the_order_is_named_then_written_by_hand_then_shallow_then_small_then_by_path(
     assert_eq!(
         ordered(&[]),
         [
+            // What introduces the project.
+            "README.md",
             // Nearest to the root, by size, then by path; a file that is not
             // there after those that are.
             "a.rs",
             "b.rs",
-            "README.md",
             "missing.rs",
             "src/lib.rs",
             "src/named.rs",
@@ -177,7 +285,7 @@ fn the_order_is_named_then_written_by_hand_then_shallow_then_small_then_by_path(
     // What was named comes first, and is ordered by the same rules.
     assert_eq!(
         ordered(&["src/named.rs", "Cargo.lock"])[..3],
-        ["src/named.rs", "Cargo.lock", "a.rs"]
+        ["src/named.rs", "Cargo.lock", "README.md"]
     );
     // The same files in another order of the selection: the same order.
     let mut reversed = files.clone();
@@ -202,6 +310,8 @@ struct Shape {
     format: Format,
     tree: Option<TreeScope>,
     header: bool,
+    /// Whether a binary file gets a block with a marker.
+    binary_markers: bool,
 }
 
 impl Shape {
@@ -210,11 +320,14 @@ impl Shape {
         for &format in Format::ALL {
             for tree in [None, Some(TreeScope::Project), Some(TreeScope::Selection)] {
                 for header in [true, false] {
-                    shapes.push(Shape {
-                        format,
-                        tree,
-                        header,
-                    });
+                    for binary_markers in [false, true] {
+                        shapes.push(Shape {
+                            format,
+                            tree,
+                            header,
+                            binary_markers,
+                        });
+                    }
                 }
             }
         }
@@ -222,7 +335,10 @@ impl Shape {
     }
 
     fn of(self, concat: Concat<'static>) -> Concat<'static> {
-        let concat = concat.format(self.format).tree(self.tree.is_some());
+        let concat = concat
+            .format(self.format)
+            .tree(self.tree.is_some())
+            .binary_markers(self.binary_markers);
         let concat = match self.tree {
             Some(scope) => concat.tree_scope(scope),
             None => concat,
@@ -302,7 +418,11 @@ fn a_document_is_within_its_budget_and_holds_what_fits_in_every_format() {
         }
         // One token less, and a file is missing.
         let output = fitted(&root, shape, all - 1);
-        assert_eq!(output.report.embedded().count(), files - 1, "{shape:?}");
+        assert_eq!(
+            blocks(&output.report),
+            blocks(&whole.report) - 1,
+            "{shape:?}"
+        );
         assert_eq!(over_budget(&root, &output.report).len(), 1, "{shape:?}");
 
         // Smaller and smaller budgets, down to one that takes no file.
@@ -322,7 +442,7 @@ fn a_document_is_within_its_budget_and_holds_what_fits_in_every_format() {
                 continue;
             }
             let output = fitted(&root, shape, budget);
-            seen.insert(output.report.embedded().count());
+            seen.insert(blocks(&output.report));
             assert_eq!(output.report.files.len(), files, "{shape:?}");
         }
         assert!(seen.len() >= 3, "{shape:?}: {seen:?}");
@@ -381,6 +501,7 @@ fn the_files_are_taken_in_the_order_of_the_budget() {
         format: Format::Markdown,
         tree: Some(TreeScope::Selection),
         header: true,
+        binary_markers: false,
     };
     // Room for one file: the one nearest to the root, and the smallest of those.
     let first = shape
@@ -443,7 +564,7 @@ fn a_document_that_does_not_fit_without_a_file_is_refused() {
             "{shape:?}"
         );
         let output = fitted(&root, shape, needed);
-        assert_eq!(output.report.embedded().count(), 0, "{shape:?}");
+        assert_eq!(blocks(&output.report), 0, "{shape:?}");
     }
     assert_eq!(
         CoreError::TokenBudgetTooSmall {
@@ -616,6 +737,7 @@ fn a_selection_of_many_files_is_fitted_with_its_tree() {
             format,
             tree: Some(TreeScope::Selection),
             header: true,
+            binary_markers: false,
         };
         let whole = tokens(&shape.of(concat(&root)).run().unwrap().document);
         for budget in [whole - 1, whole / 2, whole / 7] {
@@ -683,6 +805,196 @@ fn the_tokens_and_the_reason_are_part_of_the_serialized_report() {
         .unwrap()
         .get("tokens")
         .is_none());
+}
+
+/// A marker can take fewer tokens than the block of an empty file (XML says it
+/// in an attribute of an empty element): a file with a marker is taken wherever
+/// its block fits, down to the last token.
+#[test]
+fn a_block_with_a_marker_is_taken_wherever_it_fits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("win32");
+    for name in ["code.ico", "default.ico", "markdown.ico", "sub/yaml.ico"] {
+        write(&root, name, [0, 0, 1, 0, 1, 0, 32, 32, 0, 0]);
+    }
+    write(&root, "empty.txt", "");
+    for &format in Format::ALL {
+        for tree in [None, Some(TreeScope::Selection)] {
+            let shape = Shape {
+                format,
+                tree,
+                header: false,
+                binary_markers: true,
+            };
+            let whole = shape.of(concat(&root)).run().unwrap();
+            assert_eq!(blocks(&whole.report), 5);
+            let all = tokens(&whole.document);
+            let none = shape.of(concat(&root)).only_files([""; 0]).run().unwrap();
+            let mut seen = std::collections::BTreeSet::new();
+            for budget in tokens(&none.document)..=all {
+                // (Every file that is left out would not have fitted: `fitted`.)
+                seen.insert(blocks(&fitted(&root, shape, budget).report));
+            }
+            assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5]);
+        }
+    }
+}
+
+/// The tree of a large selection is counted a few times, not once for every file
+/// that does not fit: what is left is known from the tree of the files that
+/// were taken, which is counted once for all the files that follow.
+#[test]
+fn the_tree_of_a_large_selection_is_counted_a_few_times() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    let mut files = Vec::new();
+    for number in 0..400usize {
+        let name = format!("m{}/s{}/small_{number:03}.rs", number % 9, number % 4);
+        write(&root, &name, text("small", 1 + number % 3));
+        files.push(root.join(name));
+    }
+    let small = files.len();
+    // Deeper, so offered a place after the small ones, and each too large for
+    // what those leave.
+    for number in 0..300usize {
+        let name = format!("m{}/s{}/deep/large_{number:03}.rs", number % 9, number % 4);
+        write(&root, &name, text("large", 40 + number % 5));
+        files.push(root.join(name));
+    }
+    files.sort();
+    let sizes: Vec<Option<u64>> = files
+        .iter()
+        .map(|file| Some(fs::metadata(file).unwrap().len()))
+        .collect();
+    let order = order(&root, &files, &sizes, |_| false);
+    let never = CancellationToken::new();
+    let no_patterns = HashSet::new();
+    for &format in Format::ALL {
+        let layout = Layout {
+            tree: TreeOf::Selection {
+                ignore_patterns: &no_patterns,
+            },
+            ..bare(&root, format)
+        };
+        // What the small files take, and a few hundred tokens more: room for none
+        // of the large ones.
+        let of_the_small: Vec<usize> = order
+            .iter()
+            .copied()
+            .filter(|&index| !relative(&root, &files[index]).contains("large"))
+            .collect();
+        assert_eq!(of_the_small.len(), small);
+        let all_small = fit(
+            &layout,
+            u64::MAX / 2,
+            &files,
+            &[],
+            &of_the_small,
+            &never,
+            |_| {},
+        );
+        let budget = all_small.unwrap().tokens + 300;
+
+        let mut reports = Vec::new();
+        let fitted = fit(&layout, budget, &files, &[], &order, &never, |fitting| {
+            reports.push(fitting)
+        })
+        .unwrap();
+        assert_eq!(fitted.taken.len(), small, "{format}");
+        assert_eq!(fitted.over_budget.len(), 300, "{format}");
+        assert!(fitted.tree_counts <= 6, "{format}: {}", fitted.tree_counts);
+        assert!(fitted.tokens <= budget);
+        // The last report is that of the end.
+        assert_eq!(
+            reports.last(),
+            Some(&Fitting {
+                offered: 700,
+                candidates: 700,
+                taken: small
+            })
+        );
+        assert!(reports
+            .windows(2)
+            .all(|pair| pair[0].offered <= pair[1].offered));
+    }
+}
+
+/// A run with a budget says how far the fitting is, between its scan and its
+/// document; a run without one has no such phase.
+#[test]
+fn the_fitting_is_a_phase_of_the_progress_of_a_run() {
+    use crate::Progress;
+    let (_dir, root) = project();
+    let phases = |budget: Option<u64>| {
+        let mut seen: Vec<String> = Vec::new();
+        let run = concat(&root).on_progress(|progress| {
+            seen.push(match progress {
+                Progress::Scanning(_) => "scan".to_string(),
+                Progress::Fitting {
+                    offered,
+                    candidates,
+                    taken,
+                } => format!("fit {offered}/{candidates}, {taken} taken"),
+                Progress::Appended { .. } | Progress::PassedOver { .. } => "file".to_string(),
+            });
+        });
+        let report = match budget {
+            Some(budget) => run.token_budget(budget).run().unwrap().report,
+            None => run.run().unwrap().report,
+        };
+        drop(report);
+        seen.dedup();
+        seen
+    };
+    let whole = tokens(&concat(&root).run().unwrap().document);
+    let with_a_budget = phases(Some(whole - 1));
+    let fitting: Vec<&String> = with_a_budget
+        .iter()
+        .filter(|phase| phase.starts_with("fit"))
+        .collect();
+    assert_eq!(fitting.last().unwrap().as_str(), "fit 14/14, 13 taken");
+    let last_fit = with_a_budget
+        .iter()
+        .rposition(|phase| phase.starts_with("fit"));
+    let first_file = with_a_budget.iter().position(|phase| phase == "file");
+    assert!(last_fit < first_file, "{with_a_budget:?}");
+    assert!(!phases(None).iter().any(|phase| phase.starts_with("fit")));
+}
+
+/// The size of a document with a budget is known before it is generated: one
+/// beyond the limit of its size is refused before a byte of it is written.
+#[test]
+fn a_document_with_a_budget_beyond_its_size_limit_is_refused_before_it_is_written() {
+    let (_dir, root) = project();
+    let whole = concat(&root).run().unwrap();
+    let run = || {
+        concat(&root)
+            .token_budget(tokens(&whole.document))
+            .max_output_size(whole.document.len() as u64 - 1)
+    };
+    // A plan says what would be; its run fails, and has written nothing.
+    let plan = run().plan().unwrap();
+    assert_eq!(plan.estimated_size(), whole.document.len() as u64);
+    let mut written = Vec::new();
+    assert_eq!(
+        plan.write_to(&mut written).unwrap_err(),
+        CoreError::OutputTooLarge {
+            limit: whole.document.len() as u64 - 1
+        }
+    );
+    assert_eq!(written, b"");
+    // Without a budget the same run has written the beginning of its document.
+    let mut written = Vec::new();
+    let unbudgeted = concat(&root).max_output_size(whole.document.len() as u64 - 1);
+    assert!(unbudgeted.write_to(&mut written).is_err());
+    assert!(!written.is_empty());
+    // With room for it, it is written.
+    let mut written = Vec::new();
+    let roomy = concat(&root)
+        .token_budget(tokens(&whole.document))
+        .max_output_size(whole.document.len() as u64);
+    roomy.write_to(&mut written).unwrap();
+    assert_eq!(written, whole.document.as_bytes());
 }
 
 // ---------------------------------------------------------------------------
@@ -763,12 +1075,30 @@ fn a_text_file_whose_size_tells_that_it_does_not_fit_is_not_opened() {
     for &format in Format::ALL {
         let layout = bare(&root, format);
         // Listed as text by the scan: the size says that it does not fit.
-        let fitted = fit(&layout, budget, &files, &[true, true], &[0, 1], &never).unwrap();
+        let fitted = fit(
+            &layout,
+            budget,
+            &files,
+            &[true, true],
+            &[0, 1],
+            &never,
+            |_| {},
+        )
+        .unwrap();
         assert_eq!((fitted.taken, fitted.over_budget), (vec![1], vec![0]));
         assert_eq!(fitted.unread, 1, "{format}");
         // Not known to be text: it is opened, to see what the document holds for
         // it.
-        let fitted = fit(&layout, budget, &files, &[false, true], &[0, 1], &never).unwrap();
+        let fitted = fit(
+            &layout,
+            budget,
+            &files,
+            &[false, true],
+            &[0, 1],
+            &never,
+            |_| {},
+        )
+        .unwrap();
         assert_eq!(fitted.unread, 0, "{format}");
         if cannot_be_opened {
             assert_eq!(fitted.taken, [0, 1], "{format}");
@@ -809,10 +1139,10 @@ fn large_files_are_not_read_for_a_small_budget_and_the_result_is_the_same() {
     for &format in Format::ALL {
         let layout = bare(&root, format);
         let all_text = vec![true; files.len()];
-        let fitted = fit(&layout, budget, &files, &all_text, &order, &never).unwrap();
+        let fitted = fit(&layout, budget, &files, &all_text, &order, &never, |_| {}).unwrap();
         assert_eq!(fitted.unread, 40, "{format}");
         // Read one by one, the same files are taken, and the count is the same.
-        let read = fit(&layout, budget, &files, &[], &order, &never).unwrap();
+        let read = fit(&layout, budget, &files, &[], &order, &never, |_| {}).unwrap();
         assert_eq!(read.unread, 0, "{format}");
         assert_eq!(fitted.taken, read.taken, "{format}");
         assert_eq!(fitted.over_budget, read.over_budget, "{format}");
@@ -824,6 +1154,7 @@ fn large_files_are_not_read_for_a_small_budget_and_the_result_is_the_same() {
         format: Format::Markdown,
         tree: Some(TreeScope::Selection),
         header: true,
+        binary_markers: false,
     };
     let small = shape
         .of(concat(&root))

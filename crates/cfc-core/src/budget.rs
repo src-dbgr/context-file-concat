@@ -14,13 +14,18 @@
 //!
 //! 1. A file that was named itself ([`Concat::only_files`](crate::Concat::only_files))
 //!    comes before every file that was not.
-//! 2. A file that is written by a tool rather than by a person comes after every
+//! 2. What introduces a project comes next ([`introduces_a_project`]): its
+//!    README and its manifests (`Cargo.toml`, `package.json`, `pyproject.toml`
+//!    and the like), on the level nearest to the root that has such a file, and
+//!    on that level alone. The manifests of the packages further down are files
+//!    like any others: a repository of many packages has hundreds of them.
+//! 3. A file that is written by a tool rather than by a person comes after every
 //!    other file ([`comes_last`]): lock files, minified and generated code,
 //!    snapshots, bulk data, logs, and what lies in a directory of dependencies or
-//!    of build output.
-//! 3. A file nearer to the root comes before one further down.
-//! 4. A smaller file comes before a larger one.
-//! 5. What is still equal is ordered by path.
+//!    of generated code.
+//! 4. A file nearer to the root comes before one further down.
+//! 5. A smaller file comes before a larger one.
+//! 6. What is still equal is ordered by path.
 //!
 //! # Which files fit
 //!
@@ -81,12 +86,30 @@ use crate::format::{Format, Renderer, Summary};
 use crate::read_ahead::{read_ahead, Probed, Source};
 use crate::token_counter::{fewest_tokens_of, TextCounter};
 use crate::tree_generator::{items_of_selection, shown_name, TreeGenerator};
-use crate::{CancellationToken, CoreError};
+use crate::{CancellationToken, CoreError, SkipReason};
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// The least time between two reports of the progress of a fitting
+/// ([`Fitting`]): that of the reports of a scan.
+const PROGRESS_THROTTLE: Duration = crate::scanner::PROGRESS_UPDATE_THROTTLE;
+
+/// How far the fitting of a selection is: what [`fit`] reports from time to time,
+/// and when it has offered the last file a place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Fitting {
+    /// How many files have been offered a place.
+    pub offered: usize,
+    /// How many files there are to offer one.
+    pub candidates: usize,
+    /// How many of the files that were offered a place have been taken.
+    pub taken: usize,
+}
 
 /// The names of files that come last ([`comes_last`]), in lower case: lock files
 /// that do not end in `.lock`.
@@ -99,14 +122,39 @@ const NAMES_THAT_COME_LAST: [&str; 5] = [
 ];
 
 /// What the name of a file that comes last ends with ([`comes_last`]), in lower
-/// case: lock files, minified code and source maps, snapshots of tests, bulk data
-/// and logs.
-const ENDINGS_THAT_COME_LAST: [&str; 10] = [
-    ".lock", ".min.js", ".min.css", ".map", ".snap", ".csv", ".tsv", ".jsonl", ".ndjson", ".log",
+/// case: lock files, minified and bundled code and its source maps, code that a
+/// generator writes beside its source, snapshots of tests, bulk data and logs.
+///
+/// A source map is told by what it is the map of (`.js.map`): `.map` alone is
+/// also the ending of files people write.
+const ENDINGS_THAT_COME_LAST: [&str; 18] = [
+    ".lock",
+    ".min.js",
+    ".min.mjs",
+    ".min.css",
+    ".bundle.js",
+    ".js.map",
+    ".mjs.map",
+    ".css.map",
+    ".pb.go",
+    "_pb2.py",
+    ".g.dart",
+    ".designer.cs",
+    ".snap",
+    ".csv",
+    ".tsv",
+    ".jsonl",
+    ".ndjson",
+    ".log",
 ];
 
 /// The names of directories whose files come last ([`comes_last`]), in lower case:
-/// dependencies that are kept with a project, build output and generated code.
+/// dependencies that are kept with a project, and bundled or generated code.
+///
+/// `build`, `out` and `target` are not among them: each is also the name of a
+/// directory of sources (the build scripts of a project, a package named `out`),
+/// and where it holds the output of a build it is ignored as a rule, so that its
+/// files are no candidates at all.
 const DIRECTORIES_THAT_COME_LAST: [&str; 7] = [
     "vendor",
     "third_party",
@@ -136,6 +184,43 @@ pub(crate) fn comes_last(relative: &Path) -> bool {
         || names.any(|directory| DIRECTORIES_THAT_COME_LAST.contains(&directory.as_str()))
 }
 
+/// The names of the manifests of a project ([`introduces_a_project`]), in lower
+/// case: what says which project this is, what it is made with and what it needs.
+const MANIFESTS: [&str; 11] = [
+    "cargo.toml",
+    "package.json",
+    "pyproject.toml",
+    "go.mod",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "gemfile",
+    "composer.json",
+    "deno.json",
+    "mix.exs",
+];
+
+/// What the name of a manifest ends with where its name is that of its project
+/// ([`introduces_a_project`]), in lower case.
+const ENDINGS_OF_MANIFESTS: [&str; 1] = [".csproj"];
+
+/// `true` if the file at `relative`, a path from the root of its project, is one
+/// that introduces a project, by its name in any ASCII case: a README (`README`,
+/// with any ending: `README.md`, `readme.de.txt`) or a manifest ([`MANIFESTS`],
+/// [`ENDINGS_OF_MANIFESTS`]). Whether it is one of *the* project is a matter of
+/// where it lies ([`order`]).
+pub(crate) fn introduces_a_project(relative: &Path) -> bool {
+    let Some(file_name) = relative.file_name() else {
+        return false;
+    };
+    let file_name = file_name.to_string_lossy().to_ascii_lowercase();
+    file_name.split('.').next() == Some("readme")
+        || MANIFESTS.contains(&file_name.as_str())
+        || ENDINGS_OF_MANIFESTS
+            .iter()
+            .any(|ending| file_name.ends_with(ending))
+}
+
 /// The order in which the `files` of a selection (paths of the project at `root`,
 /// with their `sizes` as far as they are known) are offered a place in a document
 /// with a budget: the indices of `files`, by the rules of the module. `named` tells
@@ -146,17 +231,44 @@ pub(crate) fn order(
     sizes: &[Option<u64>],
     named: impl Fn(&Path) -> bool,
 ) -> Vec<usize> {
+    /// Where a file stands among the files that were not named.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Place {
+        IntroducesTheProject,
+        Ordinary,
+        Last,
+    }
+    let relative = |index: usize| {
+        let path = &files[index];
+        path.strip_prefix(root).unwrap_or(path)
+    };
+    let depth = |index: usize| relative(index).components().count();
+    let last: Vec<bool> = (0..files.len())
+        .map(|index| comes_last(relative(index)))
+        .collect();
+    // The level of the project itself: the one nearest to the root that has a
+    // file to introduce it.
+    let introducing = |index: usize| !last[index] && introduces_a_project(relative(index));
+    let level_of_the_project = (0..files.len())
+        .filter(|&index| introducing(index))
+        .map(depth)
+        .min();
+
     let mut order: Vec<usize> = (0..files.len()).collect();
     order.sort_by_cached_key(|&index| {
-        let path = &files[index];
-        let relative = path.strip_prefix(root).unwrap_or(path);
+        let depth = depth(index);
+        let place = match (last[index], introducing(index)) {
+            (true, _) => Place::Last,
+            (false, true) if Some(depth) == level_of_the_project => Place::IntroducesTheProject,
+            (false, _) => Place::Ordinary,
+        };
         (
-            !named(path),
-            comes_last(relative),
-            relative.components().count(),
+            !named(&files[index]),
+            place,
+            depth,
             // A size that is not known is that of a file that is not there.
             sizes.get(index).copied().flatten().unwrap_or(u64::MAX),
-            path,
+            &files[index],
         )
     });
     order
@@ -209,6 +321,9 @@ pub(crate) struct Fitted {
     /// How many of the files that did not fit were not read.
     #[cfg(test)]
     pub unread: usize,
+    /// How often a tree of the selection was drawn and counted.
+    #[cfg(test)]
+    pub tree_counts: usize,
 }
 
 /// A part of a document, as far as a budget needs to know it.
@@ -291,15 +406,27 @@ struct CountedEntries<'a> {
 }
 
 impl CountedEntries<'_> {
-    /// What the block of entry `index` takes at least: its tokens for a file
-    /// without content.
+    /// What the block of entry `index` takes at least, whatever the file turns
+    /// out to be: the fewest tokens of its block for a file without content and
+    /// of its blocks with a marker in the place of the content, each with the
+    /// least a marker can say (a format may write a marker shorter than an empty
+    /// block: XML says it in an attribute of an empty element).
     fn floor(&self, index: usize) -> Result<u64, CoreError> {
-        let empty = self
-            .renderer
-            .file(&self.display_paths[index], "", None)
-            .pieces()
-            .collect::<String>();
-        tokens_of(&empty, self.cancel)
+        let display_path = &self.display_paths[index];
+        let bodies = [
+            Body::text(String::new()),
+            Body::skipped(SkipReason::Binary),
+            Body::skipped(SkipReason::TooLarge { size: 0 }),
+            Body::skipped(SkipReason::Unreadable {
+                message: String::new(),
+            }),
+        ];
+        let mut floor = u64::MAX;
+        for body in &bodies {
+            let block = block(self.renderer, display_path, body);
+            floor = floor.min(tokens_of(&block, self.cancel)?);
+        }
+        Ok(floor)
     }
 
     fn counted(&self, index: usize, body: Option<Body>) -> Counted {
@@ -362,6 +489,8 @@ struct Tree<'a> {
     counted: usize,
     /// An upper bound for what the files after them add to it.
     bound: u64,
+    /// How often a tree of the selection was drawn and counted.
+    counts: Cell<usize>,
 }
 
 impl<'a> Tree<'a> {
@@ -380,6 +509,7 @@ impl<'a> Tree<'a> {
             exact: Piece::EMPTY,
             counted: 0,
             bound: 0,
+            counts: Cell::new(0),
         };
         tree.exact = match layout.tree {
             TreeOf::Nothing => Piece::EMPTY,
@@ -410,6 +540,7 @@ impl<'a> Tree<'a> {
             .collect();
         let items = items_of_selection(self.layout.root, &files);
         let text = TreeGenerator::generate_tree(&items, self.layout.root, ignore_patterns);
+        self.counts.set(self.counts.get() + 1);
         self.part(&text)
     }
 
@@ -422,11 +553,13 @@ impl<'a> Tree<'a> {
             .take_while(|directory| !self.directories.contains(*directory))
     }
 
-    /// An upper bound for what `path` adds to the tree: its line and the line of
+    /// What `path` is taken to add to the tree at most: its line and the line of
     /// every directory that leads to it alone, each counted by itself as a line
     /// of the tree at its depth, and a token more per level and two per line for
     /// what the lines around it change (the connectors of the neighbours). Zero
-    /// for a tree that does not show the selection.
+    /// for a tree that does not show the selection. A heuristic as well, and
+    /// generous: a file that is taken on it and does not fit is taken out again
+    /// when the document is counted in the end.
     fn bound_for(&self, path: &Path) -> Result<u64, CoreError> {
         if !matches!(self.layout.tree, TreeOf::Selection { .. }) {
             return Ok(0);
@@ -452,8 +585,16 @@ impl<'a> Tree<'a> {
         Ok(bound)
     }
 
-    /// No less than the tree of the files taken so far takes. (A tree does not
-    /// take less for showing more.)
+    /// What the tree of the files taken so far is taken to take at least: what it
+    /// took when it was last counted.
+    ///
+    /// A heuristic, not a bound that is proven: it rests on a tree not taking
+    /// fewer tokens for showing more files, which holds for every tree that was
+    /// looked at and which the encoding does not promise (a line that is added
+    /// changes the connectors of its neighbours). It is used for one thing, the
+    /// short cut that passes a file over without counting the tree with it. The
+    /// budget does not rest on it: what a document takes is counted in the end,
+    /// with the tree as it is.
     fn at_least(&self) -> u64 {
         self.exact.tokens
     }
@@ -519,7 +660,8 @@ struct Taken {
 /// Fails with [`CoreError::TokenBudgetTooSmall`] if the document does not fit
 /// without any file, and with [`CoreError::Cancelled`] if `cancel` is cancelled.
 /// Like the generation it reads the files on threads of its own, and returns when
-/// they have ended.
+/// they have ended. `progress` is told how far it is ([`Fitting`]), on the calling
+/// thread: from time to time, and when the last file has been offered a place.
 pub(crate) fn fit(
     layout: &Layout<'_>,
     budget: u64,
@@ -527,6 +669,7 @@ pub(crate) fn fit(
     known_text: &[bool],
     order: &[usize],
     cancel: &CancellationToken,
+    mut progress: impl FnMut(Fitting),
 ) -> Result<Fitted, CoreError> {
     let renderer = layout.format.renderer();
     let opening = |total_files: usize| {
@@ -586,10 +729,20 @@ pub(crate) fn fit(
     let mut blocks = 0u64;
     #[cfg(test)]
     let mut unread = 0;
+    let mut last_report = Instant::now();
     read_ahead(&source, read_ahead_limits(), |entries| {
         for (position, &index) in order.iter().enumerate() {
             if cancel.is_cancelled() {
                 return Err(CoreError::Cancelled);
+            }
+            // What became of the files before this one.
+            if last_report.elapsed() > PROGRESS_THROTTLE {
+                last_report = Instant::now();
+                progress(Fitting {
+                    offered: position,
+                    candidates: order.len(),
+                    taken: taken.len(),
+                });
             }
             let (body, block) = match entries.next()? {
                 Some(Counted::Cancelled) => return Err(CoreError::Cancelled),
@@ -622,13 +775,34 @@ pub(crate) fn fit(
             if with_it + tree.at_most() + bound <= budget {
                 tree.take(path, bound);
             } else {
-                // The bound does not say: the tree with the file is counted.
-                let exact = tree.of(Some(path))?;
-                if with_it + exact.tokens > budget {
+                // The bound does not say. What is left is not known exactly either,
+                // as long as the tree of the files that were taken is not counted:
+                // it is counted now, once for all the files that are offered a
+                // place before the next one is taken. Most of those that do not
+                // fit do not fit into what is left then, and need no tree of
+                // their own (in a large selection each of these is as much work
+                // as the selection is large).
+                let counted = tree.settle()?;
+                let spent = Piece::of(&opening(taken.len()), cancel)?.tokens
+                    + counted.tokens
+                    + fixed
+                    + blocks;
+                left.fetch_min(budget.saturating_sub(spent), Ordering::SeqCst);
+                if block.tokens > left.load(Ordering::SeqCst) {
                     over_budget.push(index);
                     continue;
                 }
-                tree.take_counted(path, exact);
+                if with_it + tree.at_most() + bound <= budget {
+                    tree.take(path, bound);
+                } else {
+                    // Still open: the tree with the file is counted.
+                    let exact = tree.of(Some(path))?;
+                    if with_it + exact.tokens > budget {
+                        over_budget.push(index);
+                        continue;
+                    }
+                    tree.take_counted(path, exact);
+                }
             }
             blocks += block.tokens;
             taken.push(Taken { index, body, block });
@@ -640,6 +814,13 @@ pub(crate) fn fit(
         }
         Ok(())
     })?;
+    if !order.is_empty() {
+        progress(Fitting {
+            offered: order.len(),
+            candidates: order.len(),
+            taken: taken.len(),
+        });
+    }
 
     // The document as it is, counted: the tree of what was taken, and the opening
     // with the number of files. A file that was taken on a bound that did not hold
@@ -721,6 +902,8 @@ pub(crate) fn fit(
         bytes,
         #[cfg(test)]
         unread,
+        #[cfg(test)]
+        tree_counts: tree.counts.get(),
     })
 }
 

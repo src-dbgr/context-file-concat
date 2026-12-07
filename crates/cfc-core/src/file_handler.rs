@@ -166,14 +166,14 @@ pub(crate) struct Body {
 }
 
 impl Body {
-    fn text(text: String) -> Self {
+    pub(crate) fn text(text: String) -> Self {
         Self {
             text,
             skipped: None,
         }
     }
 
-    fn skipped(reason: SkipReason) -> Self {
+    pub(crate) fn skipped(reason: SkipReason) -> Self {
         Self {
             text: reason.marker(),
             skipped: Some(reason),
