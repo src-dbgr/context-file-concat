@@ -4,9 +4,36 @@
 
 # Context File Concatenator (CFC)
 
-CFC (Context File Concatenator) is a desktop application designed to intelligently select, filter, and combine project files into a single text file. This output is optimized for use with Large Language Models (LLMs), providing them with the necessary context to understand and analyze a codebase.
+<div align="center">
 
-## Key Features
+[![Release](https://img.shields.io/github/v/release/src-dbgr/context-file-concat?label=release)](https://github.com/src-dbgr/context-file-concat/releases/latest)
+[![JetBrains Marketplace](https://img.shields.io/jetbrains/plugin/v/37120-cfc-llm-context?label=JetBrains%20Marketplace)](https://plugins.jetbrains.com/plugin/37120-cfc-llm-context)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
+
+</div>
+
+CFC turns the files of a project into **one document for a language model**: a header, the directory tree and the files you select, as plain text, Markdown or XML, with its token count. It reads a project the way git sees it, never puts `.git` into a document, leaves binary files out, and is fast on large repositories.
+
+## Four ways to use it
+
+All four are the same core, so the same selection gives the same document everywhere.
+
+| | For | Get it |
+| --- | --- | --- |
+| **Desktop app** | Picking files in a tree, filtering, previewing the document | [Installation](#installation) |
+| **`cfc`, command line** | Shells, scripts and CI; tools that read JSON | [Command line](#command-line) |
+| **`cfc-mcp`, MCP server** | AI agents (Claude Code, Claude Desktop, Cursor, …) that put files into their context | [MCP server](#mcp-server-for-ai-agents) |
+| **CFC LLM Context, JetBrains plugin** | Copying a selection from the Project view of IntelliJ IDEA, PyCharm and every other JetBrains IDE | [JetBrains Marketplace](https://plugins.jetbrains.com/plugin/37120-cfc-llm-context) |
+
+## What the core does, everywhere
+
+- **Fast**: scanning, reading and token counting run in parallel and stream the document. The Linux kernel (97k files, 1.7 GB) with its token count takes about 4.5 s; code2prompt needs 57 s for the same (M3 Max).
+- **The way git sees it**: `.gitignore` and `.ignore` files apply, also those above the folder up to the root of its repository, together with `.git/info/exclude` and the global gitignore.
+- **Nothing that does not belong in a prompt**: `.git` and other version control metadata are never part of a document; binary and oversized files are left out and reported.
+- **Formats**: plain text, Markdown (fenced code blocks) or XML (CDATA), with or without the directory tree, and the token count in `cl100k_base`.
+- **Selections**: whole folders, single files, or a list of files and folders; filters by extension, name, content and glob patterns.
+
+## The desktop app
 
 - **High-Performance Scanning**: Engineered for speed, CFC handles large repositories with ease.
   - **Proactive Scanning**: An initial, shallow scan provides immediate UI feedback, while a full scan continues indexing in the background and fills the tree as it goes.
@@ -213,6 +240,8 @@ The design emphasizes key principles like **Separation of Concerns**, **Unidirec
 </picture>
 
 The UI never asks the host a question and waits for the answer: it sends a command, and the host replies with a complete snapshot of its state, which the UI renders. Commands update the app state directly or start a background task that calls the core and writes its results back. Solid arrows are commands, calls and data, the dashed arrow is the snapshot on its way to the UI.
+
+Everything that decides which files are taken and what a document looks like lives in one Rust library, [`cfc-core`](./crates/cfc-core/README.md): the app, `cfc`, `cfc-mcp` and, through `cfc`, the JetBrains plugin are thin front ends over it. The library is part of this workspace and is not published on crates.io yet.
 
 For a deep dive into the system's structure, data flows, IPC contracts, and development patterns, please see our comprehensive **[Developer Documentation](./docs/README.md)**.
 
