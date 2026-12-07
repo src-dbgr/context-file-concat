@@ -57,13 +57,15 @@ impl Renderer for Plain {
             .with(TREE_SECTION_END)
     }
 
-    /// One line per file: what became of it, and its path.
+    /// One line per file: what became of it, and its path, which is on that line
+    /// whatever it holds ([`on_one_line`]).
     fn changes<'a>(&self, changes: &'a [ChangeLine]) -> Part<'a> {
         let mut list = String::new();
         for change in changes {
-            list += &format!("{:<9} {}", change.kind.name(), change.display_path);
+            let path = on_one_line(&change.display_path);
+            list += &format!("{:<9} {path}", change.kind.name());
             if let Some(from) = &change.renamed_from {
-                list += &format!(" (from {from})");
+                list += &format!(" (from {})", on_one_line(from));
             }
             list.push('\n');
         }
@@ -200,6 +202,18 @@ mod tests {
              renamed   project/new.txt (from project/old.txt)\n\
              untracked project/sp ace.txt\n\
              deleted   project/gone.txt\n\
+             =====================\n\n"
+        );
+        // A change is one line, whatever the names hold.
+        let odd = [line(
+            ChangeKind::Renamed,
+            "project/new\nline.txt",
+            Some("project/old\r\u{1b}[2J.txt"),
+        )];
+        assert_eq!(
+            Plain.changes(&odd).text(),
+            "# CHANGES\n=====================\n\
+             renamed   project/new\\nline.txt (from project/old\\r\\u{1b}[2J.txt)\n\
              =====================\n\n"
         );
         assert_eq!(

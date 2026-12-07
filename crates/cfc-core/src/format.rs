@@ -76,7 +76,9 @@ use std::str::FromStr;
 ///
 /// The diff is content like that of a file and is escaped by the same rules: a
 /// fence longer than every run of backticks in it, a CDATA section that is split
-/// where the diff holds `]]>`. `Plain` escapes nothing. A file that was deleted has
+/// where the diff holds `]]>`. `Plain` writes the diff as it is, and a path in its list on one line whatever
+/// the path holds ([`on_one_line`](crate::on_one_line)), as the line that stands
+/// for a part the diff leaves out is in every format. A file that was deleted has
 /// an entry in the list (and its part of the diff) and no block.
 ///
 /// # The tree

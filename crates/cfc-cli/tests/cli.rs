@@ -8,6 +8,7 @@
 
 use cfc_core::token_counter::count_tokens;
 use cfc_core::{CancellationToken, Concat, Format, Header, TreeScope};
+use cfc_test_support::repository::{at_home, at_no_home};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
@@ -103,7 +104,7 @@ where
 {
     // What `cfc` reads of a home directory, and what the git it asks reads there,
     // is the same on every machine: nothing.
-    let mut child = cfc_test_support::repository::at_no_home(env!("CARGO_BIN_EXE_cfc"))
+    let mut child = at_no_home(env!("CARGO_BIN_EXE_cfc"))
         .args(arguments)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -398,27 +399,6 @@ fn a_repository_is_scanned_the_way_git_sees_it() {
         .succeeded()
         .json();
     assert_eq!(embedded(&backend, &named), [".env"]);
-}
-
-/// A command that runs in a home directory of the test, for `cfc` and for git
-/// alike: the global gitignore and the configuration of git are those of `home`,
-/// and nothing of the machine or of the process that runs the tests has a say.
-fn at_home(home: &Path, program: &str) -> Command {
-    let mut command = Command::new(program);
-    command
-        .env("HOME", home)
-        .env("USERPROFILE", home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_CONFIG_GLOBAL")
-        .env_remove("GIT_CONFIG_SYSTEM")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_INDEX_FILE");
-    command
 }
 
 /// What git prints when it runs at `home` in `directory`; `None` without git.
