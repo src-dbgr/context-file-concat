@@ -398,6 +398,116 @@ fn a_repository_is_scanned_the_way_git_sees_it() {
     assert_eq!(embedded(&backend, &named), [".env"]);
 }
 
+/// The global gitignore of the user is the last ignore file to decide, for git
+/// and for a run: a pattern of the repository takes back (`!`) what it hides,
+/// also where the pattern is in a file above `ROOT`. Where there is a git to
+/// run, the files of a run are those git lists there.
+///
+/// The global file is that of a home directory of the test, for `cfc` and for
+/// git alike: nothing of the machine has a say.
+#[test]
+fn a_pattern_above_the_root_takes_back_what_the_global_gitignore_hides() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let repo = dir.path().join("repo");
+    let backend = repo.join("backend");
+    fs::create_dir_all(home.join(".config/git")).unwrap();
+    fs::create_dir_all(backend.join("src")).unwrap();
+    fs::create_dir_all(backend.join("only-global")).unwrap();
+    fs::write(home.join(".config/git/ignore"), "*.secret\nonly-global/\n").unwrap();
+    fs::write(repo.join(".gitignore"), "!kept.secret\n").unwrap();
+    for file in [
+        "app.rs",
+        "kept.secret",
+        "other.secret",
+        "src/kept.secret",
+        "src/other.secret",
+        "only-global/notes.txt",
+    ] {
+        fs::write(backend.join(file), "content\n").unwrap();
+    }
+    let at_home = |program: &str| {
+        let mut command = Command::new(program);
+        command
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_INDEX_FILE");
+        command
+    };
+    let git = |directory: &Path, arguments: &[&str]| {
+        let output = at_home("git")
+            .current_dir(directory)
+            .args(arguments)
+            .output()
+            .ok()?;
+        assert!(
+            output.status.success(),
+            "git {arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Some(String::from_utf8(output.stdout).unwrap())
+    };
+    // A repository git has made, or, without git, what makes a directory one.
+    let has_git = git(&repo, &["init", "--quiet"]).is_some();
+    if !has_git {
+        fs::create_dir_all(repo.join(".git")).unwrap();
+    }
+    let planned = |root: &Path| {
+        let output = at_home(env!("CARGO_BIN_EXE_cfc"))
+            .arg("plan")
+            .arg(root)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        files_where(root, &result, |file| file["in_document"] == true)
+    };
+
+    let of_the_directory = planned(&backend);
+    assert_eq!(
+        of_the_directory,
+        ["app.rs", "kept.secret", "src/kept.secret"]
+    );
+    // The repository lists the same below the directory, and a directory below
+    // it its part.
+    assert_eq!(
+        planned(&repo),
+        [
+            ".gitignore",
+            "backend/app.rs",
+            "backend/kept.secret",
+            "backend/src/kept.secret"
+        ]
+    );
+    assert_eq!(planned(&backend.join("src")), ["kept.secret"]);
+
+    if !has_git {
+        eprintln!("no git: the comparison with it is left out");
+        return;
+    }
+    for (directory, of_the_run) in [
+        (&backend, of_the_directory),
+        (&backend.join("src"), vec!["kept.secret".to_string()]),
+    ] {
+        let listed = git(
+            directory,
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+        )
+        .unwrap();
+        let mut as_git_sees_it: Vec<&str> =
+            listed.split('\0').filter(|name| !name.is_empty()).collect();
+        as_git_sees_it.sort_unstable();
+        assert_eq!(of_the_run, as_git_sees_it);
+    }
+}
+
 /// A directory below a repository whose ignore file hides everything gives an
 /// empty document, as git has it, and the run says which file did that: on
 /// standard error, in `warnings`, and as an event.

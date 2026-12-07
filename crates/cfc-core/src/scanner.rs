@@ -1149,7 +1149,10 @@ impl DirectoryScanner {
             // at the repository ([`IgnoreFiles`]).
             .parents(false)
             .ignore(read_by_the_walk)
-            .git_global(read_by_the_walk)
+            // The global gitignore decides last. Where there are rules above the
+            // project, they are asked before it, so the one who has them reads
+            // it ([`IgnoreFiles::above_the_walk`]): once, either way.
+            .git_global(read_by_the_walk && ignore_files.is_none())
             .git_ignore(read_by_the_walk)
             .git_exclude(read_by_the_walk)
             .require_git(false) // CRITICAL: Don't require a .git repo to exist.

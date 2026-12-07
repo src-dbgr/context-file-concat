@@ -126,10 +126,61 @@ pub(crate) fn has_repository(directory: &Path) -> bool {
     directory.join(GIT).symlink_metadata().is_ok()
 }
 
-/// Where the repository at `repository` keeps the ignore rules that are not part
-/// of the project (`.git/info/exclude`), if its `.git` is a directory.
-pub(crate) fn exclude_file(repository: &Path) -> PathBuf {
-    repository.join(GIT).join("info").join("exclude")
+/// Where the repository at `repository` (the root of a working tree) keeps the
+/// ignore rules that are not part of the project: `info/exclude` of its common
+/// directory, as git finds it. `None` if the `.git` entry names no repository.
+/// Whether the file is there is for the caller to ask.
+///
+/// - `.git` is a directory (or a link to one): `.git/info/exclude`.
+/// - `.git` is a file (a linked worktree, a submodule): its content is
+///   `gitdir: <path>`, the directory git keeps for this working tree, relative to
+///   the working tree if it is not absolute. A linked worktree shares the rules of
+///   its repository: its directory has a file `commondir` that names the common
+///   directory (relative to the directory it lies in), which is where
+///   `info/exclude` is read from. A submodule has no such file, and its own
+///   `info/exclude`. The directory is named as the file system resolves it.
+///
+/// What the environment says about a repository (`GIT_DIR`, `GIT_COMMON_DIR`) is
+/// not asked: it names one repository, and a scan may meet several.
+pub(crate) fn exclude_file(repository: &Path) -> Option<PathBuf> {
+    common_dir(repository).map(|common| common.join("info").join("exclude"))
+}
+
+/// The largest `.git` file that is read: git reads none above a megabyte either.
+const GIT_FILE_LIMIT: u64 = 1 << 20;
+
+/// What a `.git` file begins with before it names the directory.
+const GIT_FILE_PREFIX: &str = "gitdir: ";
+
+/// The directory the repository of the working tree at `repository` keeps what
+/// its working trees share (see [`exclude_file`]). Each file is read once.
+fn common_dir(repository: &Path) -> Option<PathBuf> {
+    let dot_git = repository.join(GIT);
+    let metadata = dot_git.metadata().ok()?;
+    if metadata.is_dir() {
+        return Some(dot_git);
+    }
+    if !metadata.is_file() || metadata.len() > GIT_FILE_LIMIT {
+        return None;
+    }
+    let content = std::fs::read_to_string(&dot_git).ok()?;
+    let named = without_line_end(content.strip_prefix(GIT_FILE_PREFIX)?);
+    if named.is_empty() {
+        return None;
+    }
+    // An absolute path replaces what it is joined to.
+    let git_dir = repository.join(named);
+    let common = match std::fs::read_to_string(git_dir.join("commondir")) {
+        Ok(common) => git_dir.join(without_line_end(&common)),
+        Err(_) => git_dir,
+    };
+    Some(common.canonicalize().unwrap_or(common))
+}
+
+/// `line` without the line ends at its end, which is all git takes off the path
+/// in a `.git` file and in `commondir`.
+fn without_line_end(line: &str) -> &str {
+    line.trim_end_matches(['\n', '\r'])
 }
 
 #[cfg(test)]
@@ -177,6 +228,64 @@ mod tests {
             }
             assert!(!lies_in_vcs_metadata(&project.join("to-src")));
             assert!(!lies_in_vcs_metadata(&project.join("to-src/missing")));
+        }
+    }
+
+    /// The exclude file of a repository is where git reads it: in `.git`, in the
+    /// common directory of a linked worktree, in the directory of a submodule.
+    #[test]
+    fn the_exclude_file_is_that_of_the_common_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let write = |file: PathBuf, content: &str| {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, content).unwrap();
+        };
+        let main = base.join("main");
+        std::fs::create_dir_all(main.join(".git/info")).unwrap();
+        assert_eq!(exclude_file(&main), Some(main.join(".git/info/exclude")));
+
+        // A linked worktree: its directory names the common one, relative to
+        // itself or absolute, with whatever line end.
+        let linked = base.join("linked");
+        let its_git_dir = main.join(".git/worktrees/linked");
+        write(
+            linked.join(".git"),
+            &format!("gitdir: {}\n", its_git_dir.display()),
+        );
+        let absolute = format!("{}\r\n", main.join(".git").display());
+        for commondir in ["../..\n", "../..", absolute.as_str()] {
+            write(its_git_dir.join("commondir"), commondir);
+            assert_eq!(
+                exclude_file(&linked),
+                Some(main.join(".git").join("info").join("exclude")),
+                "{commondir:?}"
+            );
+        }
+
+        // A submodule: a relative path, no common directory.
+        let submodule = main.join("vendor").join("module");
+        std::fs::create_dir_all(main.join(".git/modules/module")).unwrap();
+        write(
+            submodule.join(".git"),
+            "gitdir: ../../.git/modules/module\n",
+        );
+        assert_eq!(
+            exclude_file(&submodule),
+            Some(
+                main.join(".git/modules/module")
+                    .join("info")
+                    .join("exclude")
+            )
+        );
+
+        // No repository: nothing, a file that says something else, no path.
+        let none = base.join("none");
+        std::fs::create_dir_all(&none).unwrap();
+        assert_eq!(exclude_file(&none), None);
+        for content in ["", "gitdir: ", "gitdir: \n", "gitdir:x", "something else\n"] {
+            write(none.join(".git"), content);
+            assert_eq!(exclude_file(&none), None, "{content:?}");
         }
     }
 
