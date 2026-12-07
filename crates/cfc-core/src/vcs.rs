@@ -143,7 +143,23 @@ pub(crate) fn has_repository(directory: &Path) -> bool {
 /// What the environment says about a repository (`GIT_DIR`, `GIT_COMMON_DIR`) is
 /// not asked: it names one repository, and a scan may meet several.
 pub(crate) fn exclude_file(repository: &Path) -> Option<PathBuf> {
-    common_dir(repository).map(|common| common.join("info").join("exclude"))
+    located_exclude_file(repository).map(|(file, _)| file)
+}
+
+/// What the `.git` entry of a working tree is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GitEntry {
+    /// The directory of the repository (or a link to it).
+    Directory,
+    /// A file that names the directory: a linked worktree, a submodule.
+    File,
+}
+
+/// [`exclude_file`], and what the `.git` entry is that led to it: whoever looks
+/// for the file only in a `.git` directory finds it for the one kind and not for
+/// the other.
+pub(crate) fn located_exclude_file(repository: &Path) -> Option<(PathBuf, GitEntry)> {
+    common_dir(repository).map(|(common, entry)| (common.join("info").join("exclude"), entry))
 }
 
 /// The largest `.git` file that is read: git reads none above a megabyte either.
@@ -157,11 +173,11 @@ const GIT_FILE_PREFIX: &str = "gitdir: ";
 /// its working trees share (see [`exclude_file`]). Each file is read once, and
 /// only a regular file of a size a path can have: a `.git` or a `commondir` that
 /// is something else (a link to a device, which never ends) names nothing.
-fn common_dir(repository: &Path) -> Option<PathBuf> {
+fn common_dir(repository: &Path) -> Option<(PathBuf, GitEntry)> {
     let dot_git = repository.join(GIT);
     let metadata = dot_git.metadata().ok()?;
     if metadata.is_dir() {
-        return Some(dot_git);
+        return Some((dot_git, GitEntry::Directory));
     }
     let content = small_file(&dot_git, &metadata)?;
     let named = without_line_end(content.strip_prefix(GIT_FILE_PREFIX)?);
@@ -179,7 +195,7 @@ fn common_dir(repository: &Path) -> Option<PathBuf> {
         }
         Err(_) => git_dir,
     };
-    Some(common.canonicalize().unwrap_or(common))
+    Some((common.canonicalize().unwrap_or(common), GitEntry::File))
 }
 
 /// The text of the file at `path`, whose `metadata` this is, if it is a regular
@@ -258,6 +274,8 @@ mod tests {
         let main = base.join("main");
         std::fs::create_dir_all(main.join(".git/info")).unwrap();
         assert_eq!(exclude_file(&main), Some(main.join(".git/info/exclude")));
+        let entry = |tree: &Path| located_exclude_file(tree).map(|(_, entry)| entry);
+        assert_eq!(entry(&main), Some(GitEntry::Directory));
 
         // A linked worktree: its directory names the common one, relative to
         // itself or absolute, with whatever line end.
@@ -276,6 +294,8 @@ mod tests {
                 "{commondir:?}"
             );
         }
+
+        assert_eq!(entry(&linked), Some(GitEntry::File));
 
         // A submodule: a relative path, no common directory.
         let submodule = main.join("vendor").join("module");
