@@ -126,7 +126,7 @@ Every argument is optional. An argument a tool does not know is refused (a missp
 | `max_file_size`    | integer (bytes) | 20 MiB       | Leave out files larger than this.                                                                                                                                                   |
 | `format`           | string          | `plain`      | The layout of the document: `plain`, `markdown` or `xml` (see [docs/cli.md](./cli.md#cfc-concat)).                                                                                  |
 | `tree`             | boolean         | `true`       | Begin the document with the directory tree.                                                                                                                                         |
-| `tree_scope`       | string          | `project`; with `changed`: `selection` | What the tree shows: `project` (every entry of the project, whatever is selected: as large as the project) or `selection` (only the files of the document and the directories that lead to them). Ask for `selection` when a call names a few files of a large project. |
+| `tree_scope`       | string          | `project`; with `changed` or `token_budget`: `selection` | What the tree shows: `project` (every entry of the project, whatever is selected: as large as the project) or `selection` (only the files of the document and the directories that lead to them). Ask for `selection` when a call names a few files of a large project. |
 | `tree_ignore`      | array of string | none         | Hide what these patterns match from the tree, and from the tree only.                                                                                                              |
 | `prune_empty_dirs` | boolean         | `false`      | Leave directories without files out of the tree.                                                                                                                                    |
 | `binary_markers`   | boolean         | `false`      | Give binary files a block with a marker instead of leaving them out.                                                                                                                |
@@ -137,10 +137,23 @@ Only `concat`:
 
 | Argument           | Type            | Default          | Meaning                                                                                                             |
 | ------------------ | --------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `count_tokens`     | boolean         | `false`          | Count the tokens of the document (`cl100k_base`) and report them in the summary.                                    |
+| `token_budget`     | integer (tokens) | none            | Make the document of the files that fit into this many tokens (`cl100k_base`), with everything else it holds (tree, changes, diff, header). `plan` and `concat` alike. See [A budget of tokens](#a-budget-of-tokens). |
+| `count_tokens`     | boolean         | `false`          | Count the tokens of the document (`cl100k_base`) and report them in the summary. A call with `token_budget` reports them without it. |
 | `max_output_bytes` | integer (bytes) | the server's limit | Refuse an answer larger than this (see [Limits](#limits)). A call can ask for less than the server allows, not for more. |
 
 The arguments are the options of `cfc` under the names a JSON object gives them; what each of them means in detail is described in [docs/cli.md](./cli.md#cfc-concat).
+
+### A budget of tokens
+
+An agent knows what its context has room for, in tokens. `token_budget` makes that the measure of a call: the document holds as many of the selected files as fit into that many tokens, with everything else it would have had, and never more. It is the `--token-budget` of `cfc`, with the same rules and the same result ([docs/cli.md](./cli.md#a-budget-of-tokens)); in short:
+
+- The selected files are offered a place in a fixed order, and each is taken if the document with it still fits (one that does not fit is passed over, and the next is tried): files named in `files` first; lock files, minified and generated files, snapshots, data and logs last; then files nearer to the root before deeper ones, smaller before larger ones, and by path.
+- A file that did not fit is listed with `in_document: false` and `skipped.reason: "over_budget"`. The result has `token_budget` and `tokens` (the tokens of the document, counted, not estimated), for `concat` and for `plan`.
+- The tree is that of the files in the document unless `tree_scope` says `project`. With `changed`, the list of the changes and the diff are whole and take their part first; the changed files that fit follow.
+- `plan` with a budget reads the files, as it must to know which fit: it answers exactly what `concat` would, without the document.
+- If not even the document without a file fits, the call fails with `token_budget_too_small`; `error.tokens_needed` says what that part takes, and the hint what makes it smaller.
+
+The budget is about the document. The output limit of the server ([Limits](#limits)) is about the answer, in bytes, and still holds: the list of the files of a large project counts against it whatever the budget.
 
 ### `count_tokens`
 
