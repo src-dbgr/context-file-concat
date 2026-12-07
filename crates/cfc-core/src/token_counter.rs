@@ -67,6 +67,27 @@ pub fn count_tokens(text: &str, cancel: &CancellationToken) -> Option<usize> {
     )
 }
 
+/// Counts one text after the other on the thread it is on, with one working memory
+/// for all of them: for many short texts (the blocks of the files of a document
+/// that has to fit a budget), where [`count_tokens`] would set up a counter per
+/// text. The count of a text is the one [`count_tokens`] returns for it.
+pub(crate) struct TextCounter(cl100k::Counter);
+
+impl TextCounter {
+    pub(crate) fn new() -> Self {
+        Self(cl100k::Counter::new())
+    }
+
+    /// The tokens of `text`; `None` if `cancel` was cancelled before the count was
+    /// complete.
+    pub(crate) fn count(&mut self, text: &str, cancel: &CancellationToken) -> Option<usize> {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        self.0.count(text, || cancel.is_cancelled())
+    }
+}
+
 /// Adds up the counts of `pieces` on up to `workers` threads, or returns `None` once
 /// `cancel` is cancelled.
 ///
