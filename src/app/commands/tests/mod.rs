@@ -5,7 +5,8 @@ use super::*;
 use crate::app::file_dialog::DialogService;
 use crate::app::state::AppState;
 use crate::app::test_support::{
-    config_on_disk, file_item, TestEventProxy, TestHarness, QUIET_PERIOD,
+    background_tasks_have_ended, config_on_disk, file_item, TestEventProxy, TestHarness,
+    QUIET_PERIOD,
 };
 use crate::app::view_model::UiState;
 use crate::config::ConfigStore;

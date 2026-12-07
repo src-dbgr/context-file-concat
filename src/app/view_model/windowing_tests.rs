@@ -467,15 +467,20 @@ impl std::fmt::Display for Cost {
 /// costs a pass over the tree.
 ///
 /// 500,000 files in 25,050 directories, all expanded: 525,050 rows. Prints the numbers
-/// (`cargo test --release snapshot_of_a_huge -- --nocapture`). The time budgets are
-/// generous on purpose: they hold in a debug build on a loaded machine, where the work
-/// of the previous design (every row built and serialized, more than 100 MB of JSON)
-/// took seconds; in a release build the three updates take well under a millisecond.
+/// (`cargo test --release snapshot_of_a_huge -- --nocapture`); in a release build the
+/// three updates take well under a millisecond, where the work of the previous design
+/// (every row built and serialized, more than 100 MB of JSON) took seconds.
+///
+/// The times are printed, not asserted. What a click or a scroll may cost is asserted
+/// as what it is: the rows are not built again, the selection is not counted again,
+/// and the snapshot has the size of the window. A budget in milliseconds says the
+/// same only on a machine that has a core to spare: this test once measured 127 ms
+/// for a click that takes a quarter of a millisecond, because its thread was not
+/// running in between (six copies of the suite on two cores).
 #[test]
 fn snapshot_of_a_huge_expanded_project_is_bounded_by_the_window() {
     const WINDOW: usize = 200;
     const MAX_BYTES: usize = 100_000;
-    const BUDGET: Duration = Duration::from_millis(100);
 
     let mut state = expanded_project(50, 500, 20);
     state.tree_view.set_viewport(Viewport::new(0, WINDOW));
@@ -531,6 +536,7 @@ fn snapshot_of_a_huge_expanded_project_is_bounded_by_the_window() {
     let click_with_all_selected = cost_of_snapshot(&state);
     println!("  click, all 500k selected: {click_with_all_selected}");
     assert_eq!(state.selection_count_count(), counted, "not recounted");
+    assert_eq!(rows_build_count(&state), built, "rows not rebuilt");
 
     // Collapsing one directory rebuilds the row list: the one update of these that
     // is proportional to the number of rows.
@@ -550,17 +556,6 @@ fn snapshot_of_a_huge_expanded_project_is_bounded_by_the_window() {
             cost.bytes < MAX_BYTES,
             "{what}: a snapshot of {WINDOW} rows takes {} B",
             cost.bytes
-        );
-    }
-    for (what, cost) in [
-        ("click", &click),
-        ("scroll", &scroll),
-        ("click with everything selected", &click_with_all_selected),
-    ] {
-        assert!(
-            cost.build + cost.serialize < BUDGET,
-            "{what} took {:?}",
-            cost.build + cost.serialize
         );
     }
 }
