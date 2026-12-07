@@ -47,8 +47,19 @@ jobs:
       # The asset names are documented in README.md ("Installation", "Command line").
       # The application is named by the platform, the command line tool by the target
       # triple, as tools that fetch a binary expect it.
+      # The tag has to be the version of the workspace: the binaries say the
+      # version of the workspace, the archives carry that of the tag, and
+      # `cargo binstall` asks for the archive of the version a manifest names. Said
+      # here, before anything is built (scripts/check-binstall-metadata.sh says it
+      # again of every archive).
       - name: Derive the asset names from the tag
         run: |
+          workspace=$(cargo metadata --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name == "cfc-cli") | .version')
+          if [ "$workspace" != "${GITHUB_REF_NAME#v}" ]; then
+            echo "::error::The tag $GITHUB_REF_NAME is not the version of the workspace, $workspace."
+            exit 1
+          fi
           echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
           echo "BUNDLE_NAME=context-file-concat-${GITHUB_REF_NAME#v}-${{ matrix.name }}.${{ matrix.ext }}" >> "$GITHUB_ENV"
 
@@ -79,8 +90,12 @@ jobs:
           cargo build --locked --release --target ${{ matrix.target }} -p cfc-cli
           cargo build --locked --release --target ${{ matrix.target }} -p cfc-mcp
 
+      # The archive is held against what the manifests of the two tell
+      # `cargo binstall` about it (scripts/check-binstall-metadata.sh).
       - name: Create the cfc archive
-        run: scripts/package-cfc.sh "${{ matrix.target }}" "$VERSION"
+        run: |
+          scripts/package-cfc.sh "${{ matrix.target }}" "$VERSION"
+          scripts/check-binstall-metadata.sh "${{ matrix.target }}" "$VERSION"
 
       # Only where the binaries run on the machine that built them (not the Intel
       # build on an Apple Silicon runner, unless Rosetta is there).
@@ -104,6 +119,7 @@ jobs:
           cargo build --locked --release --target x86_64-unknown-linux-musl -p cfc-cli
           cargo build --locked --release --target x86_64-unknown-linux-musl -p cfc-mcp
           scripts/package-cfc.sh x86_64-unknown-linux-musl "$VERSION"
+          scripts/check-binstall-metadata.sh x86_64-unknown-linux-musl "$VERSION"
           "cfc-$VERSION-x86_64-unknown-linux-musl/cfc" version --json
           "cfc-$VERSION-x86_64-unknown-linux-musl/cfc" plan crates/cfc-cli --json
           scripts/check-cfc-mcp.sh "$PWD/cfc-$VERSION-x86_64-unknown-linux-musl/cfc-mcp"
@@ -191,3 +207,18 @@ jobs:
 
             ### ✨ What's New
             See [CHANGELOG.md](https://github.com/src-dbgr/context-file-concat/blob/main/CHANGELOG.md) for details.
+
+  # The package managers, once the release is there: the Homebrew formula in the tap
+  # and the pull request to winget (package-managers.yml says what each needs). The
+  # release is published before this starts, so nothing here can hold it back; a
+  # failure shows in this run and is repaired by running that workflow again for the
+  # tag.
+  package-managers:
+    name: Package managers
+    needs: release
+    uses: ./.github/workflows/package-managers.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets:
+      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}

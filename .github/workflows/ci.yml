@@ -212,12 +212,15 @@ jobs:
       # the application's; built together, `cfc` would get the Tokio the server
       # needs), and packed by the script of the release. Both are run: `cfc` on a
       # crate of this repository, `cfc-mcp` by a client that shakes hands, lists the
-      # tools and asks for a plan (scripts/check-cfc-mcp.sh).
+      # tools and asks for a plan (scripts/check-cfc-mcp.sh). The archive is held
+      # against what the manifests of the two tell `cargo binstall` about it
+      # (scripts/check-binstall-metadata.sh).
       - name: cfc and cfc-mcp as they are released
         run: |
           cargo build --locked --release -p cfc-cli
           cargo build --locked --release -p cfc-mcp
           CFC_BIN_DIR=target/release scripts/package-cfc.sh x86_64-unknown-linux-gnu ci
+          scripts/check-binstall-metadata.sh x86_64-unknown-linux-gnu ci
           cfc-ci-x86_64-unknown-linux-gnu/cfc version --json
           cfc-ci-x86_64-unknown-linux-gnu/cfc plan crates/cfc-cli --json
           scripts/check-cfc-mcp.sh "$PWD/cfc-ci-x86_64-unknown-linux-gnu/cfc-mcp"
@@ -229,6 +232,16 @@ jobs:
           cargo build --locked --release --target x86_64-unknown-linux-musl -p cfc-cli
           cargo build --locked --release --target x86_64-unknown-linux-musl -p cfc-mcp
           scripts/package-cfc.sh x86_64-unknown-linux-musl ci
+          scripts/check-binstall-metadata.sh x86_64-unknown-linux-musl ci
           cfc-ci-x86_64-unknown-linux-musl/cfc version --json
           cfc-ci-x86_64-unknown-linux-musl/cfc plan crates/cfc-cli --json
           scripts/check-cfc-mcp.sh "$PWD/cfc-ci-x86_64-unknown-linux-musl/cfc-mcp"
+      # A release packs for five targets and hands the archives to the package
+      # managers; of all that the steps above try two targets. This plays the rest
+      # through without a build (scripts/check-package-managers.sh): the archives of
+      # all five, of files that stand in for the binaries, and against them what
+      # `cargo binstall` is told, the Homebrew formula and the winget manifest, each
+      # with the checksums of these archives. So a release is not the first to pack
+      # the zip for Windows or to write a formula.
+      - name: The archives of every target and what the package managers are told of them
+        run: scripts/check-package-managers.sh
