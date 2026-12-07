@@ -526,6 +526,10 @@ pub struct AppState {
     /// before). What is left of such a scan is the repeated content search, see
     /// [`AppState::cancel_current_scan`].
     walk_ended: bool,
+    /// `true` once the content search the running scan repeats on its complete list
+    /// has ended (or was not needed), see [`AppState::repeated_search_has_ended`].
+    /// The scan is reported as complete right after that.
+    search_repeated: bool,
     /// `true` from a cancellation that ended a scan as complete while a content query
     /// was active until a content search has ended, see
     /// [`AppState::recount_after_content_search`].
@@ -599,6 +603,7 @@ impl AppState {
             levels_before_walk: None,
             opening: None,
             walk_ended: false,
+            search_repeated: false,
             completion_awaits_search: false,
             generation: RunSlot::default(),
             generated_document: None,
@@ -629,6 +634,7 @@ impl AppState {
         self.ahead_of_walk = None;
         self.levels_before_walk = Some(Vec::new());
         self.walk_ended = false;
+        self.search_repeated = false;
         self.completion_awaits_search = false;
         self.scan_progress = no_scan_progress();
         ScanToken(self.scan.begin())
@@ -660,6 +666,7 @@ impl AppState {
         self.ahead_of_walk = None;
         self.levels_before_walk = None;
         self.walk_ended = false;
+        self.search_repeated = false;
         self.completion_awaits_search = false;
         self.scan_progress = no_scan_progress();
         ScanToken(self.scan.begin())
@@ -765,6 +772,7 @@ impl AppState {
         self.ahead_of_walk = None;
         self.levels_before_walk = None;
         self.walk_ended = false;
+        self.search_repeated = false;
         // The counters stay as the result of the scan; it works on no path any more.
         self.scan_progress.current_scanning_path.clear();
         true
@@ -791,7 +799,9 @@ impl AppState {
     ///   that something is missing and send them to scan again for nothing. The
     ///   number is brought up to date when the search has ended
     ///   ([`AppState::recount_after_content_search`]), as the number of a scan that
-    ///   was left to complete is the one after that search.
+    ///   was left to complete is the one after that search. If the search has ended
+    ///   already (the cancellation came in the moment before the scan was reported
+    ///   as complete), the number is the final one and nothing is left to follow.
     pub fn cancel_current_scan(&mut self) {
         if !self.scan.cancel() {
             tracing::debug!("No active scan to cancel.");
@@ -806,12 +816,30 @@ impl AppState {
             self.status = StatusNotice::IndexingComplete {
                 visible_items: self.filtered_file_list().len(),
             };
-            self.completion_awaits_search = !is_blank(&self.content_search_query);
+            // Whether a search is still to deliver for this list: before the scan
+            // has repeated the search, a query says so (the search may not have
+            // begun yet); after that, only a search that is running (one for a
+            // query entered in the meantime).
+            self.completion_awaits_search = if std::mem::take(&mut self.search_repeated) {
+                self.content_search.is_active()
+            } else {
+                !is_blank(&self.content_search_query)
+            };
             tracing::info!("Scan ended by a cancellation after its walk; the list is complete.");
         } else {
             self.scan_progress = no_scan_progress();
             self.status = StatusNotice::ScanCancelled;
             tracing::info!("Scan cancelled.");
+        }
+    }
+
+    /// Records that the scan identified by `token` has repeated the content search
+    /// on its complete list, i.e. that the search has ended or that there was none
+    /// to repeat. A cancellation that comes after this has no search of the scan to
+    /// wait for, see [`AppState::cancel_current_scan`]. Does nothing for a stale token.
+    pub fn repeated_search_has_ended(&mut self, token: &ScanToken) {
+        if self.is_current_scan(token) {
+            self.search_repeated = true;
         }
     }
 

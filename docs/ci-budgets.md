@@ -43,6 +43,19 @@ Env overrides:
 > Local runs on Apple Silicon can use stricter values, e.g.
 > `BUDGET_INIT_MS=200 npm run test:e2e:budgets`
 
+## The window of the tree (Rust)
+
+What a click or a scroll in a huge project may cost on the host is checked structurally, not by time: `snapshot_of_a_huge_expanded_project_is_bounded_by_the_window` (`src/app/view_model/windowing_tests.rs`, part of `cargo test`) asserts for 500,000 expanded files that such an update rebuilds no rows, recounts no selection and sends a snapshot of the size of the window. It prints its times and asserts none of them: a time on the wall clock fails on a runner whose cores are busy (a budget of 100 ms once did, for a quarter of a millisecond of work).
+
+The times have a budget of their own, run on request and in a release build. It is not part of CI:
+
+```bash
+cargo test --release -p context-file-concat --lib \
+    updates_of_a_huge_project_stay_within_their_time_budget -- --ignored --nocapture
+```
+
+Each update takes well under a millisecond there; the budget is 50 ms for the fastest of five attempts.
+
 ## How to run locally
 
 ```bash

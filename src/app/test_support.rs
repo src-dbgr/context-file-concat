@@ -84,9 +84,89 @@ pub(crate) const QUIET_PERIOD: Duration = Duration::from_millis(50);
 /// On a runtime with worker threads the clock cannot be stopped, and the window is
 /// real time there. A test takes that runtime when tasks have to run beside each
 /// other, and waits for what it expects in a way that fits its case.
-pub(crate) async fn within<F: Future>(window: Duration, expected: F) -> Option<F::Output> {
-    let _stopped = StoppedClock::for_this_wait();
-    tokio::time::timeout(window, expected).await.ok()
+///
+/// One thing the stopped clock would turn into a test that never ends: work on the
+/// blocking pool that never does (a real hang). The clock does not move then, and
+/// the window does not pass. A wait on the stopped clock therefore has an emergency
+/// brake on the wall clock, [`EMERGENCY_BRAKE`]: when it is reached, the test fails
+/// and says which test waited where. It is far beyond what any work of these tests
+/// takes on a machine under load, and no part of what a test asserts.
+#[track_caller]
+pub(crate) fn within<F: Future>(
+    window: Duration,
+    expected: F,
+) -> impl Future<Output = Option<F::Output>> {
+    within_or_give_up(window, EMERGENCY_BRAKE, expected)
+}
+
+/// How long, on the wall clock, a wait of [`within`] and of
+/// [`background_tasks_have_ended`] may last before the test is given up as hanging.
+/// The slowest of these waits takes seconds with six copies of the suite on less
+/// than one core.
+pub(crate) const EMERGENCY_BRAKE: Duration = Duration::from_secs(120);
+
+/// [`within`] with the emergency brake at `brake`.
+#[track_caller]
+fn within_or_give_up<F: Future>(
+    window: Duration,
+    brake: Duration,
+    expected: F,
+) -> impl Future<Output = Option<F::Output>> {
+    let caller = std::panic::Location::caller();
+    async move {
+        let stopped = StoppedClock::for_this_wait();
+        let wait = tokio::time::timeout(window, expected);
+        if !stopped.single_threaded {
+            // The window is real time here, and passes by itself.
+            return wait.await.ok();
+        }
+        let (given_up, brake_pulled) = tokio::sync::oneshot::channel::<()>();
+        let _watch = WallClockWatch::start(brake, given_up);
+        tokio::select! {
+            biased;
+            outcome = wait => outcome.ok(),
+            Ok(()) = brake_pulled => panic!(
+                "{} has waited for more than {brake:?} of real time at {caller} for `{}`. \
+                 The clock of the runtime is stopped for this wait and does not move while \
+                 work is under way on the blocking pool: that work does not end.",
+                name_of_this_test(),
+                std::any::type_name::<F>(),
+            ),
+        }
+    }
+}
+
+/// The name of the test, which is the name of its thread (the test harness names
+/// the thread of every test; with `--test-threads=1` it is `main`).
+fn name_of_this_test() -> String {
+    let thread = std::thread::current();
+    format!("the test `{}`", thread.name().unwrap_or("<unnamed thread>"))
+}
+
+/// A thread that sends on `given_up` when `brake` has passed on the wall clock,
+/// unless this value has been dropped by then. A thread, because the runtime of a
+/// test that hangs on the stopped clock has no timer that could run out.
+struct WallClockWatch {
+    /// Dropped with this value, which ends the thread.
+    _wait_is_over: std::sync::mpsc::Sender<()>,
+}
+
+impl WallClockWatch {
+    fn start(brake: Duration, given_up: tokio::sync::oneshot::Sender<()>) -> Self {
+        let (wait_is_over, waiting) = std::sync::mpsc::channel::<()>();
+        std::thread::Builder::new()
+            .name("emergency-brake".to_string())
+            .spawn(move || {
+                if waiting.recv_timeout(brake) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                    // The wait may have ended in this moment; nobody listens then.
+                    let _ = given_up.send(());
+                }
+            })
+            .expect("a thread for the emergency brake");
+        Self {
+            _wait_is_over: wait_is_over,
+        }
+    }
 }
 
 /// Waits until no task of the runtime is alive but the test itself, i.e. until the
@@ -95,12 +175,25 @@ pub(crate) async fn within<F: Future>(window: Duration, expected: F) -> Option<F
 /// that waits for it.
 ///
 /// This is for a test that has nothing to wait for but the end of that work (no
-/// event tells of a configuration that has been saved). There is no deadline: the
-/// work ends, and how long it takes is not what such a test is about. A task that
-/// does not end shows as a test that does not, like every task a test awaits.
+/// event tells of a configuration that has been saved). There is no deadline that
+/// is part of the test: the work ends, and how long it takes is not what such a test
+/// is about. Work that does not end at all fails the test at [`EMERGENCY_BRAKE`].
 pub(crate) async fn background_tasks_have_ended() {
+    background_tasks_have_ended_or_give_up(EMERGENCY_BRAKE).await;
+}
+
+/// [`background_tasks_have_ended`] with the emergency brake at `brake`.
+async fn background_tasks_have_ended_or_give_up(brake: Duration) {
     let metrics = tokio::runtime::Handle::current().metrics();
+    let started = std::time::Instant::now();
     while metrics.num_alive_tasks() > 0 {
+        assert!(
+            started.elapsed() < brake,
+            "{} has waited for more than {brake:?} of real time for its background tasks to \
+             end; still alive: {}.",
+            name_of_this_test(),
+            metrics.num_alive_tasks(),
+        );
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
 }
@@ -681,6 +774,44 @@ mod tests {
         let before = tokio::time::Instant::now();
         std::thread::sleep(WINDOW);
         assert!(before.elapsed() >= WINDOW, "the clock is running");
+    }
+
+    /// Blocking work that never ends, as long as the test holds `_blocked`.
+    fn work_that_hangs() -> (tokio::task::JoinHandle<()>, std::sync::mpsc::Sender<()>) {
+        let (blocked, release) = std::sync::mpsc::channel::<()>();
+        let work = tokio::task::spawn_blocking(move || {
+            // Ends when the sender is dropped, i.e. when the test has failed: the
+            // runtime of a test waits for its blocking work when it is dropped.
+            let _ = release.recv();
+        });
+        (work, blocked)
+    }
+
+    /// Work on the blocking pool that hangs keeps the stopped clock from moving, so
+    /// the window never passes. The emergency brake ends the wait on the wall clock,
+    /// and says which test waited where and for what.
+    #[tokio::test]
+    #[should_panic(
+        expected = "the test `app::test_support::tests::a_wait_for_work_that_hangs_is_given_up` \
+                    has waited for more than 50ms of real time at "
+    )]
+    async fn a_wait_for_work_that_hangs_is_given_up() {
+        let (work, _blocked) = work_that_hangs();
+        let brake = Duration::from_millis(50);
+        // A window of a millisecond: on a clock that ran, it would have passed.
+        within_or_give_up(WINDOW / 2, brake, work).await;
+    }
+
+    /// The same brake for the wait for the end of background tasks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[should_panic(
+        expected = "has waited for more than 50ms of real time for its background \
+                               tasks to end; still alive: 1."
+    )]
+    async fn a_wait_for_tasks_that_hang_is_given_up() {
+        let (work, _blocked) = work_that_hangs();
+        tokio::spawn(async move { work.await.unwrap() });
+        background_tasks_have_ended_or_give_up(Duration::from_millis(50)).await;
     }
 
     /// The end of background work is waited for without a deadline, on both runtimes.
