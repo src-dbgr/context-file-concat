@@ -101,12 +101,18 @@ pub enum SkipReason {
     /// content to embed. It has no block in the document, which names it in its
     /// list of changes; the reason is for the [`Report`](crate::Report) of a run.
     Deleted,
+    /// The document has a budget of tokens
+    /// ([`Concat::token_budget`](crate::Concat::token_budget)), and the block of
+    /// the file did not fit into what the files before it in the order of the
+    /// budget had left of it. It has no block in the document; the reason is for
+    /// the [`Report`](crate::Report) of a run.
+    OverBudget,
 }
 
 impl SkipReason {
     /// The name of the reason: `binary`, `too_large`, `unreadable`, `directory`,
-    /// `link_out_of_project`, `special_file`, `ignored`, `vcs_metadata` or
-    /// `deleted`.
+    /// `link_out_of_project`, `special_file`, `ignored`, `vcs_metadata`,
+    /// `deleted` or `over_budget`.
     /// It is what the format [`Xml`](Format::Xml) writes and what the feature
     /// `serde` writes.
     pub fn name(&self) -> &'static str {
@@ -120,6 +126,7 @@ impl SkipReason {
             SkipReason::Ignored => "ignored",
             SkipReason::VcsMetadata => "vcs_metadata",
             SkipReason::Deleted => "deleted",
+            SkipReason::OverBudget => "over_budget",
         }
     }
 
@@ -145,25 +152,28 @@ impl SkipReason {
             SkipReason::VcsMetadata => "[VERSION CONTROL METADATA - CONTENT SKIPPED]".to_string(),
             // Nor this: a file that is gone has no block.
             SkipReason::Deleted => "[DELETED - NO CONTENT]".to_string(),
+            // Nor this: what does not fit has no block.
+            SkipReason::OverBudget => "[OVER THE TOKEN BUDGET - CONTENT SKIPPED]".to_string(),
         }
     }
 }
 
 /// What a document embeds for one file: its text, or a marker and the reason for it.
-struct Body {
-    text: String,
-    skipped: Option<SkipReason>,
+#[derive(Debug, Clone)]
+pub(crate) struct Body {
+    pub(crate) text: String,
+    pub(crate) skipped: Option<SkipReason>,
 }
 
 impl Body {
-    fn text(text: String) -> Self {
+    pub(crate) fn text(text: String) -> Self {
         Self {
             text,
             skipped: None,
         }
     }
 
-    fn skipped(reason: SkipReason) -> Self {
+    pub(crate) fn skipped(reason: SkipReason) -> Self {
         Self {
             text: reason.marker(),
             skipped: Some(reason),
@@ -301,10 +311,10 @@ pub(crate) fn display_path(
 /// An entry never fails: a file that cannot be read (e.g. deleted since the scan)
 /// yields an inline marker, so that a single bad file does not abort the whole
 /// generation.
-struct SelectedEntries<'a> {
-    paths: &'a [PathBuf],
+pub(crate) struct SelectedEntries<'a> {
+    pub(crate) paths: &'a [PathBuf],
     /// Files larger than this many bytes yield a marker instead of their content.
-    max_file_size: u64,
+    pub(crate) max_file_size: u64,
 }
 
 impl Source for SelectedEntries<'_> {
@@ -491,7 +501,7 @@ const READ_AHEAD_FILES: usize = 64;
 const READ_AHEAD_BYTES: u64 = 16 * 1024 * 1024;
 
 /// How far the generation reads ahead of the document.
-fn read_ahead_limits() -> Limits {
+pub(crate) fn read_ahead_limits() -> Limits {
     Limits {
         workers: std::thread::available_parallelism()
             .map_or(1, usize::from)
@@ -794,8 +804,48 @@ impl FileHandler {
         limits: Limits,
     ) -> Result<String, CoreError> {
         let mut document = String::new();
-        Self::generate_into(&mut document, request, cancellation, on_file, limits)?;
+        Self::generate_into(&mut document, request, None, cancellation, on_file, limits)?;
         Ok(document)
+    }
+
+    /// [`Self::generate`] for a selection whose entries have been read: `bodies`
+    /// holds, in the order of the selection, what the document embeds for each of
+    /// them (`None` for a directory). No file is read.
+    pub(crate) fn generate_preloaded(
+        request: GenerationRequest,
+        bodies: Vec<Option<Body>>,
+        cancel: &CancellationToken,
+        on_file: impl FnMut(&AppendedFile<'_>),
+    ) -> Result<String, CoreError> {
+        let mut document = String::new();
+        Self::generate_into(
+            &mut document,
+            request,
+            Some(bodies),
+            Cancellation::requested_by(cancel),
+            on_file,
+            read_ahead_limits(),
+        )?;
+        Ok(document)
+    }
+
+    /// [`Self::write`] for a selection whose entries have been read: see
+    /// [`Self::generate_preloaded`].
+    pub(crate) fn write_preloaded(
+        request: GenerationRequest,
+        bodies: Vec<Option<Body>>,
+        writer: impl io::Write,
+        cancel: &CancellationToken,
+        on_file: impl FnMut(&AppendedFile<'_>),
+    ) -> Result<u64, CoreError> {
+        Self::generate_into(
+            &mut Written(writer),
+            request,
+            Some(bodies),
+            Cancellation::requested_by(cancel),
+            on_file,
+            read_ahead_limits(),
+        )
     }
 
     /// Generates the output document and writes it to `writer` while it is built,
@@ -840,6 +890,7 @@ impl FileHandler {
         Self::generate_into(
             &mut Written(writer),
             request,
+            None,
             Cancellation::requested_by(cancel),
             on_file,
             read_ahead_limits(),
@@ -847,10 +898,13 @@ impl FileHandler {
     }
 
     /// The generation: puts the document described by `request` into `sink`, part by
-    /// part, and returns its size in bytes.
+    /// part, and returns its size in bytes. The entries of the selection are read
+    /// ahead of the document, unless they have been read: then `preloaded` holds
+    /// what each of them embeds, in the order of the selection.
     fn generate_into<S: Sink>(
         sink: &mut S,
         request: GenerationRequest,
+        preloaded: Option<Vec<Option<Body>>>,
         cancellation: Cancellation<'_>,
         mut on_file: impl FnMut(&AppendedFile<'_>),
         limits: Limits,
@@ -904,14 +958,9 @@ impl FileHandler {
             }
         }
 
-        // The files are read ahead of the document, on several threads; the document
-        // is put together here, in the order of the selection. However that ends, no
-        // file is read once `read_ahead` has returned.
-        let entries = SelectedEntries {
-            paths: &selected_files,
-            max_file_size,
-        };
-        read_ahead(&entries, limits, |entries| {
+        // The document is put together here, in the order of the selection, from
+        // what `next` yields for each entry of it.
+        let mut append_files = |next: &mut dyn FnMut() -> Result<Option<Body>, CoreError>| {
             for file_path in &selected_files {
                 // Checked at the start of each file, so a cancellation takes effect
                 // between two files.
@@ -920,7 +969,7 @@ impl FileHandler {
                 }
 
                 // Directories in the selection list are silently skipped.
-                let Some(body) = entries.next()?.flatten() else {
+                let Some(body) = next()? else {
                     continue;
                 };
 
@@ -938,7 +987,25 @@ impl FileHandler {
                 });
             }
             Ok(())
-        })?;
+        };
+        match preloaded {
+            // What has been read is not read again.
+            Some(bodies) => {
+                let mut bodies = bodies.into_iter();
+                append_files(&mut || Ok(bodies.next().flatten()))?;
+            }
+            // The files are read ahead of the document, on several threads. However
+            // that ends, no file is read once `read_ahead` has returned.
+            None => {
+                let entries = SelectedEntries {
+                    paths: &selected_files,
+                    max_file_size,
+                };
+                read_ahead(&entries, limits, |entries| {
+                    append_files(&mut || Ok(entries.next()?.flatten()))
+                })?;
+            }
+        }
         document.finish()
     }
 

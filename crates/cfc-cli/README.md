@@ -12,6 +12,7 @@ git diff | cfc tokens                                # ... or of standard input
 cfc . --json --tokens -o context.txt                 # the result as one JSON object, for tools
 git diff --name-only main | cfc . --files-from -     # the files a list names
 cfc . --changed --diff                               # what has changed since the last commit, with the diff
+cfc . --token-budget 100k -o context.txt             # the files that fit into 100,000 tokens
 ```
 
 The project is scanned the way git sees it (`.gitignore` is respected), binary files are left out, the files are embedded in the order of their paths below a directory tree. `cfc --help` and `cfc concat --help` list the options.

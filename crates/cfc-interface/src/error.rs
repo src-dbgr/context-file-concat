@@ -29,6 +29,9 @@ pub enum ErrorKind {
     Git,
     /// The document, or the answer as a whole, would exceed the limit it was given.
     OutputTooLarge,
+    /// The document does not fit its budget of tokens even without a file: its
+    /// header, its tree and what it says about changes take more.
+    TokenBudgetTooSmall,
     /// The run was interrupted.
     Cancelled,
     /// Something could not be read.
@@ -46,7 +49,7 @@ pub enum ErrorKind {
 
 impl ErrorKind {
     /// Every kind.
-    pub const ALL: [ErrorKind; 14] = [
+    pub const ALL: [ErrorKind; 15] = [
         ErrorKind::Usage,
         ErrorKind::InvalidPattern,
         ErrorKind::OutsideProject,
@@ -55,6 +58,7 @@ impl ErrorKind {
         ErrorKind::InvalidRevision,
         ErrorKind::Git,
         ErrorKind::OutputTooLarge,
+        ErrorKind::TokenBudgetTooSmall,
         ErrorKind::Cancelled,
         ErrorKind::Io,
         ErrorKind::Write,
@@ -74,6 +78,7 @@ impl ErrorKind {
             ErrorKind::InvalidRevision => "invalid_revision",
             ErrorKind::Git => "git",
             ErrorKind::OutputTooLarge => "output_too_large",
+            ErrorKind::TokenBudgetTooSmall => "token_budget_too_small",
             ErrorKind::Cancelled => "cancelled",
             ErrorKind::Io => "io",
             ErrorKind::Write => "write",
@@ -97,6 +102,18 @@ pub struct Failure {
     pub pattern: Option<String>,
     /// The limit in bytes, for [`ErrorKind::OutputTooLarge`].
     pub limit: Option<u64>,
+    /// The budget and what the document takes without a file, in tokens, for
+    /// [`ErrorKind::TokenBudgetTooSmall`].
+    pub tokens: Option<TokenShortfall>,
+}
+
+/// A budget of tokens that a document does not fit even without a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenShortfall {
+    /// The most tokens the document may hold.
+    pub budget: u64,
+    /// The tokens the document takes before its first file.
+    pub needed: u64,
 }
 
 impl Failure {
@@ -108,6 +125,7 @@ impl Failure {
             path: None,
             pattern: None,
             limit: None,
+            tokens: None,
         }
     }
 
@@ -167,6 +185,12 @@ impl Failure {
 impl From<CoreError> for Failure {
     fn from(error: CoreError) -> Self {
         let message = error.to_string();
+        let tokens = match error {
+            CoreError::TokenBudgetTooSmall { budget, needed } => {
+                Some(TokenShortfall { budget, needed })
+            }
+            _ => None,
+        };
         let (kind, path, pattern, limit) = match error {
             CoreError::Io { path, .. } => (ErrorKind::Io, Some(path), None, None),
             CoreError::Write { .. } => (ErrorKind::Write, None, None, None),
@@ -184,6 +208,9 @@ impl From<CoreError> for Failure {
             CoreError::OutputTooLarge { limit } => {
                 (ErrorKind::OutputTooLarge, None, None, Some(limit))
             }
+            CoreError::TokenBudgetTooSmall { .. } => {
+                (ErrorKind::TokenBudgetTooSmall, None, None, None)
+            }
             // A thread that failed, a path that could not be shown, and whatever the
             // core learns to fail with later.
             _ => (ErrorKind::Internal, None, None, None),
@@ -194,6 +221,7 @@ impl From<CoreError> for Failure {
             path,
             pattern,
             limit,
+            tokens,
         }
     }
 }

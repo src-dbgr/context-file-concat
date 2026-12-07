@@ -15,6 +15,7 @@ cfc-mcp --root /path/to/projects     # started by an MCP client, not by hand: it
 ```
 
 - **Read-only.** No tool writes, changes or deletes anything.
+- **A budget of tokens.** `token_budget` makes `plan` and `concat` work on the document that fits into that many tokens: the files are taken in a documented order, and what did not fit is reported (`over_budget`).
 - **What has changed.** On a server started with `--git`, `changed` (and `since`, `diff`) makes `plan` and `concat` work on the files git reports as changed. For that the server runs git, read-only, in a repository inside its roots. Without `--git` it starts no process and refuses the argument.
 - **Scoped.** The tools read only inside the directories given with `--root` (repeatable; default: the working directory). A path is followed step by step and refused at the first step out of them; no link is followed out of a project, nothing but regular files is opened, and no ignore rules are read from outside.
 - **Bounded.** An answer larger than `--max-output` (default `4M`; the document and the list of its files count) is not returned: the call fails with the kind `output_too_large` and says how to narrow the selection.

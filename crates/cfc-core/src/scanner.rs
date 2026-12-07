@@ -83,7 +83,7 @@ pub struct ScanSummary {
     pub hidden_from_above: Vec<HiddenFromAbove>,
 }
 
-const PROGRESS_UPDATE_THROTTLE: Duration = Duration::from_millis(100);
+pub(crate) const PROGRESS_UPDATE_THROTTLE: Duration = Duration::from_millis(100);
 
 /// Describes which part of a project a scan covers.
 ///

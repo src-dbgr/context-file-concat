@@ -6,8 +6,8 @@
 
 use cfc_core::{Format, Header, TreeScope};
 use cfc_interface::error::Failure;
-use cfc_interface::options::{changed_files, tree_scope, RunOptions};
-use cfc_interface::size::parse_size;
+use cfc_interface::options::{changed_files, tree_scope, Narrowed, RunOptions};
+use cfc_interface::size::{parse_size, parse_token_count};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -29,7 +29,8 @@ use std::path::PathBuf;
         cfc version",
     after_help = "`cfc <ROOT>` is `cfc concat <ROOT>`; its options: cfc concat --help.\n\
         Exit codes: 0 success, 1 failure at run time, 2 invalid arguments, \
-        3 the document would exceed --max-output, 130 interrupted, \
+        3 the document would exceed --max-output or does not fit --token-budget, \
+        130 interrupted, \
         141 standard output was closed.\n\
         The JSON of --json is described in docs/cli.md.",
     arg_required_else_help = true
@@ -288,8 +289,8 @@ pub struct ProjectArgs {
 
     /// What the directory tree shows: project (every entry of the project,
     /// whatever is selected) or selection (the files of the document and the
-    /// directories that lead to them) [default: project; with --changed:
-    /// selection]
+    /// directories that lead to them) [default: project; with --changed
+    /// or --token-budget: selection]
     #[arg(
         long,
         value_name = "SCOPE",
@@ -328,6 +329,21 @@ pub struct ProjectArgs {
     /// exit code 3
     #[arg(long, value_name = "SIZE", value_parser = parse_size, help_heading = "Document")]
     pub max_output: Option<u64>,
+
+    /// Make the document of the files that fit into this many tokens
+    /// (cl100k_base; a number, or with k, M: 100k), the header, the tree and the
+    /// changes included. Files that were named come first, then the README and
+    /// the manifests of the project; lock files, generated files and data last;
+    /// in between, files near the root and small files first. What does not fit
+    /// is left out and reported (over_budget). Exit code 3 if not even the
+    /// document without a file fits
+    #[arg(
+        long,
+        value_name = "TOKENS",
+        value_parser = parse_token_count,
+        help_heading = "Document"
+    )]
+    pub token_budget: Option<u64>,
 }
 
 impl ProjectArgs {
@@ -371,12 +387,19 @@ impl ProjectArgs {
         options.max_file_size = self.max_file_size;
         options.binary_markers = self.binary_markers;
         options.tree = !self.no_tree;
-        options.tree_scope = tree_scope(self.tree, self.changed);
+        options.tree_scope = tree_scope(
+            self.tree,
+            Narrowed {
+                to_changed_files: self.changed,
+                to_token_budget: self.token_budget.is_some(),
+            },
+        );
         options.tree_ignore = self.tree_ignore.clone();
         options.prune_empty_dirs = self.prune_empty_dirs;
         options.relative_paths = !self.absolute;
         options.header = header;
         options.max_output = self.max_output;
+        options.token_budget = self.token_budget;
         Ok(options)
     }
 }
@@ -594,6 +617,8 @@ mod tests {
             "then",
             "--max-output",
             "2M",
+            "--token-budget",
+            "100k",
         ])
         .run_options(Some(vec![PathBuf::from("b.txt")]))
         .unwrap();
@@ -617,6 +642,9 @@ mod tests {
             options.relative_paths = false;
             options.header = Header::Timestamp("then".to_string());
             options.max_output = Some(2 << 20);
+            options.token_budget = Some(100_000);
+            // (What a tree would show under a budget, had it not been left out.)
+            options.tree_scope = TreeScope::Selection;
             options
         });
 
@@ -644,6 +672,21 @@ mod tests {
                 .tree
         );
         assert!(parse(&["p", "--tree", "selection", "--no-tree"]).is_err());
+        // A document with a budget of tokens shows the tree of what fits, unless
+        // another tree is asked for; a plan takes a budget as a run does.
+        let budget = project(&["p", "--token-budget", "5000"])
+            .run_options(None)
+            .unwrap();
+        assert_eq!(budget.token_budget, Some(5000));
+        assert!(budget.tree && budget.tree_scope == TreeScope::Selection);
+        let of_project = project(&["p", "--token-budget", "5000", "--tree", "project"]);
+        assert_eq!(
+            of_project.run_options(None).unwrap().tree_scope,
+            TreeScope::Project
+        );
+        assert!(parse(&["plan", "p", "--token-budget", "1M"]).is_ok());
+        assert!(parse(&["p", "--token-budget", "many"]).is_err());
+        assert!(parse(&["p", "--token-budget", "1MiB"]).is_err());
         assert!(parse(&["p", "--tree", "files"]).is_err());
         // A list that names no file is a list.
         assert_eq!(

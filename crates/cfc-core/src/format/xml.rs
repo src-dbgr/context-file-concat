@@ -101,7 +101,8 @@ impl Renderer for Xml {
             | SkipReason::SpecialFile
             | SkipReason::Ignored
             | SkipReason::VcsMetadata
-            | SkipReason::Deleted => String::new(),
+            | SkipReason::Deleted
+            | SkipReason::OverBudget => String::new(),
             SkipReason::TooLarge { size } => format!(" size=\"{size}\""),
             SkipReason::Unreadable { message } => {
                 format!(" reason=\"{}\"", attribute(message))

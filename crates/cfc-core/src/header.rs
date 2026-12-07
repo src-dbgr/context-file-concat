@@ -46,6 +46,17 @@ impl Header {
         Self::Timestamp(chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string())
     }
 
+    /// This header with its time read from the clock now, if it is
+    /// [`Header::Now`]: for a document whose header has to be known before the
+    /// generation begins (one that is fitted into a budget of tokens, of which the
+    /// header takes its part).
+    pub(crate) fn at_this_moment(self) -> Self {
+        match self {
+            Header::Now => Header::Timestamp(utc_timestamp(SystemTime::now())),
+            other => other,
+        }
+    }
+
     /// The time the header names, read from the clock if it is [`Header::Now`].
     /// `None` if there is no header.
     pub(crate) fn generated_at(&self) -> Option<Cow<'_, str>> {
