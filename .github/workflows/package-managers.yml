@@ -1,0 +1,231 @@
+name: Package managers
+
+# Brings the package managers up to a published release of `cfc` and `cfc-mcp`
+# (docs/cli.md, "Package managers"): the formula of the Homebrew tap is written
+# anew, and winget gets a pull request with the manifest of the version. release.yml
+# calls this once the release is published; it can also be started by hand for a
+# tag whose release is there (to repair a failed run, or for the release that was
+# the newest when a secret was set up).
+#
+# `cargo binstall` needs nothing here: it reads the manifests of the crates.
+#
+# Each of the two jobs needs a secret of this repository, and says so and does
+# nothing more as long as the secret is not there:
+#
+#   HOMEBREW_TAP_TOKEN  may write to the tap, <owner>/homebrew-tap: a fine-grained
+#                       token for that one repository with "Contents: Read and
+#                       write". The tap has to have a first commit.
+#   WINGET_TOKEN        opens the pull request at microsoft/winget-pkgs from the fork
+#                       <owner>/winget-pkgs, which has to be there: a classic token
+#                       with the scope `public_repo` (the tool does not open a pull
+#                       request with a fine-grained one; with `workflow` as well it
+#                       can bring a fork up to date whose upstream changed a
+#                       workflow).
+#
+# Only a release reaches a package manager: a tag vX.Y.Z whose release is published
+# and no prerelease (the job "gate" decides it, once for both).
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "The tag of the published release, vX.Y.Z"
+        required: true
+        type: string
+    secrets:
+      HOMEBREW_TAP_TOKEN:
+        required: false
+      WINGET_TOKEN:
+        required: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The tag of a published release, vX.Y.Z"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# Pinning policy: see ci.yml. The one tool fetched here (komac) is pinned by version
+# and checksum.
+
+jobs:
+  gate:
+    name: Is this a release for the package managers?
+    runs-on: ubuntu-24.04
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+      version: ${{ steps.decide.outputs.version }}
+    steps:
+      - name: Decide
+        id: decide
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "run=false" >> "$GITHUB_OUTPUT"
+          if ! [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::notice title=Package managers skipped::$TAG is no tag of a release (vX.Y.Z)."
+            exit 0
+          fi
+          # Fails if there is no release of that tag.
+          state=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease \
+            --jq 'if .isDraft then "a draft" elif .isPrerelease then "a prerelease" else "published" end')
+          if [ "$state" != published ]; then
+            echo "::notice title=Package managers skipped::The release $TAG is $state."
+            exit 0
+          fi
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
+  homebrew:
+    name: Homebrew formula
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    # One at a time, in the order they were started: two runs must not push to the
+    # tap at once.
+    concurrency:
+      group: package-managers-homebrew
+      cancel-in-progress: false
+    env:
+      TAG: ${{ inputs.tag }}
+      VERSION: ${{ needs.gate.outputs.version }}
+      TAP_REPOSITORY: ${{ github.repository_owner }}/homebrew-tap
+      # Whether the secret is there, not the secret: only the step that checks the
+      # tap out is given it.
+      HAS_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+    steps:
+      # The scripts of the commit this run started from, not of the tag: a release
+      # made before the scripts were there can be brought to the tap as well.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Fetch the checksums of the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --dir "$RUNNER_TEMP"
+
+      # Without the secret as well: the log then shows what would have been pushed.
+      - name: Write the formula
+        run: |
+          scripts/homebrew-formula.sh "$VERSION" "$RUNNER_TEMP/SHA256SUMS" > "$RUNNER_TEMP/cfc.rb"
+          grep -q '^class Cfc < Formula$' "$RUNNER_TEMP/cfc.rb"
+          ruby -c "$RUNNER_TEMP/cfc.rb"
+          cat "$RUNNER_TEMP/cfc.rb"
+
+      - name: Say that the tap is not set up
+        if: env.HAS_TAP_TOKEN != 'true'
+        run: echo "::notice title=Homebrew tap not updated::The secret HOMEBREW_TAP_TOKEN is not set, so the formula above was not pushed to $TAP_REPOSITORY."
+
+      # The token stays in the configuration of this checkout, for the push below.
+      - name: Check out the tap
+        if: env.HAS_TAP_TOKEN == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.TAP_REPOSITORY }}
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+
+      - name: Commit the formula and push it
+        if: env.HAS_TAP_TOKEN == 'true'
+        working-directory: tap
+        run: |
+          # Never back to an older version: a run for an old tag (started by hand,
+          # or run again) leaves a tap that is further alone.
+          if [ -f Formula/cfc.rb ]; then
+            current=$(sed -n 's/^  version "\(.*\)"$/\1/p' Formula/cfc.rb)
+            newest=$(printf '%s\n' "$current" "$VERSION" | sort -V | tail -n 1)
+            if [ -n "$current" ] && [ "$current" != "$VERSION" ] && [ "$newest" = "$current" ]; then
+              echo "::notice title=Homebrew tap not updated::The tap has cfc $current, which is newer than $VERSION."
+              exit 0
+            fi
+          fi
+          mkdir -p Formula
+          cp "$RUNNER_TEMP/cfc.rb" Formula/cfc.rb
+          git add Formula/cfc.rb
+          if git diff --cached --quiet; then
+            echo "The tap has this formula already."
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "cfc $VERSION"
+          git push
+
+  winget:
+    name: winget pull request
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: package-managers-winget
+      cancel-in-progress: false
+    env:
+      TAG: ${{ inputs.tag }}
+      VERSION: ${{ needs.gate.outputs.version }}
+      # Whether the secret is there, not the secret: only the step that hands the
+      # manifest in is given it.
+      HAS_WINGET_TOKEN: ${{ secrets.WINGET_TOKEN != '' }}
+      # komac hands a manifest in as a pull request. The checksum is that of
+      # komac-<version>-x86_64-unknown-linux-gnu.tar.gz in its release.
+      KOMAC_VERSION: 2.17.2
+      KOMAC_SHA256: b03b020eec98acfb0b53e284a6e21815b884be33de6785b97e7a120f0e748966
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Fetch the checksums of the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --dir "$RUNNER_TEMP"
+
+      # The manifest of every version is written by the script, the first like the
+      # tenth, and not derived from the one before (the script says why). Without
+      # the secret as well: the log then shows what would have been handed in.
+      - name: Write the manifest
+        run: |
+          scripts/winget-manifest.sh "$VERSION" "$RUNNER_TEMP/SHA256SUMS" "$RUNNER_TEMP/winget"
+          for file in "$RUNNER_TEMP"/winget/*.yaml; do
+            echo "--- ${file##*/}"
+            cat "$file"
+          done
+
+      - name: Say that winget is not set up
+        if: env.HAS_WINGET_TOKEN != 'true'
+        run: echo "::notice title=No pull request to winget::The secret WINGET_TOKEN is not set, so the manifest above was not handed in."
+
+      - name: Fetch komac
+        if: env.HAS_WINGET_TOKEN == 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --silent --show-error --location --output komac.tar.gz \
+            "https://github.com/russellbanks/Komac/releases/download/v$KOMAC_VERSION/komac-$KOMAC_VERSION-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$KOMAC_SHA256  komac.tar.gz" | sha256sum --check
+          mkdir komac
+          tar -xzf komac.tar.gz -C komac
+          komac=$(find komac -type f -name komac | head -n 1)
+          if [ -z "$komac" ]; then
+            echo "::error::no komac in the archive of komac $KOMAC_VERSION"
+            exit 1
+          fi
+          chmod +x "$komac"
+          dirname "$(realpath "$komac")" >> "$GITHUB_PATH"
+
+      # `--yes` hands the manifest in without asking. A fork that could not be
+      # brought up to date is no reason to stop: the pull request is made of the
+      # state of winget-pkgs, and if the fork is in the way after all, handing in
+      # fails and says so.
+      - name: Open the pull request
+        if: env.HAS_WINGET_TOKEN == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          KOMAC_FORK_OWNER: ${{ github.repository_owner }}
+        run: |
+          if ! komac sync-fork; then
+            echo "::warning title=winget::komac could not bring the fork of winget-pkgs up to date (see its message above); handing the manifest in all the same."
+          fi
+          komac submit "$RUNNER_TEMP/winget" --yes

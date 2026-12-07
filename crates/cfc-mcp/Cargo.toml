@@ -11,6 +11,23 @@ homepage.workspace = true
 readme = "README.md"
 publish = false
 
+# Where `cargo binstall` finds `cfc-mcp` built (docs/cli.md, "Install"): in the archive of
+# a release that scripts/package-cfc.sh packs, cfc-<version>-<target>, which holds
+# `cfc` and `cfc-mcp` both. The same lines stand in crates/cfc-cli/Cargo.toml (a
+# manifest cannot take them from the workspace); scripts/check-binstall-metadata.sh
+# holds both against an archive as it was packed, in CI and in a release. The crate
+# is not on crates.io, so no third party has a build of it (`quick-install`).
+# `pkg-fmt = "tgz"` is the format, not the ending: for `{ archive-suffix }`
+# binstall tries `.tgz` and then `.tar.gz`, which is what the archives end in.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/cfc-{ version }-{ target }{ archive-suffix }"
+bin-dir = "cfc-{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+disabled-strategies = ["quick-install"]
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
 [[bin]]
 name = "cfc-mcp"
 path = "src/main.rs"
