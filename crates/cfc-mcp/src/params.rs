@@ -16,7 +16,7 @@
 use crate::roots::AllowedRoots;
 use cfc_core::{Format, Header, TreeScope};
 use cfc_interface::error::Failure;
-use cfc_interface::options::{changed_files, tree_scope, RunOptions};
+use cfc_interface::options::{changed_files, tree_scope, Narrowed, RunOptions};
 use rmcp::model::JsonObject;
 use rmcp::schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
 use serde::de::DeserializeOwned;
@@ -194,11 +194,15 @@ macro_rules! selection_params {
             /// has room for. The selected files are offered a place in this
             /// order, and each is taken if the document with it still fits (one
             /// that does not fit is passed over and the next is tried): files
-            /// named in `files` first; lock files, minified and generated files,
-            /// snapshots, data and logs (`*.lock`, `*.min.js`, `*.map`, `*.csv`,
-            /// `vendor/`, `node_modules/`, `dist/` and the like) last; then files
-            /// nearer to the root before deeper ones, smaller before larger ones,
-            /// and by path. A file that did not fit is reported
+            /// named in `files` first; then the README and the manifests of the
+            /// project (`package.json`, `Cargo.toml`, `pyproject.toml` and the
+            /// like, on the level nearest to the root that has one); lock files,
+            /// minified and generated files, snapshots, data and logs (`*.lock`,
+            /// `*.min.js`, `*.js.map`, `*.pb.go`, `*.csv`, `vendor/`,
+            /// `node_modules/`, `dist/` and the like) last; in between, files
+            /// nearer to the root before deeper ones, smaller before larger
+            /// ones, and by path. The run holds about as much text in memory as
+            /// the budget allows. A file that did not fit is reported
             /// (`skipped.reason`: `over_budget`) and has no block. The result
             /// names the tokens of the document (`tokens`) and the budget
             /// (`token_budget`). Fails with the error kind
@@ -241,8 +245,10 @@ options.binary_markers = self.binary_markers;
 options.tree = self.tree;
 options.tree_scope = tree_scope(
                         self.tree_scope.0,
-                        self.changed,
-                        self.token_budget.is_some(),
+                        Narrowed {
+                            to_changed_files: self.changed,
+                            to_token_budget: self.token_budget.is_some(),
+                        },
                     );
 options.token_budget = self.token_budget;
 options.tree_ignore = self.tree_ignore.clone();

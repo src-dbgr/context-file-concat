@@ -197,25 +197,39 @@ pub fn changed_files(
     Ok(Some(request))
 }
 
+/// What a caller has asked of a run that decides what the tree of its document
+/// shows where the caller has not said ([`tree_scope`]). Each is a reason for the
+/// tree of the selection; a run with none of them shows the project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Narrowed {
+    /// The run is over the files that have changed ([`RunOptions::changed`]).
+    pub to_changed_files: bool,
+    /// The document has a budget of tokens ([`RunOptions::token_budget`]).
+    pub to_token_budget: bool,
+}
+
 /// What the tree of a document shows ([`RunOptions::tree_scope`]) for a caller
 /// who has `chosen` or has not, in every front end.
 ///
 /// The choice of the caller stands. Without one the tree is that of the project,
-/// with two exceptions, in which it is that of the selection:
+/// unless the run is `narrowed` in one of two ways, in which it is that of the
+/// selection:
 ///
-/// - The run is over the `changed` files. Whoever asks what has changed wants to
+/// - The run is over the changed files. Whoever asks what has changed wants to
 ///   see that, a tree of everything else around it is as large as the project,
 ///   and it is what makes such a run walk the project instead of the changed
 ///   files (see [`Concat::tree_scope`]).
-/// - The document has a `token_budget`. A tree of the project takes its tokens
+/// - The document has a budget of tokens. A tree of the project takes its tokens
 ///   from the files, however few of them fit, and a tree of a large project is
 ///   more than a small budget holds; the tree of the selection is the table of
 ///   contents of what the document has room for.
-pub fn tree_scope(chosen: Option<TreeScope>, changed: bool, token_budget: bool) -> TreeScope {
-    chosen.unwrap_or(match changed || token_budget {
-        true => TreeScope::Selection,
-        false => TreeScope::default(),
-    })
+pub fn tree_scope(chosen: Option<TreeScope>, narrowed: Narrowed) -> TreeScope {
+    chosen.unwrap_or(
+        match narrowed.to_changed_files || narrowed.to_token_budget {
+            true => TreeScope::Selection,
+            false => TreeScope::default(),
+        },
+    )
 }
 
 #[cfg(test)]
@@ -339,14 +353,19 @@ mod tests {
 
     #[test]
     fn the_tree_is_that_of_the_selection_for_the_changed_files_and_for_a_budget_unless_chosen() {
-        assert_eq!(tree_scope(None, false, false), TreeScope::Project);
-        assert_eq!(tree_scope(None, true, false), TreeScope::Selection);
-        assert_eq!(tree_scope(None, false, true), TreeScope::Selection);
-        assert_eq!(tree_scope(None, true, true), TreeScope::Selection);
-        for changed in [false, true] {
-            for token_budget in [false, true] {
+        assert_eq!(tree_scope(None, Narrowed::default()), TreeScope::Project);
+        for to_changed_files in [false, true] {
+            for to_token_budget in [false, true] {
+                let narrowed = Narrowed {
+                    to_changed_files,
+                    to_token_budget,
+                };
+                assert_eq!(
+                    tree_scope(None, narrowed) == TreeScope::Selection,
+                    to_changed_files || to_token_budget
+                );
                 for chosen in [TreeScope::Project, TreeScope::Selection] {
-                    assert_eq!(tree_scope(Some(chosen), changed, token_budget), chosen);
+                    assert_eq!(tree_scope(Some(chosen), narrowed), chosen);
                 }
             }
         }
