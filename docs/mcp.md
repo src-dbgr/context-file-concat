@@ -30,7 +30,7 @@ A root that is not a directory, and a command line that is none, end the server 
 
 Standard output carries the protocol and nothing else. What the server has to say beside it (that it could not start, that a request was cancelled) goes to standard error, where a client keeps it as a log.
 
-The server comes in the same archive as `cfc` (`cfc-<version>-<target>`, see the [README](../README.md#command-line)); from source it is `cargo build --release --locked -p cfc-mcp`.
+The server comes in the same archive as `cfc` (`cfc-<version>-<target>`, see the [README](../README.md#command-line)); from source it is `cargo build --release --locked -p cfc-mcp`. A package manager installs it with `cfc` or as the crate `cfc-mcp`: see [Package managers](./cli.md#package-managers).
 
 ## Setting it up in a client
 
