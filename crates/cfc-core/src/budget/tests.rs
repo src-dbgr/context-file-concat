@@ -919,6 +919,54 @@ fn the_tree_of_a_large_selection_is_counted_a_few_times() {
     }
 }
 
+/// The last report of a fitting names the files that are taken for good: it is
+/// made after the document has been counted, which takes the files that were
+/// taken last out again should the document be over its budget.
+#[test]
+fn the_last_report_of_a_fitting_names_the_files_that_are_in_the_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    let mut files = Vec::new();
+    for number in 0..6usize {
+        let name = format!("file_{number}.rs");
+        write(&root, &name, text(&name, 1 + number));
+        files.push(root.join(name));
+    }
+    let sizes: Vec<Option<u64>> = files
+        .iter()
+        .map(|file| Some(fs::metadata(file).unwrap().len()))
+        .collect();
+    let order = order(&root, &files, &sizes, |_| false);
+    let never = CancellationToken::new();
+    for &format in Format::ALL {
+        let layout = bare(&root, format);
+        for taken_out_again in [0usize, 2, 6] {
+            // (No document of these tests is over its budget when it is counted:
+            // the count is told to be, so many times.)
+            COUNTS_TAKEN_TO_BE_OVER.set(taken_out_again);
+            let mut reports = Vec::new();
+            let fitted = fit(&layout, 100_000, &files, &[], &order, &never, |fitting| {
+                reports.push(fitting)
+            })
+            .unwrap();
+            assert_eq!(COUNTS_TAKEN_TO_BE_OVER.get(), 0);
+            assert_eq!(fitted.taken.len(), 6 - taken_out_again, "{format}");
+            assert_eq!(fitted.over_budget.len(), taken_out_again, "{format}");
+            // The files that were taken last: the largest ones.
+            assert_eq!(fitted.taken, (0..6 - taken_out_again).collect::<Vec<_>>());
+            assert_eq!(
+                reports.last(),
+                Some(&Fitting {
+                    offered: 6,
+                    candidates: 6,
+                    taken: 6 - taken_out_again,
+                }),
+                "{format}"
+            );
+        }
+    }
+}
+
 /// A run with a budget says how far the fitting is, between its scan and its
 /// document; a run without one has no such phase.
 #[test]

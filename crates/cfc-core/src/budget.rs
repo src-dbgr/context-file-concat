@@ -642,6 +642,15 @@ impl<'a> Tree<'a> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For a test of what follows the count of a document: so many times the
+    /// count is taken to be over the budget, whatever it is, on this thread. No
+    /// document that fits is over its budget otherwise, as far as anybody has
+    /// seen, so nothing else gets a file taken out again.
+    static COUNTS_TAKEN_TO_BE_OVER: Cell<usize> = const { Cell::new(0) };
+}
+
 /// A file that was taken.
 struct Taken {
     /// Its index in the selection.
@@ -661,7 +670,8 @@ struct Taken {
 /// without any file, and with [`CoreError::Cancelled`] if `cancel` is cancelled.
 /// Like the generation it reads the files on threads of its own, and returns when
 /// they have ended. `progress` is told how far it is ([`Fitting`]), on the calling
-/// thread: from time to time, and when the last file has been offered a place.
+/// thread: from time to time, and at the end, when the document has been counted
+/// and the number of the files that are taken is final.
 pub(crate) fn fit(
     layout: &Layout<'_>,
     budget: u64,
@@ -814,13 +824,6 @@ pub(crate) fn fit(
         }
         Ok(())
     })?;
-    if !order.is_empty() {
-        progress(Fitting {
-            offered: order.len(),
-            candidates: order.len(),
-            taken: taken.len(),
-        });
-    }
 
     // The document as it is, counted: the tree of what was taken, and the opening
     // with the number of files. A file that was taken on a bound that did not hold
@@ -868,6 +871,14 @@ pub(crate) fn fit(
                 tokens_of(&document, cancel)?
             }
         };
+        #[cfg(test)]
+        let tokens = match COUNTS_TAKEN_TO_BE_OVER.replace(0) {
+            0 => tokens,
+            times => {
+                COUNTS_TAKEN_TO_BE_OVER.set(times - 1);
+                budget + 1
+            }
+        };
         if tokens <= budget {
             break (opening_piece, tree_piece, tokens);
         }
@@ -882,6 +893,15 @@ pub(crate) fn fit(
         over_budget.push(last.index);
         tree.take_back();
     };
+    // The last report, of the files that are taken for good: after the count of
+    // the document, which may have taken some out again.
+    if !order.is_empty() {
+        progress(Fitting {
+            offered: order.len(),
+            candidates: order.len(),
+            taken: taken.len(),
+        });
+    }
 
     let bytes = opening_piece.bytes
         + tree_piece.bytes
