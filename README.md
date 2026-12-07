@@ -181,7 +181,7 @@ cfc . --token-budget 100k -o context.txt             # the files that fit into 1
 - **Document**: `--format`, `--no-tree` or `--tree selection` (a tree of the selected files only), `--absolute`, `--no-header` or `--timestamp` (for a document that is the same on every run), `--max-output`, `--token-budget` (the files that fit into so many tokens; the rest is reported).
 - **Streams**: the document goes to standard output or to `-o FILE`, a one-line summary to standard error (`-q` leaves it out). The document is streamed, also with `--tokens`: memory stays small however large it is (see [Speed](#speed)).
 - **`-o FILE` is atomic**: the file is replaced only by a complete document. After a failure, Ctrl-C or SIGTERM there is no partial file. A `FILE` inside the project is left out of the document, so `cfc . -o context.txt` can be run again and again.
-- **Exit codes**: `0` success, `1` failure at run time, `2` invalid arguments, `3` the document would exceed `--max-output`, `130` interrupted or told to end, `141` the reader of standard output went away (`cfc . | head`, no message).
+- **Exit codes**: `0` success, `1` failure at run time, `2` invalid arguments, `3` the document would exceed `--max-output`, or does not fit `--token-budget` even without a file, `130` interrupted or told to end, `141` the reader of standard output went away (`cfc . | head`, no message).
 
 For tools, `--json` writes exactly one JSON object to standard output, for every command:
 
