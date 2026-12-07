@@ -7,6 +7,7 @@
 //! (a file name may hold one) is shown escaped, by the rule of the tree.
 
 use super::{missing_line_end, Overhead, Part, Renderer, Summary};
+use crate::changes::ChangeLine;
 use crate::one_line::on_one_line;
 use crate::SkipReason;
 
@@ -14,6 +15,14 @@ use crate::SkipReason;
 const TREE_SECTION_START: &str = "# DIRECTORY TREE\n=====================\n";
 /// What follows the directory tree.
 const TREE_SECTION_END: &str = "=====================\n\n";
+/// What precedes the list of the changes.
+const CHANGES_SECTION_START: &str = "# CHANGES\n=====================\n";
+/// What precedes the diff.
+const DIFF_SECTION_START: &str = "# DIFF\n=====================\n";
+/// What follows the list of the changes, and the diff.
+const SECTION_END: &str = "=====================\n\n";
+/// What the list of the changes says if there is none.
+const NO_CHANGES: &str = "(none)\n";
 /// What follows the display path of a file block, up to its body.
 const FILE_BLOCK_START: &str = "\n===FILE-START===\n";
 /// What follows the body of a file block.
@@ -46,6 +55,33 @@ impl Renderer for Plain {
             .with(TREE_SECTION_START)
             .with(tree)
             .with(TREE_SECTION_END)
+    }
+
+    /// One line per file: what became of it, and its path.
+    fn changes<'a>(&self, changes: &'a [ChangeLine]) -> Part<'a> {
+        let mut list = String::new();
+        for change in changes {
+            list += &format!("{:<9} {}", change.kind.name(), change.display_path);
+            if let Some(from) = &change.renamed_from {
+                list += &format!(" (from {from})");
+            }
+            list.push('\n');
+        }
+        if changes.is_empty() {
+            list += NO_CHANGES;
+        }
+        Part::new()
+            .with(CHANGES_SECTION_START)
+            .with(list)
+            .with(SECTION_END)
+    }
+
+    fn diff<'a>(&self, diff: &'a str) -> Part<'a> {
+        Part::new()
+            .with(DIFF_SECTION_START)
+            .with(diff)
+            .with(missing_line_end(diff))
+            .with(SECTION_END)
     }
 
     /// A file that was skipped looks like any other: its marker is its body. The
@@ -137,5 +173,42 @@ mod tests {
             assert_eq!(block.lines().count(), 5, "{path:?}");
             assert!(!block.contains(['\r', '\t', '\u{1b}', '\u{2028}', '\u{2029}']));
         }
+    }
+
+    #[test]
+    fn the_changes_are_a_list_and_the_diff_is_as_it_was_written() {
+        use crate::ChangeKind;
+        let line = |kind, path: &str, from: Option<&str>| ChangeLine {
+            kind,
+            display_path: path.to_string(),
+            renamed_from: from.map(str::to_string),
+        };
+        let changes = [
+            line(ChangeKind::Modified, "project/a.txt", None),
+            line(
+                ChangeKind::Renamed,
+                "project/new.txt",
+                Some("project/old.txt"),
+            ),
+            line(ChangeKind::Untracked, "project/sp ace.txt", None),
+            line(ChangeKind::Deleted, "project/gone.txt", None),
+        ];
+        assert_eq!(
+            Plain.changes(&changes).text(),
+            "# CHANGES\n=====================\n\
+             modified  project/a.txt\n\
+             renamed   project/new.txt (from project/old.txt)\n\
+             untracked project/sp ace.txt\n\
+             deleted   project/gone.txt\n\
+             =====================\n\n"
+        );
+        assert_eq!(
+            Plain.changes(&[]).text(),
+            "# CHANGES\n=====================\n(none)\n=====================\n\n"
+        );
+        assert_eq!(
+            Plain.diff("diff --git a/a.txt b/a.txt\n-a\n+b").text(),
+            "# DIFF\n=====================\ndiff --git a/a.txt b/a.txt\n-a\n+b\n=====================\n\n"
+        );
     }
 }

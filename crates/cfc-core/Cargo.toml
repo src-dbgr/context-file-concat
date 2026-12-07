@@ -32,6 +32,11 @@ serde = ["dep:serde"]
 # `Header::local_now`: the header of a document with the local time, as the desktop
 # application shows it. Without the feature the core does not know time zones.
 local-time = ["dep:chrono"]
+# `Concat::changed`: a run over the files that have changed in the working tree or
+# since a revision, as git tells them. Git is run as a process (src/git.rs, the only
+# file that starts one); no library of a version control system is linked. Without
+# the feature the core starts no process.
+git = []
 
 [dependencies]
 # The blocking pool, for the feature `tokio` only.
