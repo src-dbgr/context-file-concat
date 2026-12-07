@@ -101,6 +101,9 @@ What it is made of (shared with `cfc plan`, so that a plan is the plan of exactl
 | `--include PATTERN`      | embed only files the patterns match (gitignore syntax, read as "take"); the tree still shows the project (unless `--tree selection`) |
 | `--file PATH`            | embed only this file, or the files below this directory: a path of the project relative to `ROOT` (or absolute, below it). A file is taken as named even if the scan does not list it; a directory stands for the files the scan lists below it ([below](#naming-files-and-directories)) |
 | `--files-from FILE`      | embed only the files and directories `FILE` names, one path per line (`-`: standard input); with `-0`, `--null` the paths end with a NUL byte instead. Adds to `--file` |
+| `--changed`              | embed only files that have changed, as git tells them: what differs from the last commit in the working tree, staged or not, and the files git has not been told about and does not ignore ([below](#the-changed-files)) |
+| `--since REVISION`       | with `--changed`: tell the changes from this revision (a tag, a branch, a commit) instead of the last commit    |
+| `--diff`                 | with `--changed`: show how the files have changed as well, as a unified diff in the document                    |
 | `--ext EXTENSION`        | embed only files with this extension (`rs` or `.rs`)                                                            |
 | `--name TEXT`            | embed only files whose name contains the text                                                                   |
 | `--grep TEXT`            | embed only files whose content contains the text                                                                |
@@ -131,6 +134,54 @@ A pattern that is not a valid glob and a `--file` outside the project or behind 
 - **A directory** stands for the files the scan lists below it, at any depth: `cfc . --file src` embeds what `cfc .` embeds of `src`. The ignore files and patterns apply in it as everywhere (whoever names `src` does not mean `src/target`), and what is too large or binary below it is left out and reported as ever. A trailing separator is allowed (`src/`); `.` is the whole project.
 - **A directory the scan does not list** stands for no file: one that an ignore file or a pattern hides (`--file node_modules`), one inside such a directory, and `.git`. It is not walked because it was named (a hidden directory usually holds what nobody wants in a document), and the run does not fail for it either: it is in `files` with `in_document`: `false` and `skipped.reason`: `ignored`, and `cfc plan` says `left out (ignored)`. To embed what lies in it, name its files, run `cfc` on the directory itself (`cfc node_modules/some-package`), or switch off what hides it (`--no-ignore-files`).
 - A path that is not there is taken for a file that is not there (`unreadable`), whatever it was meant to be. A symbolic link to a directory is not followed, named or not (`directory`).
+
+#### The changed files
+
+For a review, or to have the work at hand explained, `--changed` narrows a run down to what has changed (`cfc version --json`: `changed`). Git is asked, so `ROOT` has to lie in a git repository and `git` (2.30 or newer) has to be on the `PATH`.
+
+```sh
+cfc . --changed                              # what differs from the last commit, and new files
+cfc . --changed --diff --tree selection      # the same with the diff, and a tree of these files only
+cfc . --changed --since main -f markdown     # what the branch has changed since it left main
+cfc . --changed --since v1.2.0 --ext rs      # the Rust files that have changed since a release
+cfc plan . --changed --since HEAD~3 --json   # what such a run would embed
+```
+
+- **Without `--since`** the changes are those of the working tree against the last commit (`HEAD`), staged or not, and the untracked files git does not ignore. In a repository without a commit, every file git knows is new.
+- **`--since REVISION`** tells the changes from a commit, a tag or a branch, anything git reads as one commit (`v1.2.0`, `main`, `HEAD~3`, `origin/main`): what was committed since is a change as well. They are told from the point where the history of the working tree left that revision (its merge base with `HEAD`). For a tag or a commit the work is based on, that is the revision itself; for a branch that has moved on since the work began, it is what the work has changed, and not what has happened on the branch meanwhile. This is what a review of a branch looks at (`git diff main...`), with what is not committed yet on top. A revision that names no commit is refused (`invalid_revision`, exit code 2), and so is one that begins with `-`: a revision is never read as an option of git.
+- **It is a filter like the others, and adds to them.** A changed file is embedded if the scan lists it and it passes whatever else is set: the ignore files and `--ignore`, `--include`, `--ext`, `--name`, `--grep`, `--max-file-size`, and with `--file` the files that are named and have changed. A changed file that is binary or too large is reported as ever. `--tokens` counts the document, the diff included.
+- **What became of each file** is in the JSON (`change`, [below](#concat)) and in the document, which lists the changes after its tree: `added`, `modified`, `renamed` (with the name it had), `untracked`, `deleted`.
+- **A deleted file** has no content: it is named in that list, reported (`in_document`: `false`, `skipped.reason`: `deleted`; `cfc plan` says `left out (deleted)`), and has no block. A file that was moved without a word to git is a deleted one and an untracked one.
+- **A renamed file** is embedded under its new name (git decides what is a rename, as for `git diff`).
+- **`--diff`** adds the unified diff of these files to the document, after the list and before the files as they are now: as git writes it, with the paths from `ROOT`, the deleted files included. An untracked file has nothing to be compared with and no part in it. The diff is content like that of a file and is escaped like it, in every format.
+- **`ROOT` may be a directory below the root of its repository**: the changes are those below `ROOT`, and a file that was moved there from elsewhere in the repository is a new one. The directories of other repositories inside `ROOT` (submodules) are not entered.
+- **The tree** is that of the project unless you ask otherwise, as for every run; `--tree selection` makes it a tree of the changed files, and it is what keeps such a run cheap ([What a run of named files costs](#what-a-run-of-named-files-costs): the same holds here, the changed files being the names).
+
+```text
+$ cfc . --changed --diff --no-tree --no-header
+# CHANGES
+=====================
+deleted   project/docs/old.md
+modified  project/src/main.rs
+renamed   project/src/library.rs (from project/src/lib.rs)
+untracked project/src/new.rs
+=====================
+
+# DIFF
+=====================
+diff --git a/docs/old.md b/docs/old.md
+deleted file mode 100644
+...
+=====================
+
+project/src/library.rs
+===FILE-START===
+...
+```
+
+Markdown has `## Changes` (a list) and `## Diff` (a fenced block, `diff`), XML `<changes>` with one `<change kind="…" path="…"/>` per file (`from` for a renamed one) and `<diff>` (CDATA).
+
+Git is run as a process, three times per run whatever the number of files, and only to read: it is told not to refresh the index, and nothing a repository configures is run on the way (no file system monitor, no external diff or text conversion). The repository is the one `ROOT` lies in, whatever `GIT_DIR` says. If git is not installed, `ROOT` lies in no repository, or git fails, the run fails with `git` (exit code 1) and says which.
 
 #### The directory tree
 
@@ -208,8 +259,8 @@ Standard error has one audience at a time: a person (lines that begin with `cfc:
 | Code | Meaning                                                                                              | `error.kind` with `--json`                          |
 | ---- | ---------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
 | 0    | success (also `--help` and `--version`)                                                              | -                                                   |
-| 1    | the run failed: something could not be read or written, a text to count is not UTF-8                 | `io`, `write`, `invalid_utf8`, `internal`           |
-| 2    | the arguments are invalid, or name what cannot be: a pattern that is no glob, a `--file` that is not a path of the project | `usage`, `invalid_pattern`, `outside_project`, `not_a_file`, `vcs_metadata` |
+| 1    | the run failed: something could not be read or written, a text to count is not UTF-8, git could not tell what has changed | `io`, `write`, `invalid_utf8`, `git`, `internal`    |
+| 2    | the arguments are invalid, or name what cannot be: a pattern that is no glob, a `--file` that is not a path of the project, a `--since` that names no commit | `usage`, `invalid_pattern`, `outside_project`, `not_a_file`, `vcs_metadata`, `invalid_revision` |
 | 3    | the document would be larger than `--max-output`                                                     | `output_too_large`                                  |
 | 130  | interrupted (Ctrl-C) or told to end (SIGTERM, SIGHUP)                                                | `cancelled`                                         |
 | 141  | whoever read standard output closed it before the output was complete (`cfc . \| head`)              | - (nobody is there to read it)                      |
@@ -286,6 +337,7 @@ A file:
 | `size`         | number or `null` | the size of the file on disk in bytes, as the scan found it (not what the document holds of it); `null` if it is not known: a `--file` that is not there |
 | `in_document`  | boolean          | `true` if the document has a block for the file: with its content, or with a marker if `skipped` is not `null`      |
 | `skipped`      | object or `null` | why the content of the file is not in the document; `null` if it is                                                 |
+| `change`       | object           | only for a run with `--changed`: what became of the file. `kind` is `added`, `modified`, `deleted`, `renamed` or `untracked`; a renamed file has `from`, the path it had, written like `relative_path`. No other run writes the field |
 
 #### Path separators
 
@@ -329,6 +381,8 @@ A tool that matches the files of a result against its own (a selection in an edi
 | `special_file` | -                                    | the entry is neither a file nor a directory (a FIFO, a socket, a device, or a link to one), and the run keeps to its project. Reported by the MCP server, not by `cfc`. It was not opened; no block and no marker (`in_document`: `false`) |
 | `vcs_metadata` | -                                    | the entry is a symbolic link that leads into what a version control system keeps for itself (`.git`, `.hg`, `.svn`, `.jj`), which no scan lists: the scan found the link and left it out (`cfc` embeds it only if `--file` names it). The MCP server, which keeps to its project, reports the same for an entry in there, or a link to one, that a call *names*: it does not read it (see [docs/mcp.md](./mcp.md#what-the-server-reads-the-security-model)), and `size` is `null` then. Nothing was opened; no block and no marker (`in_document`: `false`) |
 | `ignored`    | -                                      | the entry is a directory that was named with `--file` or `--files-from` and that the scan does not list: an ignore file or a pattern hides it or a directory above it, or it is `.git`. It stands for no file ([Naming files and directories](#naming-files-and-directories)). `size` is `null`; no block and no marker (`in_document`: `false`) |
+
+| `deleted`    | -                                      | the file has changed by being deleted, in a run with `--changed` ([The changed files](#the-changed-files)): there is no content. `size` is `null`; the document names it in its list of changes and has no block for it (`in_document`: `false`) |
 
 A warning is `{ "kind": ..., "message": ..., "path": ... }`: `kind` for a program, `message` for a person, `path` the file it is about or `null`. Without `--json` a warning is a line on standard error (`-q` leaves it out), with `--progress` an event. The kinds so far:
 
@@ -402,11 +456,11 @@ cfc version --json
   "commands": ["concat", "plan", "tokens", "version"],
   "formats": ["plain", "markdown", "xml"],
   "token_encodings": ["cl100k_base"],
-  "features": ["files_from", "progress", "include_document", "directories_in_files", "tree_selection", "ignore_files_above"]
+  "features": ["files_from", "progress", "include_document", "directories_in_files", "tree_selection", "ignore_files_above", "changed"]
 }
 ```
 
-`schema_version` is the schema this `cfc` writes. `features` names what it can do beyond the first version of this interface: `files_from` (`--files-from`, `relative_path`, `size`, `total_bytes`), `progress` (`--progress`), `include_document` (`--include-document`), `directories_in_files` (`--file` and `--files-from` take directories; `skipped.reason` `ignored`), `tree_selection` (`--tree selection`), `ignore_files_above` (the scan applies the ignore files of the directories above `ROOT`, up to the root of its repository, and never lists what a version control system keeps for itself: a run on a directory of a repository hides what a run on the repository hides there, so a tool may give `cfc` the directory it means as `ROOT`. A `cfc` without the name reads only the ignore files inside `ROOT`, and lists `.git`). A name is added with the ability and stays. A `cfc` from before the command existed takes `version` for a project and fails: it has none of them.
+`schema_version` is the schema this `cfc` writes. `features` names what it can do beyond the first version of this interface: `files_from` (`--files-from`, `relative_path`, `size`, `total_bytes`), `progress` (`--progress`), `include_document` (`--include-document`), `directories_in_files` (`--file` and `--files-from` take directories; `skipped.reason` `ignored`), `tree_selection` (`--tree selection`), `ignore_files_above` (the scan applies the ignore files of the directories above `ROOT`, up to the root of its repository, and never lists what a version control system keeps for itself: a run on a directory of a repository hides what a run on the repository hides there, so a tool may give `cfc` the directory it means as `ROOT`. A `cfc` without the name reads only the ignore files inside `ROOT`, and lists `.git`), `changed` (`--changed`, `--since`, `--diff`; `change` of a file, `skipped.reason` `deleted`, the errors `invalid_revision` and `git`). A name is added with the ability and stays. A `cfc` from before the command existed takes `version` for a project and fails: it has none of them.
 
 ### Errors
 
@@ -441,10 +495,12 @@ cfc path/to/project --json --file ../elsewhere.txt     # exit code 2
 | `invalid_pattern`  | 2         | a pattern of `--ignore`, `--include` or `--tree-ignore` is not a valid glob      |
 | `outside_project`  | 2         | a `--file` is not below `ROOT`, or lies behind a directory that is a symbolic link |
 | `vcs_metadata`     | 2         | the project root lies in what a version control system keeps for itself (`.git`), for a run that keeps to its project: the MCP server ([docs/mcp.md](./mcp.md#what-the-server-reads-the-security-model)). `cfc` does not report it: `cfc .git` scans the directory it is given |
+| `invalid_revision` | 2         | the revision of `--since` names no commit of the repository, or is nothing that could (it is empty, or begins with `-`) |
 | `not_a_file`       | 2         | a named path is neither a file nor a directory (a FIFO, a device), for a run that keeps to its project: the MCP server. `cfc` does not report it (before `directories_in_files`: a `--file` that names a directory) |
 | `output_too_large` | 3         | the document would exceed `--max-output`                                         |
 | `cancelled`        | 130       | the run was interrupted                                                          |
 | `io`               | 1         | something could not be read: `ROOT` is no directory, the file of `tokens` is missing |
+| `git`              | 1         | `--changed` could not be answered: git is not installed or not on the `PATH`, `ROOT` lies in no git repository, or git failed (`error.message` says which; `error.path` is `ROOT`) |
 | `write`            | 1         | the output file or standard output could not be written                          |
 | `invalid_utf8`     | 1         | the text of `tokens` is not UTF-8, or a path of `--files-from` is not valid Unicode where paths are (Windows) |
 | `internal`         | 1         | a failure inside the tool                                                        |
@@ -461,7 +517,7 @@ cfc path/to/project --json --file ../elsewhere.txt     # exit code 2
 
 A change that breaks one of these raises `schema_version`. Not covered: the texts for people (`error.message`, everything on standard error, the listing of `plan` without `--json`) and the layout of the document itself, which is the core's (`plain` is the layout of the desktop application; the formats are specified in the documentation of `cfc_core::Format`).
 
-Added since the first version of the schema, all of it within version 1: `relative_path` and `size` of a file, `warnings`, `total_bytes` of a plan, the command `version`, `--files-from`, `--progress`, the exit code 141, the `skipped.reason` `directory`, the `skipped.reason`s `link_out_of_project` and `special_file` (which the MCP server reports, not `cfc`).
+Added since the first version of the schema, all of it within version 1: `relative_path` and `size` of a file, `warnings`, `total_bytes` of a plan, the command `version`, `--files-from`, `--progress`, the exit code 141, the `skipped.reason` `directory`, the `skipped.reason`s `link_out_of_project` and `special_file` (which the MCP server reports, not `cfc`), `--changed` with `--since` and `--diff`, `change` of a file, the `skipped.reason` `deleted`, the `error.kind`s `invalid_revision` and `git`.
 
 The schema is one of its own (`crates/cfc-interface/src/json.rs`), not the serialized form of the core's types, so the core can change without the readers of this JSON noticing. The types of the schema, how a report or a plan of the core becomes one of them, and the kinds of a failure are a library that knows no front end (`cfc_interface`), so that every front end of the core answers in the same words: `cfc` writes the objects with `--json`, the MCP server `cfc-mcp` returns them as the results of its tools (see [docs/mcp.md](./mcp.md)). The exit codes and the object of `cfc version` are `cfc`'s own (`crates/cfc-cli/src/exit.rs`, `version.rs`). The tests parse the output of the binary and compare one object per command with a committed snapshot (`crates/cfc-cli/tests/`).
 
@@ -523,6 +579,7 @@ A reader that closes standard output before the output is complete (`cfc . | hea
 - Always pass `--json`, and read standard output to its end: one object. Decide by the exit code and by the presence of `error`; show `error.message` to the user, act on `error.kind`.
 - Pass the same options to `plan` and to `concat`: a plan is then the plan of that run. `plan` is cheap (it is a scan; no file is read without `--grep`), so it can answer "what would this selection weigh" while the user is still choosing.
 - For a selection of files and folders, name them (`--file`, `--files-from -`; directories where `features` has `directories_in_files`) and pass `--tree selection` (`tree_selection`) or `--no-tree`: the run then costs what the selection costs, not what the project costs, and its tree is no larger than its selection. Do not plan the whole project to filter it by prefix.
+- For "what have I changed", pass `--changed` (`features`: `changed`) instead of asking git for a list yourself: the run knows the untracked and the deleted files, tells what became of each (`change`), and with `--tree selection` costs what the changes cost. `ROOT` may be the directory the user works in, below the root of the repository.
 - To get the document, let `cfc` write it to a file (`-o`, atomically) and read `output` from the JSON, or ask for it in the JSON (`--include-document`) if it is small enough to be held twice. To learn only its size and token count, pass neither.
 - To cancel, send SIGTERM or SIGINT and wait for the process: it ends with 130 and leaves no partial file. Killing it outright (SIGKILL, `destroyForcibly`) may leave a temporary file beside the output file.
 - On Windows, to cancel is to send a console event, **Ctrl-C or Ctrl-Break: `cfc` handles both alike**. Which of the two a tool can send depends on how it started the process, not on `cfc`. Ctrl-C (`CTRL_C_EVENT`) goes to every process attached to a console; it is what the usual graceful stop of JVM tooling sends (that of the IntelliJ Platform among them), and it cancels the run. Ctrl-Break (`CTRL_BREAK_EVENT`) is the event that can be sent to one process group, so it is the one to use for a child that was started in a group of its own (`CREATE_NEW_PROCESS_GROUP`): Windows starts such a process with Ctrl-C switched off. `Process.destroy()` of the JVM sends neither on Windows: it ends the process outright, like `destroyForcibly`, and a temporary file may stay beside the output file.
