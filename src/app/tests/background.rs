@@ -31,10 +31,13 @@ async fn a_cancel_sent_right_after_a_rescan_cancels_that_rescan() {
 }
 
 /// However a rescan and the cancel behind it are timed: no scan is running
-/// afterwards, and the list is as far as the scan got. It is empty if the cancel
-/// came before the scan had listed anything, it is the first level or more if the
-/// cancel came later, and it is complete (and says so) only if the scan was
-/// through before the cancel came.
+/// afterwards, the list is as far as the scan got, and the status fits the list.
+/// The list is empty if the cancel came before the scan had listed anything, and
+/// it is the first level or more if the cancel came later; the scan is noted as
+/// cancelled then. If the walk of the scan was through before the cancel came, the
+/// list is complete and the scan is noted as complete, with the number of items of
+/// that list: whether the scan had also been reported as complete by then or not
+/// (see `AppState::cancel_current_scan`), nothing of it was cut short.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_cancel_after_a_rescan_leaves_the_list_as_far_as_the_scan_got() {
     for round in 0..30 {
@@ -66,6 +69,11 @@ async fn a_cancel_after_a_rescan_leaves_the_list_as_far_as_the_scan_got() {
         if state.is_fully_scanned {
             // The scan had its list together; there was nothing left to keep from it.
             assert_eq!(listed, ["a.txt", "main.rs", "src"], "round {round}");
+            assert_eq!(
+                state.status,
+                StatusNotice::IndexingComplete { visible_items: 3 },
+                "round {round}"
+            );
         } else {
             assert_eq!(state.status, StatusNotice::ScanCancelled, "round {round}");
             assert!(
@@ -355,8 +363,9 @@ async fn a_cancel_sent_right_after_a_drop_cancels_the_drop() {
     }
 }
 
-/// However a drop and the cancel behind it are timed: the scan ends cancelled,
-/// and the directory that is loaded is whole. It is the previous one, untouched,
+/// However a drop and the cancel behind it are timed: no scan is running
+/// afterwards, the status fits the list (cancelled, or complete if the walk was
+/// through), and the directory that is loaded is whole. It is the previous one, untouched,
 /// if the cancel came before the scan had found the dropped path, and the
 /// dropped one (as far as the scan got) otherwise; never a mixture.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -389,12 +398,16 @@ async fn a_cancel_after_a_drop_leaves_one_of_the_two_directories_loaded() {
         } else {
             assert_eq!(loaded, second.path(), "round {round}");
             let state = harness.state.lock();
-            // Cancelled, unless the scan was through before the cancel came.
-            assert!(
-                state.status == StatusNotice::ScanCancelled || state.is_fully_scanned,
-                "round {round}: {:?}",
-                state.status
-            );
+            // Cancelled, unless the walk of the scan was through before the cancel
+            // came: the list is complete then, and the status says that.
+            let expected = if state.is_fully_scanned {
+                StatusNotice::IndexingComplete {
+                    visible_items: state.filtered_file_list().len(),
+                }
+            } else {
+                StatusNotice::ScanCancelled
+            };
+            assert_eq!(state.status, expected, "round {round}");
             // Nothing of the previous directory is left.
             assert!(state.selected_files.is_empty(), "round {round}");
             assert!(state.search_query.is_empty(), "round {round}");

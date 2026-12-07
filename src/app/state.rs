@@ -238,9 +238,10 @@ pub enum StatusNotice {
     /// Nothing has happened yet (or the directory was reset).
     #[default]
     Ready,
-    /// The scan was cancelled before it completed.
+    /// The scan was cancelled before its file list was complete.
     ScanCancelled,
-    /// A full scan completed.
+    /// A full scan completed: its file list is complete. That is also what a scan
+    /// ends as that is cancelled after its walk, see [`AppState::cancel_current_scan`].
     IndexingComplete {
         /// The number of items of the filtered list at that moment.
         visible_items: usize,
@@ -519,6 +520,20 @@ pub struct AppState {
     levels_before_walk: Option<Vec<(PathBuf, Vec<FileItem>)>>,
     /// Set while the current scan has not yet found the path it is to open.
     opening: Option<PendingOpen>,
+    /// `true` while the scan that is running has its walk behind it: the file list is
+    /// the complete one of that scan (`is_fully_scanned` alone does not say so, it is
+    /// also `true` while a re-scan or an opening has not touched the list of the scan
+    /// before). What is left of such a scan is the repeated content search, see
+    /// [`AppState::cancel_current_scan`].
+    walk_ended: bool,
+    /// `true` once the content search the running scan repeats on its complete list
+    /// has ended (or was not needed), see [`AppState::repeated_search_has_ended`].
+    /// The scan is reported as complete right after that.
+    search_repeated: bool,
+    /// `true` from a cancellation that ended a scan as complete while a content query
+    /// was active until a content search has ended, see
+    /// [`AppState::recount_after_content_search`].
+    completion_awaits_search: bool,
     /// The content generation that is currently in progress, if any.
     generation: RunSlot,
     /// The document the UI shows as generated output, see
@@ -587,6 +602,9 @@ impl AppState {
             ahead_of_walk: None,
             levels_before_walk: None,
             opening: None,
+            walk_ended: false,
+            search_repeated: false,
+            completion_awaits_search: false,
             generation: RunSlot::default(),
             generated_document: None,
             content_search: RunSlot::default(),
@@ -615,6 +633,9 @@ impl AppState {
         self.opening = None;
         self.ahead_of_walk = None;
         self.levels_before_walk = Some(Vec::new());
+        self.walk_ended = false;
+        self.search_repeated = false;
+        self.completion_awaits_search = false;
         self.scan_progress = no_scan_progress();
         ScanToken(self.scan.begin())
     }
@@ -644,6 +665,9 @@ impl AppState {
         self.opening = Some(pending);
         self.ahead_of_walk = None;
         self.levels_before_walk = None;
+        self.walk_ended = false;
+        self.search_repeated = false;
+        self.completion_awaits_search = false;
         self.scan_progress = no_scan_progress();
         ScanToken(self.scan.begin())
     }
@@ -747,6 +771,8 @@ impl AppState {
         self.opening = None;
         self.ahead_of_walk = None;
         self.levels_before_walk = None;
+        self.walk_ended = false;
+        self.search_repeated = false;
         // The counters stay as the result of the scan; it works on no path any more.
         self.scan_progress.current_scanning_path.clear();
         true
@@ -756,6 +782,26 @@ impl AppState {
     ///
     /// A scan counts as active from `begin_scan` on, even before its task handle has
     /// been attached, so a cancellation issued in that window is not lost.
+    ///
+    /// What the cancellation is noted as depends on what it found left of the scan:
+    ///
+    /// * A scan that was still looking for its path or walking is cut short. The list
+    ///   is as far as the scan got (or the one of before), and the notice is
+    ///   [`StatusNotice::ScanCancelled`].
+    /// * A scan whose walk had ended has delivered everything a scan delivers: the
+    ///   list is complete and stays. It only counted as running because the content
+    ///   search was being repeated on that list, and that search is not cancelled
+    ///   with the scan (it belongs to the list, and its matches are applied when it
+    ///   ends). There is nothing the cancellation takes away, so the scan ends as
+    ///   what it is, complete: the notice is [`StatusNotice::IndexingComplete`] with
+    ///   the number of items that are visible now, and the counters of the scan stay
+    ///   as its result. "Scan cancelled." beside a complete list would tell the user
+    ///   that something is missing and send them to scan again for nothing. The
+    ///   number is brought up to date when the search has ended
+    ///   ([`AppState::recount_after_content_search`]), as the number of a scan that
+    ///   was left to complete is the one after that search. If the search has ended
+    ///   already (the cancellation came in the moment before the scan was reported
+    ///   as complete), the number is the final one and nothing is left to follow.
     pub fn cancel_current_scan(&mut self) {
         if !self.scan.cancel() {
             tracing::debug!("No active scan to cancel.");
@@ -765,9 +811,58 @@ impl AppState {
         self.opening = None;
         self.ahead_of_walk = None;
         self.levels_before_walk = None;
-        self.scan_progress = no_scan_progress();
-        self.status = StatusNotice::ScanCancelled;
-        tracing::info!("Scan cancelled.");
+        if std::mem::take(&mut self.walk_ended) {
+            self.scan_progress.current_scanning_path.clear();
+            self.status = StatusNotice::IndexingComplete {
+                visible_items: self.filtered_file_list().len(),
+            };
+            // Whether a search is still to deliver for this list: before the scan
+            // has repeated the search, a query says so (the search may not have
+            // begun yet); after that, only a search that is running (one for a
+            // query entered in the meantime).
+            self.completion_awaits_search = if std::mem::take(&mut self.search_repeated) {
+                self.content_search.is_active()
+            } else {
+                !is_blank(&self.content_search_query)
+            };
+            tracing::info!("Scan ended by a cancellation after its walk; the list is complete.");
+        } else {
+            self.scan_progress = no_scan_progress();
+            self.status = StatusNotice::ScanCancelled;
+            tracing::info!("Scan cancelled.");
+        }
+    }
+
+    /// Records that the scan identified by `token` has repeated the content search
+    /// on its complete list, i.e. that the search has ended or that there was none
+    /// to repeat. A cancellation that comes after this has no search of the scan to
+    /// wait for, see [`AppState::cancel_current_scan`]. Does nothing for a stale token.
+    pub fn repeated_search_has_ended(&mut self, token: &ScanToken) {
+        if self.is_current_scan(token) {
+            self.search_repeated = true;
+        }
+    }
+
+    /// To be called when a content search has ended and the filtered list is the one
+    /// it leaves (its matches applied, or the search failed or its query was
+    /// cleared), before the UI is told. If a cancellation has ended a scan as complete
+    /// while that search was still to deliver ([`AppState::cancel_current_scan`]),
+    /// the number of visible items it noted was the one before the search; here it
+    /// becomes the one of the list as it is now, so that the snapshot with the
+    /// matches carries the notice that fits them.
+    ///
+    /// Does nothing if the notice is no longer the one of that scan: another scan has
+    /// begun, the directory was closed, or something else has been noted since. And
+    /// it happens once: what is filtered after that search is not the business of
+    /// the scan, as for every scan that completed.
+    pub fn recount_after_content_search(&mut self) {
+        if !std::mem::take(&mut self.completion_awaits_search) {
+            return;
+        }
+        let visible_now = self.filtered_file_list().len();
+        if let StatusNotice::IndexingComplete { visible_items } = &mut self.status {
+            *visible_items = visible_now;
+        }
     }
 
     /// Returns a token for a lazy load of a single directory level of the current
@@ -1317,6 +1412,7 @@ impl AppState {
         self.loaded_dirs = loaded_dirs;
         self.active_ignore_patterns = active_patterns;
         self.is_fully_scanned = true;
+        self.walk_ended = true;
     }
 
     /// Adds `items`, the content of `directory` as a lazy load has listed it, to the
@@ -1623,6 +1719,7 @@ impl AppState {
         self.clear_preview();
         self.active_ignore_patterns.clear();
         self.is_fully_scanned = false;
+        self.completion_awaits_search = false;
         self.patterns_need_rescan = false;
         self.scan_progress = no_scan_progress();
         self.status = StatusNotice::Ready;

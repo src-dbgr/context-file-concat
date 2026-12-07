@@ -2,7 +2,7 @@
 //! topics share are here; the tests are grouped by topic in the files beside it.
 
 use super::*;
-use crate::app::test_support::{TestEventProxy, TestHarness, EVENT_TIMEOUT};
+use crate::app::test_support::{within, TestEventProxy, TestHarness, EVENT_TIMEOUT};
 use crate::app::view_model::generate_ui_state;
 use cfc_core::DEFAULT_MAX_FILE_SIZE;
 #[cfg(unix)] // Only the permission-based tests need it.

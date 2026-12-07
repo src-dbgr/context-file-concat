@@ -145,6 +145,10 @@ open.workspace = true
 cfc-test-support.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
+# The clock of the runtime that a test can stop (`tokio::time::pause`): how the tests
+# of the application wait for what they expect without a deadline on the wall clock,
+# see `within` in src/app/test_support.rs.
+tokio = { workspace = true, features = ["test-util"] }
 
 # macOS-only: native menu (src/platform/macos). Same objc2 generation as tao/wry.
 [target.'cfg(target_os = "macos")'.dependencies]
