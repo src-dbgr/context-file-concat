@@ -27,11 +27,25 @@ All four are the same core, so the same selection gives the same document everyw
 
 ## What the core does, everywhere
 
-- **Fast**: scanning, reading and token counting run in parallel and stream the document. The Linux kernel (97k files, 1.7 GB) with its token count takes about 4.5 s; code2prompt needs 57 s for the same (M3 Max).
+- **Fast**: scanning, reading and token counting run in parallel and stream the document, also for a repository of the size of the Linux kernel ([measured](#speed)).
 - **The way git sees it**: `.gitignore` and `.ignore` files apply, also those above the folder up to the root of its repository, together with `.git/info/exclude` and the global gitignore.
 - **Nothing that does not belong in a prompt**: `.git` and other version control metadata are never part of a document; binary and oversized files are left out and reported.
 - **Formats**: plain text, Markdown (fenced code blocks) or XML (CDATA), with or without the directory tree, and the token count in `cl100k_base`.
 - **Selections**: whole folders, single files, or a list of files and folders; filters by extension, name, content and glob patterns.
+
+### Speed
+
+One document of the whole repository, written to a file; median of the runs on an Apple M3 Max, with `cfc` 0.7.0, yek 0.26.0, repomix 1.19.0 and code2prompt 4.3.0:
+
+| | Counts tokens | VS Code (22k files, 330 MB) | Linux kernel (97k files, 1.7 GB) |
+| --- | --- | ---: | ---: |
+| `cfc` | no | 0.46 s | 1.87 s |
+| yek | no | 0.89 s | 3.43 s |
+| `cfc --tokens` | yes | 1.05 s | 3.74 s |
+| repomix (no secret scan) | yes | 4.37 s | fails |
+| code2prompt | yes | 9.54 s | 61.3 s |
+
+yek does not count tokens, and without a count it is a little faster than `cfc` is with one. `cfc` streams the document and needs 0.25 GiB of memory for the kernel, where yek and code2prompt need 6.8 to 8.3 GiB. repomix as installed, with its scan for secrets, takes 6.0 s for VS Code. Commands, settings, what differs between the tools and the limits of the comparison: **[docs/benchmarks.md](./docs/benchmarks.md)**; `scripts/bench.sh` repeats the measurement.
 
 ## The desktop app
 
@@ -160,7 +174,7 @@ git diff --name-only main | cfc . --files-from -     # the files a list names
 
 - **Selection**: `.gitignore` is respected, also the ones above `ROOT` up to the root of its repository (`--no-ignore-files` to see everything but `.git`); `--file` and `--files-from` take files and directories; `--ignore`, `--include`, `--file`, `--files-from`, `--ext`, `--name`, `--grep`, `--case-sensitive`, `--max-file-size`.
 - **Document**: `--format`, `--no-tree` or `--tree selection` (a tree of the selected files only), `--absolute`, `--no-header` or `--timestamp` (for a document that is the same on every run), `--max-output`.
-- **Streams**: the document goes to standard output or to `-o FILE`, a one-line summary to standard error (`-q` leaves it out). The document is streamed, also with `--tokens`: memory stays small however large it is (Linux kernel, 1.7 GB with token count: 0.3 GiB).
+- **Streams**: the document goes to standard output or to `-o FILE`, a one-line summary to standard error (`-q` leaves it out). The document is streamed, also with `--tokens`: memory stays small however large it is (see [Speed](#speed)).
 - **`-o FILE` is atomic**: the file is replaced only by a complete document. After a failure, Ctrl-C or SIGTERM there is no partial file. A `FILE` inside the project is left out of the document, so `cfc . -o context.txt` can be run again and again.
 - **Exit codes**: `0` success, `1` failure at run time, `2` invalid arguments, `3` the document would exceed `--max-output`, `130` interrupted or told to end, `141` the reader of standard output went away (`cfc . | head`, no message).
 
