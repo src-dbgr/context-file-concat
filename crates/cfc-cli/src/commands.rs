@@ -10,7 +10,7 @@ use crate::files_from;
 use crate::output::OutputFile;
 use crate::version::VersionOutput;
 use cfc_core::token_counter::{count_tokens, TokenCountingWriter};
-use cfc_core::{on_one_line, CancellationToken, Concat, ConcatPlan, CoreError, Report};
+use cfc_core::{on_one_line, CancellationToken, Concat, ConcatPlan, CoreError, Report, SkipReason};
 use cfc_interface::error::{ErrorKind, Failure};
 use cfc_interface::json::{ConcatOutput, PlanOutput, TokensOutput, Warning};
 use cfc_interface::summary;
@@ -100,9 +100,12 @@ pub fn concat(args: &ConcatArgs, context: &Context) -> Result<(), Failure> {
         context.diagnostics.warn(warning);
     }
 
+    // A run with a budget of tokens has counted the tokens of its document to
+    // fit the files: there is nothing left to count.
+    let count = args.tokens && plan.tokens().is_none();
     let generated = match destination {
-        Some(destination) => streamed(plan, destination, args.tokens, &context.cancel)?,
-        None => in_memory(plan, args.tokens, &context.cancel)?,
+        Some(destination) => streamed(plan, destination, count, &context.cancel)?,
+        None => in_memory(plan, count, &context.cancel)?,
     };
 
     let Generated {
@@ -119,6 +122,7 @@ pub fn concat(args: &ConcatArgs, context: &Context) -> Result<(), Failure> {
                 .with_document(document.as_deref()),
         );
     }
+    tell_what_did_not_fit(&report, context);
     context.diagnostics.tell(|| {
         let mut summary = summary::of_run(&report, tokens);
         if let Some(output) = &output {
@@ -127,6 +131,40 @@ pub fn concat(args: &ConcatArgs, context: &Context) -> Result<(), Failure> {
         summary
     });
     Ok(())
+}
+
+/// The most files a run names one by one for not fitting its budget of tokens;
+/// `cfc plan` and `--json` name all of them.
+const NAMED_OVER_BUDGET: usize = 20;
+
+/// Says which files a run with a budget of tokens has left out for not fitting
+/// it: the first of them by name, the rest by their number.
+fn tell_what_did_not_fit(report: &Report, context: &Context) {
+    let over_budget = || {
+        report
+            .files
+            .iter()
+            .filter(|file| file.skipped == Some(SkipReason::OverBudget))
+    };
+    for file in over_budget().take(NAMED_OVER_BUDGET) {
+        context.diagnostics.tell(|| {
+            format!(
+                "left out ({}): {}",
+                SkipReason::OverBudget.name(),
+                file.display_path
+            )
+        });
+    }
+    let unnamed = over_budget().count().saturating_sub(NAMED_OVER_BUDGET);
+    if unnamed > 0 {
+        context.diagnostics.tell(|| {
+            format!(
+                "left out ({}): {unnamed} more files (`cfc plan` with the same arguments \
+                 names them all)",
+                SkipReason::OverBudget.name()
+            )
+        });
+    }
 }
 
 /// What a run of `concat` has produced.

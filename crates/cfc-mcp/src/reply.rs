@@ -123,6 +123,14 @@ pub fn hint(kind: ErrorKind, roots: &str) -> Option<String> {
              the list of its files, which is sent as text and as structured content."
                 .to_string(),
         ),
+        ErrorKind::TokenBudgetTooSmall => Some(
+            "The document takes `tokens_needed` tokens before its first file: for its \
+             directory tree, the list of the changes and their diff. Pass a `token_budget` \
+             above that, or make that part smaller: `tree_scope`: `selection` (the default \
+             with a budget) or `tree`: false instead of a tree of the project, `diff`: false, \
+             a narrower selection of changed files."
+                .to_string(),
+        ),
         ErrorKind::OutsideProject => Some(format!(
             "This server reads only what lies inside {roots}, and follows no link that leads \
              out of a project. A path that leaves these directories is refused even if it \

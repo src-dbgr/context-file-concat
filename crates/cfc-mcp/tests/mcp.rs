@@ -1966,3 +1966,108 @@ fn no_transport_of_a_repository_is_run() {
         assert!(!marker.exists(), "a transport was run");
     }
 }
+
+// --- a budget of tokens --------------------------------------------------------
+
+/// The tokens of `text`, as the core counts them.
+fn tokens_of(text: &str) -> u64 {
+    cfc_core::token_counter::count_tokens(text, &cfc_core::CancellationToken::new()).unwrap() as u64
+}
+
+/// `token_budget` is the budget of the facade, for `plan` and for `concat` alike:
+/// the document of the files that fit, with the tree of the selection unless
+/// another is asked for, and what did not fit named with its reason.
+#[test]
+fn a_budget_of_tokens_is_that_of_the_facade() {
+    let fixture = Fixture::new();
+    let root = fixture.project();
+    fs::write(root.join("Cargo.lock"), "version = 4\n".repeat(40)).unwrap();
+    let mut client = fixture.client();
+    let of_the_selection = || facade(&root).tree_scope(TreeScope::Selection);
+    let whole = of_the_selection().run().unwrap();
+    let all = tokens_of(&whole.document);
+    let expected = of_the_selection().token_budget(all - 1).run().unwrap();
+    let used = tokens_of(&expected.document);
+    assert!(used < all);
+
+    let result = client.call(
+        "concat",
+        json!({"root": "project", "token_budget": all - 1}),
+    );
+    let (texts, summary) = result.succeeded();
+    assert_eq!(texts[0], expected.document);
+    assert_eq!(summary["token_budget"], all - 1);
+    assert_eq!(
+        summary["tokens"],
+        json!({"encoding": "cl100k_base", "count": used})
+    );
+    assert_eq!(
+        files_where(summary, |file| file["skipped"]["reason"] == "over_budget"),
+        ["Cargo.lock"]
+    );
+    assert_eq!(embedded(summary).len(), 5);
+    // Counted on request as well: the count is the one of the run.
+    let counted = client.call(
+        "concat",
+        json!({"root": "project", "token_budget": all - 1, "count_tokens": true}),
+    );
+    assert_eq!(counted.succeeded().1["tokens"], summary["tokens"]);
+
+    // The plan of that call: the same files, the tokens and the size of its
+    // document.
+    let result = client.call("plan", json!({"root": "project", "token_budget": all - 1}));
+    let (texts, plan) = result.succeeded();
+    assert_eq!(plan["files"], summary["files"]);
+    assert_eq!(plan["tokens"], summary["tokens"]);
+    assert_eq!(plan["token_budget"], all - 1);
+    assert_eq!(plan["estimated_bytes"], expected.document.len());
+    assert_eq!(plan["counts"], json!({"selected": 5, "left_out": 2}));
+    assert!(
+        texts[0].contains(&format!(
+            "{used} tokens (cl100k_base) of a budget of {}, 1 files over the budget",
+            all - 1
+        )),
+        "{}",
+        texts[0]
+    );
+
+    // Room for everything: the document of a call without a budget and with the
+    // tree of the selection. The tree of the project, if it is asked for.
+    let result = client.call(
+        "concat",
+        json!({"root": "project", "token_budget": 100_000}),
+    );
+    assert_eq!(result.succeeded().0[0], whole.document);
+    let result = client.call(
+        "concat",
+        json!({"root": "project", "token_budget": 100_000, "tree_scope": "project"}),
+    );
+    let of_the_project = facade(&root).run().unwrap();
+    assert_eq!(result.succeeded().0[0], of_the_project.document);
+    // A call without a budget says nothing about one.
+    let result = client.call("concat", json!({"root": "project"}));
+    let summary = result.succeeded().1;
+    assert!(summary.get("token_budget").is_none() && summary["tokens"].is_null());
+    let result = client.call("plan", json!({"root": "project"}));
+    let plan = result.succeeded().1;
+    assert!(plan.get("token_budget").is_none() && plan.get("tokens").is_none());
+
+    // A budget the document does not fit without a file, and one that is none.
+    let none = of_the_selection().only_files([""; 0]).run().unwrap();
+    let needed = tokens_of(&none.document);
+    for tool in ["plan", "concat"] {
+        let result = client.call(tool, json!({"root": "project", "token_budget": needed - 1}));
+        let (error, hint) = result.failed("token_budget_too_small");
+        assert_eq!(error["token_budget"], needed - 1);
+        assert_eq!(error["tokens_needed"], needed);
+        assert!(hint.is_some_and(|hint| hint.contains("tokens_needed")));
+        client
+            .call(tool, json!({"root": "project", "token_budget": "many"}))
+            .failed("usage");
+        client
+            .call(tool, json!({"root": "project", "token_budget": -1}))
+            .failed("usage");
+    }
+    let result = client.call("concat", json!({"root": "project", "token_budget": needed}));
+    assert_eq!(result.succeeded().0[0], none.document);
+}
