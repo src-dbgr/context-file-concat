@@ -2155,3 +2155,176 @@ fn a_run_that_is_told_to_end_removes_what_it_was_writing() {
         );
     }
 }
+
+// --- the changed files ---------------------------------------------------------
+
+/// The project of these tests as a repository with one commit, and a working tree
+/// in which a file was modified, one deleted, one renamed and one added. `None`
+/// on a machine without git.
+fn changed_project() -> Option<(TempDir, PathBuf)> {
+    let (dir, root) = project();
+    let repository = cfc_test_support::repository::Repository::init(&root)?;
+    repository.commit_all("first");
+    repository.git(&["tag", "v1"]);
+    repository.write("notes.txt", "main points\nand more\n");
+    fs::remove_file(root.join("docs/guide.md")).unwrap();
+    repository.git(&["mv", "src/lib.rs", "src/library.rs"]);
+    repository.write("src/new file \u{fc}.rs", "fn new() {}\n");
+    repository.write("target/more.log", "built again\n");
+    Some((dir, root))
+}
+
+/// The files of a result with what became of each: `kind path`, with the name a
+/// renamed file had.
+fn changes(result: &Value) -> Vec<String> {
+    result["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| {
+            let mut line = format!(
+                "{} {}",
+                file["change"]["kind"].as_str().unwrap(),
+                file["relative_path"].as_str().unwrap()
+            );
+            if let Some(from) = file["change"]["from"].as_str() {
+                line += &format!(" <- {from}");
+            }
+            line
+        })
+        .collect()
+}
+
+#[test]
+fn the_changed_files_are_those_git_tells_and_the_document_is_that_of_the_facade() {
+    use cfc_core::ChangedFiles;
+    let Some((_dir, root)) = changed_project() else {
+        return;
+    };
+    let expected = [
+        "deleted docs/guide.md",
+        "modified notes.txt",
+        "renamed src/library.rs <- src/lib.rs",
+        "untracked src/new file \u{fc}.rs",
+    ];
+
+    let run = cfc(at(&root, &["--changed", "--json"]));
+    let result = run.succeeded().json();
+    assert_eq!(changes(&result), expected);
+    assert_eq!(result["counts"], json!({"embedded": 3, "skipped": 1}));
+    let deleted = &result["files"][0];
+    assert_eq!(deleted["in_document"], false);
+    assert_eq!(deleted["size"], Value::Null);
+    assert_eq!(deleted["skipped"], json!({"reason": "deleted"}));
+    // A run that is not asked for the changes says nothing about them.
+    let run = cfc(at(&root, &["--json"]));
+    for file in run.succeeded().json()["files"].as_array().unwrap() {
+        assert!(file.get("change").is_none(), "{file}");
+    }
+
+    // The plan of the run: the same files, and what is left out on standard error.
+    let mut arguments = vec!["plan".into()];
+    arguments.extend(at(&root, &["--changed", "--json"]));
+    assert_eq!(changes(&cfc(arguments).succeeded().json()), expected);
+    let mut arguments = vec!["plan".into()];
+    arguments.extend(at(&root, &["--changed"]));
+    let run = cfc(arguments);
+    assert_eq!(
+        run.succeeded().stdout().replace('\\', "/"),
+        "project/notes.txt\nproject/src/library.rs\nproject/src/new file \u{fc}.rs\n"
+    );
+    let stderr = run.stderr.replace('\\', "/");
+    assert!(
+        stderr.contains("cfc: left out (deleted): project/docs/guide.md\n"),
+        "{stderr}"
+    );
+
+    // The document, with the diff and without it, in every format.
+    for format in Format::ALL {
+        for diff in [false, true] {
+            let mut options = vec!["--changed", "--format", format.name(), "--no-tree"];
+            if diff {
+                options.push("--diff");
+            }
+            let run = cfc(at(&root, &options));
+            let expected = facade(&root)
+                .changed(ChangedFiles::in_working_tree().with_diff(diff))
+                .format(*format)
+                .tree(false)
+                .run()
+                .unwrap();
+            assert_eq!(run.succeeded().stdout(), expected.document, "{format}");
+            assert_eq!(
+                expected.document.contains("+and more\n"),
+                diff,
+                "{}",
+                expected.document
+            );
+        }
+    }
+
+    // The other filters narrow the changes down.
+    let run = cfc(at(&root, &["--changed", "--ext", "rs", "--json"]));
+    assert_eq!(
+        changes(&run.succeeded().json()),
+        [
+            "renamed src/library.rs <- src/lib.rs",
+            "untracked src/new file \u{fc}.rs"
+        ]
+    );
+
+    // Since a revision: nothing was committed since the tag, so the same; and a
+    // directory of the repository has the changes below it.
+    let run = cfc(at(&root, &["--changed", "--since", "v1", "--json"]));
+    assert_eq!(changes(&run.succeeded().json()), expected);
+    let run = cfc(at(&root.join("src"), &["--changed", "--diff", "--json"]));
+    assert_eq!(
+        changes(&run.succeeded().json()),
+        [
+            "renamed library.rs <- lib.rs",
+            "untracked new file \u{fc}.rs"
+        ]
+    );
+}
+
+#[test]
+fn what_git_cannot_tell_fails_the_run() {
+    let Some((dir, root)) = changed_project() else {
+        return;
+    };
+    // A revision that names no commit, and one that would be an option of git.
+    for revision in ["--since=nope", "--since=-x", "--since=--output=written.txt"] {
+        let run = cfc(at(&root, &["--changed", revision, "--diff", "--json"]));
+        let error = run.json_error(2, "invalid_revision");
+        assert_eq!(error["path"], Value::Null);
+    }
+    assert!(!root.join("written.txt").exists());
+    let run = cfc(at(&root, &["--changed", "--since=nope"]));
+    assert_eq!(run.code, Some(2));
+    assert_eq!(
+        run.stderr,
+        "cfc: Not a revision of the repository: `nope`\n"
+    );
+
+    // The revision and the diff are about the changed files.
+    for alone in [&["--since", "v1"][..], &["--diff"]] {
+        let mut options = alone.to_vec();
+        options.push("--json");
+        cfc(at(&root, &options)).json_error(2, "usage");
+    }
+
+    // A directory in no repository. (A temporary directory lies in none, unless
+    // somebody has made the directory it is in one.)
+    let plain = dir.path().join("plain");
+    fs::create_dir(&plain).unwrap();
+    fs::write(plain.join("a.txt"), "a\n").unwrap();
+    let run = cfc(at(&plain, &["--changed", "--json"]));
+    if run.code != Some(0) {
+        let error = run.json_error(1, "git");
+        assert!(error["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Not in a git repository: "));
+        assert!(error["path"].as_str().unwrap().ends_with("plain"));
+    }
+}

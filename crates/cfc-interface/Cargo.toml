@@ -22,11 +22,14 @@ default = []
 # its answers look like (the output schemas of the tools of the MCP server).
 schema = ["dep:schemars"]
 
+# The options of a run include the one that asks for the changed files, which the
+# core answers by asking git (its feature `git`).
 [dependencies]
-cfc-core.workspace = true
+cfc-core = { workspace = true, features = ["git"] }
 serde.workspace = true
 schemars = { workspace = true, optional = true }
 
 [dev-dependencies]
+cfc-test-support.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

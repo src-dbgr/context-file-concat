@@ -27,11 +27,16 @@ pub fn of(kind: ErrorKind) -> u8 {
         | ErrorKind::InvalidPattern
         | ErrorKind::OutsideProject
         | ErrorKind::NotAFile
-        | ErrorKind::VcsMetadata => USAGE,
+        | ErrorKind::VcsMetadata
+        | ErrorKind::InvalidRevision => USAGE,
         ErrorKind::OutputTooLarge => OUTPUT_TOO_LARGE,
         ErrorKind::Cancelled => INTERRUPTED,
         ErrorKind::ClosedPipe => CLOSED_PIPE,
-        ErrorKind::Io | ErrorKind::Write | ErrorKind::InvalidUtf8 | ErrorKind::Internal => FAILURE,
+        ErrorKind::Io
+        | ErrorKind::Write
+        | ErrorKind::InvalidUtf8
+        | ErrorKind::Git
+        | ErrorKind::Internal => FAILURE,
     }
 }
 
@@ -49,6 +54,8 @@ mod tests {
         assert_eq!(of(ErrorKind::OutputTooLarge), 3);
         assert_eq!(of(ErrorKind::Cancelled), 130);
         assert_eq!(of(ErrorKind::Io), 1);
+        assert_eq!(of(ErrorKind::InvalidRevision), 2);
+        assert_eq!(of(ErrorKind::Git), 1);
         assert_eq!(of(ErrorKind::ClosedPipe), 141);
     }
 }

@@ -7,7 +7,8 @@
 //! document is laid out: every option is handed to the method of [`Concat`] that it
 //! names, and what is not set keeps the default of the facade.
 
-use cfc_core::{Boundary, CancellationToken, Concat, Format, Header, TreeScope};
+use crate::error::Failure;
+use cfc_core::{Boundary, CancellationToken, ChangedFiles, Concat, Format, Header, TreeScope};
 use std::path::PathBuf;
 
 /// The options of a run. A plan and a run that are made of the same options are a
@@ -42,6 +43,12 @@ pub struct RunOptions {
     /// file is a candidate, which is not "none of them"; a list that names no file
     /// is a list, and none of them is one.
     pub files: Option<Vec<PathBuf>>,
+    /// Embed only the files that have changed, as git tells them
+    /// ([`Concat::changed`]): in the working tree, or since a revision, with their
+    /// diff in the document or without. `None`: whether a file has changed is not
+    /// asked. A front end makes it of what its caller wrote with
+    /// [`changed_files`].
+    pub changed: Option<ChangedFiles>,
     /// The extensions a file has to have one of. None: any.
     pub extensions: Vec<String>,
     /// The text the name of a file has to contain.
@@ -86,6 +93,7 @@ impl RunOptions {
             parent_ignore_files_within: None,
             include: Vec::new(),
             files: None,
+            changed: None,
             extensions: Vec::new(),
             name_contains: None,
             content_contains: None,
@@ -128,6 +136,9 @@ impl RunOptions {
         if let Some(files) = &self.files {
             concat = concat.only_files(files);
         }
+        if let Some(changed) = &self.changed {
+            concat = concat.changed(changed.clone());
+        }
         // What is not given keeps the default of the facade.
         if let Some(bytes) = self.max_file_size {
             concat = concat.max_file_size(bytes);
@@ -139,9 +150,43 @@ impl RunOptions {
     }
 }
 
+/// The option [`RunOptions::changed`], made of the three things a caller writes
+/// for it in every front end: whether the run is over the changed files
+/// (`changed`), the revision they are told from (`since`), and whether the
+/// document shows their diff (`diff`).
+///
+/// The revision and the diff say something about the changed files, so they need
+/// the first: asked for without it, they are a mistake of the caller
+/// ([`ErrorKind::Usage`](crate::error::ErrorKind::Usage)), not a wish that is
+/// passed over. `changed`, `since` and `diff` are the words of the message; a
+/// front end names its options after them.
+pub fn changed_files(
+    changed: bool,
+    since: Option<&str>,
+    diff: bool,
+) -> Result<Option<ChangedFiles>, Failure> {
+    if !changed {
+        return match (since, diff) {
+            (None, false) => Ok(None),
+            (Some(_), _) => Err(Failure::usage(
+                "`since` names the revision the changed files are told from: it needs `changed`",
+            )),
+            (None, true) => Err(Failure::usage(
+                "`diff` shows how the changed files have changed: it needs `changed`",
+            )),
+        };
+    }
+    let mut request = ChangedFiles::in_working_tree().with_diff(diff);
+    if let Some(revision) = since {
+        request = request.since(revision);
+    }
+    Ok(Some(request))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ErrorKind;
     use cfc_core::CoreError;
     use std::fs;
     use std::path::Path;
@@ -243,6 +288,59 @@ mod tests {
             options.to_concat(&cancel).run().unwrap_err(),
             CoreError::Cancelled
         );
+    }
+
+    /// What a caller writes about the changed files is one option, or a mistake.
+    #[test]
+    fn the_revision_and_the_diff_need_the_changed_files() {
+        assert_eq!(changed_files(false, None, false), Ok(None));
+        assert_eq!(
+            changed_files(true, None, false),
+            Ok(Some(ChangedFiles::in_working_tree()))
+        );
+        assert_eq!(
+            changed_files(true, Some("v1"), true),
+            Ok(Some(
+                ChangedFiles::in_working_tree().since("v1").with_diff(true)
+            ))
+        );
+        for (since, diff) in [(Some("v1"), false), (None, true), (Some("v1"), true)] {
+            let error = changed_files(false, since, diff).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Usage);
+            assert!(error.message.ends_with("it needs `changed`"));
+        }
+    }
+
+    /// The changed files are those the facade is asked for.
+    #[test]
+    fn the_changed_files_are_left_to_the_facade() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(repository) =
+            cfc_test_support::repository::Repository::init(&dir.path().join("project"))
+        else {
+            return;
+        };
+        repository.write("a.txt", "one\n");
+        repository.write("b.txt", "one\n");
+        repository.commit_all("first");
+        repository.write("a.txt", "two\n");
+        let changed = ChangedFiles::in_working_tree().with_diff(true);
+        let options = RunOptions {
+            changed: Some(changed.clone()),
+            header: Header::None,
+            ..RunOptions::new(repository.root())
+        };
+        let expected = Concat::new(repository.root())
+            .header(Header::None)
+            .changed(changed)
+            .run()
+            .unwrap();
+
+        let output = options.to_concat(&never()).run().unwrap();
+        assert_eq!(output.document, expected.document);
+        assert_eq!(output.report, expected.report);
+        assert_eq!(output.report.files.len(), 1);
+        assert!(output.document.contains("-one\n+two\n"));
     }
 
     /// No list of files: all of them are candidates. A list, even one that names
