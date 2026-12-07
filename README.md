@@ -207,6 +207,14 @@ cfc . --json --tokens -o ~/context.txt
 
 **Install**: download `cfc-x.x.x-<target>.tar.gz` (`.zip` for Windows) for your platform from the [releases page](https://github.com/src-dbgr/context-file-concat/releases/latest) (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-musl` (static, runs on any distribution), `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`), unpack it and put `cfc` (and `cfc-mcp`, the [MCP server](#mcp-server-for-ai-agents) in the same archive) on your `PATH`. `SHA256SUMS` holds the checksums of all downloads (`sha256sum -c SHA256SUMS --ignore-missing`). On macOS remove the quarantine of the download first: `xattr -d com.apple.quarantine cfc`. Or build it, which needs the Rust toolchain only: `cargo build --release --locked -p cfc-cli` (the binary is `target/release/cfc`).
 
+With [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) the download is one line, without compiling (`cfc-mcp` likewise, as the crate `cfc-mcp`):
+
+```sh
+cargo binstall --git https://github.com/src-dbgr/context-file-concat cfc-cli
+```
+
+Once set up, Homebrew (`brew install src-dbgr/tap/cfc`) and winget (`winget install src-dbgr.cfc`) install `cfc` and `cfc-mcp` as well; **neither is set up yet**, so neither command works today. See [docs/cli.md](./docs/cli.md#package-managers).
+
 ## MCP server (for AI agents)
 
 `cfc-mcp` is `cfc` as a server of the [Model Context Protocol](https://modelcontextprotocol.io): an AI agent (Claude Code, Claude Desktop, the AI Assistant of the JetBrains IDEs, Cursor, ...) calls it as a set of tools to put the files of a project into its context.
