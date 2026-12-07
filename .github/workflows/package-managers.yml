@@ -136,7 +136,7 @@ jobs:
           # Never back to an older version: a run for an old tag (started by hand,
           # or run again) leaves a tap that is further alone.
           if [ -f Formula/cfc.rb ]; then
-            current=$(sed -n 's/^  version "\(.*\)"$/\1/p' Formula/cfc.rb)
+            current=$("$GITHUB_WORKSPACE/scripts/homebrew-formula.sh" --version-of Formula/cfc.rb)
             newest=$(printf '%s\n' "$current" "$VERSION" | sort -V | tail -n 1)
             if [ -n "$current" ] && [ "$current" != "$VERSION" ] && [ "$newest" = "$current" ]; then
               echo "::notice title=Homebrew tap not updated::The tap has cfc $current, which is newer than $VERSION."
@@ -169,6 +169,10 @@ jobs:
       # Whether the secret is there, not the secret: only the step that hands the
       # manifest in is given it.
       HAS_WINGET_TOKEN: ${{ secrets.WINGET_TOKEN != '' }}
+      # The package and where winget-pkgs keeps it (scripts/winget-manifest.sh
+      # writes the manifest of it; the two are held against it below).
+      WINGET_PACKAGE: src-dbgr.cfc
+      WINGET_DIRECTORY: manifests/s/src-dbgr/cfc
       # komac hands a manifest in as a pull request. The checksum is that of
       # komac-<version>-x86_64-unknown-linux-gnu.tar.gz in its release.
       KOMAC_VERSION: 2.17.2
@@ -189,6 +193,8 @@ jobs:
       - name: Write the manifest
         run: |
           scripts/winget-manifest.sh "$VERSION" "$RUNNER_TEMP/SHA256SUMS" "$RUNNER_TEMP/winget"
+          grep -q -x "PackageIdentifier: $WINGET_PACKAGE" "$RUNNER_TEMP/winget/$WINGET_PACKAGE.yaml"
+          [ "$WINGET_DIRECTORY" = "manifests/${WINGET_PACKAGE:0:1}/${WINGET_PACKAGE//.//}" ]
           for file in "$RUNNER_TEMP"/winget/*.yaml; do
             echo "--- ${file##*/}"
             cat "$file"
@@ -198,8 +204,34 @@ jobs:
         if: env.HAS_WINGET_TOKEN != 'true'
         run: echo "::notice title=No pull request to winget::The secret WINGET_TOKEN is not set, so the manifest above was not handed in."
 
-      - name: Fetch komac
+      # Handing in is not something to do twice: a second run for a version would
+      # open a second pull request. So a version winget has, and one a pull request
+      # is open for, are left alone. Asked with the token of this run: both are
+      # public.
+      - name: Ask whether winget has the version or is about to
+        id: winget
         if: env.HAS_WINGET_TOKEN == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "submit=false" >> "$GITHUB_OUTPUT"
+          if answer=$(gh api "repos/microsoft/winget-pkgs/contents/$WINGET_DIRECTORY/$VERSION" --silent 2>&1); then
+            echo "::notice title=No pull request to winget::winget has $WINGET_PACKAGE $VERSION already."
+            exit 0
+          elif ! grep -q 'HTTP 404' <<<"$answer"; then
+            echo "::error::Could not ask microsoft/winget-pkgs for $WINGET_PACKAGE $VERSION: $answer"
+            exit 1
+          fi
+          open=$(gh pr list --repo microsoft/winget-pkgs --state open \
+            --search "$WINGET_PACKAGE $VERSION in:title" --json url --jq '.[].url')
+          if [ -n "$open" ]; then
+            echo "::notice title=No pull request to winget::A pull request for $WINGET_PACKAGE $VERSION is open already: $(tr '\n' ' ' <<<"$open")"
+            exit 0
+          fi
+          echo "submit=true" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch komac
+        if: steps.winget.outputs.submit == 'true'
         working-directory: ${{ runner.temp }}
         run: |
           curl --fail --silent --show-error --location --output komac.tar.gz \
@@ -219,8 +251,12 @@ jobs:
       # brought up to date is no reason to stop: the pull request is made of the
       # state of winget-pkgs, and if the fork is in the way after all, handing in
       # fails and says so.
+      #
+      # komac ends well also when it found no manifest it could read in the
+      # directory ("No valid packages to submit"), so its word is not taken for it:
+      # this fails unless what it wrote names the pull request.
       - name: Open the pull request
-        if: env.HAS_WINGET_TOKEN == 'true'
+        if: steps.winget.outputs.submit == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
           KOMAC_FORK_OWNER: ${{ github.repository_owner }}
@@ -228,4 +264,8 @@ jobs:
           if ! komac sync-fork; then
             echo "::warning title=winget::komac could not bring the fork of winget-pkgs up to date (see its message above); handing the manifest in all the same."
           fi
-          komac submit "$RUNNER_TEMP/winget" --yes
+          komac submit "$RUNNER_TEMP/winget" --yes 2>&1 | tee "$RUNNER_TEMP/komac.log"
+          if ! grep -q 'github\.com/microsoft/winget-pkgs/pull/' "$RUNNER_TEMP/komac.log"; then
+            echo "::error::komac ended without naming a pull request at microsoft/winget-pkgs (see its output above)."
+            exit 1
+          fi

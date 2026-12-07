@@ -77,10 +77,8 @@ for crate in cfc-cli:cfc cfc-mcp:cfc-mcp; do
     bin=${crate##*:}
 
     if [ "$version" != ci ]; then
-        named=$(cargo metadata --no-deps --format-version 1 |
-            jq -r --arg name "${crate%%:*}" '.packages[] | select(.name == $name) | .version')
-        if [ "$named" != "$version" ]; then
-            echo "$manifest: the version is $named, the archive is of $version" >&2
+        if ! scripts/crate-version.sh "${crate%%:*}" "$version"; then
+            echo "$manifest: the archive is of $version" >&2
             failed=1
         fi
     fi

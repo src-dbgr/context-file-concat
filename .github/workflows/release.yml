@@ -51,13 +51,11 @@ jobs:
       # version of the workspace, the archives carry that of the tag, and
       # `cargo binstall` asks for the archive of the version a manifest names. Said
       # here, before anything is built (scripts/check-binstall-metadata.sh says it
-      # again of every archive).
+      # again of every archive). CI reads the version the same way on every system.
       - name: Derive the asset names from the tag
         run: |
-          workspace=$(cargo metadata --no-deps --format-version 1 |
-            jq -r '.packages[] | select(.name == "cfc-cli") | .version')
-          if [ "$workspace" != "${GITHUB_REF_NAME#v}" ]; then
-            echo "::error::The tag $GITHUB_REF_NAME is not the version of the workspace, $workspace."
+          if ! scripts/crate-version.sh cfc-cli "${GITHUB_REF_NAME#v}"; then
+            echo "::error::The tag $GITHUB_REF_NAME is not the version of the workspace."
             exit 1
           fi
           echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"

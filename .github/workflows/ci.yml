@@ -108,6 +108,16 @@ jobs:
         env:
           INSTA_UPDATE: "no"
         run: cargo test --locked --workspace
+      # A release holds its tag against the version of the workspace before it
+      # builds, on each of these systems (release.yml). Read here the same way, and
+      # held against the version as Cargo.toml spells it, so that a release is not
+      # the first to do it (on Windows `jq` ends its lines with CR LF).
+      - name: The version of the workspace, as a release reads it
+        shell: bash
+        run: |
+          spelled=$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)
+          scripts/crate-version.sh cfc-cli "$spelled"
+          scripts/crate-version.sh cfc-mcp "$spelled"
       # The core alone, without the features the application switches on (`tokio`,
       # `serde`, `local-time`): it has to build, pass its tests and its example without
       # an async runtime and without naming serde or chrono among its dependencies
