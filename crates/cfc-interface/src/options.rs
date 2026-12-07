@@ -7,8 +7,11 @@
 //! document is laid out: every option is handed to the method of [`Concat`] that it
 //! names, and what is not set keeps the default of the facade.
 
+#[cfg(feature = "git")]
 use crate::error::Failure;
-use cfc_core::{Boundary, CancellationToken, ChangedFiles, Concat, Format, Header, TreeScope};
+#[cfg(feature = "git")]
+use cfc_core::ChangedFiles;
+use cfc_core::{Boundary, CancellationToken, Concat, Format, Header, TreeScope};
 use std::path::PathBuf;
 
 /// The options of a run. A plan and a run that are made of the same options are a
@@ -47,7 +50,8 @@ pub struct RunOptions {
     /// ([`Concat::changed`]): in the working tree, or since a revision, with their
     /// diff in the document or without. `None`: whether a file has changed is not
     /// asked. A front end makes it of what its caller wrote with
-    /// [`changed_files`].
+    /// [`changed_files`]. With the feature `git`.
+    #[cfg(feature = "git")]
     pub changed: Option<ChangedFiles>,
     /// The extensions a file has to have one of. None: any.
     pub extensions: Vec<String>,
@@ -93,6 +97,7 @@ impl RunOptions {
             parent_ignore_files_within: None,
             include: Vec::new(),
             files: None,
+            #[cfg(feature = "git")]
             changed: None,
             extensions: Vec::new(),
             name_contains: None,
@@ -136,6 +141,7 @@ impl RunOptions {
         if let Some(files) = &self.files {
             concat = concat.only_files(files);
         }
+        #[cfg(feature = "git")]
         if let Some(changed) = &self.changed {
             concat = concat.changed(changed.clone());
         }
@@ -159,7 +165,8 @@ impl RunOptions {
 /// the first: asked for without it, they are a mistake of the caller
 /// ([`ErrorKind::Usage`](crate::error::ErrorKind::Usage)), not a wish that is
 /// passed over. `changed`, `since` and `diff` are the words of the message; a
-/// front end names its options after them.
+/// front end names its options after them. With the feature `git`.
+#[cfg(feature = "git")]
 pub fn changed_files(
     changed: bool,
     since: Option<&str>,
@@ -183,9 +190,25 @@ pub fn changed_files(
     Ok(Some(request))
 }
 
+/// What the tree of a document shows ([`RunOptions::tree_scope`]) for a caller
+/// who has `chosen` or has not, in every front end.
+///
+/// The choice of the caller stands. Without one the tree is that of the project,
+/// unless the run is over the `changed` files: then it is that of the selection.
+/// Whoever asks what has changed wants to see that, a tree of everything else
+/// around it is as large as the project, and it is what makes such a run walk the
+/// project instead of the changed files (see [`Concat::tree_scope`]).
+pub fn tree_scope(chosen: Option<TreeScope>, changed: bool) -> TreeScope {
+    chosen.unwrap_or(match changed {
+        true => TreeScope::Selection,
+        false => TreeScope::default(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "git")]
     use crate::error::ErrorKind;
     use cfc_core::CoreError;
     use std::fs;
@@ -290,7 +313,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_tree_of_a_run_over_the_changed_files_is_that_of_the_selection_unless_chosen() {
+        assert_eq!(tree_scope(None, false), TreeScope::Project);
+        assert_eq!(tree_scope(None, true), TreeScope::Selection);
+        for changed in [false, true] {
+            for chosen in [TreeScope::Project, TreeScope::Selection] {
+                assert_eq!(tree_scope(Some(chosen), changed), chosen);
+            }
+        }
+    }
+
     /// What a caller writes about the changed files is one option, or a mistake.
+    #[cfg(feature = "git")]
     #[test]
     fn the_revision_and_the_diff_need_the_changed_files() {
         assert_eq!(changed_files(false, None, false), Ok(None));
@@ -312,6 +347,7 @@ mod tests {
     }
 
     /// The changed files are those the facade is asked for.
+    #[cfg(feature = "git")]
     #[test]
     fn the_changed_files_are_left_to_the_facade() {
         let dir = tempfile::tempdir().unwrap();

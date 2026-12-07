@@ -39,7 +39,9 @@ path = "src/main.rs"
 # failure) is the library cfc-interface.
 [dependencies]
 cfc-core.workspace = true
-cfc-interface.workspace = true
+# With the option that asks for the changed files (`--changed`), which makes the
+# core ask git.
+cfc-interface = { workspace = true, features = ["git"] }
 clap = { workspace = true, features = ["derive"] }
 # Ctrl-C cancels the run instead of killing the process (src/main.rs); with
 # `termination` SIGTERM and SIGHUP do the same, so that a tool that stops its child

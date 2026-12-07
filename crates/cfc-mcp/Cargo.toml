@@ -40,7 +40,7 @@ path = "src/main.rs"
 # like (`schema`: the output schemas of the tools).
 [dependencies]
 cfc-core = { workspace = true, features = ["tokio"] }
-cfc-interface = { workspace = true, features = ["schema"] }
+cfc-interface = { workspace = true, features = ["schema", "git"] }
 # The protocol: the server side, the macros that make tools of methods, and
 # standard input and output as the transport.
 rmcp = { workspace = true, features = ["server", "macros", "transport-io"] }
