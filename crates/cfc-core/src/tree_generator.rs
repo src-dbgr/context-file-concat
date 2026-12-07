@@ -1,5 +1,6 @@
 //! Generates an ASCII representation of a directory tree.
 
+use crate::one_line::{is_plain, on_one_line};
 use crate::{FileItem, IgnoreRules};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -112,35 +113,19 @@ pub(crate) fn items_of_selection(root: &Path, selected: &[PathBuf]) -> Vec<FileI
     items
 }
 
-/// The name of an entry as a tree shows it: on one line, whatever the name holds.
-///
-/// A tree is a layout of lines, one entry per line, and a file name may hold a
-/// line end or any other control character (every byte but `/` and NUL is allowed
-/// in one). Written as it is, such a name breaks its line in two, the second of
-/// which looks like an entry that is not there; an escape sequence in a name does
-/// to a terminal whatever it says. So a control character is shown the way Rust
-/// writes it in a string, and so are the two characters Unicode has for the end of
-/// a line: a line feed as `\n`, a carriage return as `\r`, a tab as `\t`, any
-/// other by its number (`\u{1b}`, `\u{2028}`). Every other character is shown as
-/// it is, a backslash included: the tree is for a reader, and a name is taken from
-/// the paths of the files (the report of a run, the JSON of the tools), not from
-/// the tree.
+/// The name of an entry as a tree shows it: on one line, whatever the name holds
+/// ([`on_one_line`]).
 ///
 /// What is not valid Unicode in a name is replaced (U+FFFD), as everywhere a path
 /// is shown.
 pub(crate) fn shown_name(name: &OsStr) -> Cow<'_, str> {
-    let name = name.to_string_lossy();
-    if is_plain(name.as_bytes()) || !name.chars().any(breaks_a_line) {
-        return name;
+    match name.to_string_lossy() {
+        Cow::Borrowed(name) => on_one_line(name),
+        Cow::Owned(name) => match on_one_line(&name) {
+            Cow::Owned(shown) => Cow::Owned(shown),
+            Cow::Borrowed(_) => Cow::Owned(name),
+        },
     }
-    let mut shown = String::with_capacity(name.len() + 8);
-    for character in name.chars() {
-        match breaks_a_line(character) {
-            true => push_escaped(&mut shown, character),
-            false => shown.push(character),
-        }
-    }
-    Cow::Owned(shown)
 }
 
 /// How many bytes [`shown_name`] makes of `name`, for whoever wants to know how
@@ -149,29 +134,6 @@ pub(crate) fn shown_name_len(name: &OsStr) -> usize {
     match is_plain(name.as_encoded_bytes()) {
         true => name.len(),
         false => shown_name(name).len(),
-    }
-}
-
-/// `true` if `name` is made of printable ASCII characters and nothing else, as
-/// nearly every name is: it is shown as it is, and there is nothing to decode to
-/// know that. (The trees of large projects have a hundred thousand names.)
-fn is_plain(name: &[u8]) -> bool {
-    name.iter().all(|byte| (0x20..0x7f).contains(byte))
-}
-
-/// `true` for a character that must not be written into a line of a tree as it is:
-/// a control character, or one of the separators of lines and paragraphs.
-fn breaks_a_line(character: char) -> bool {
-    character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
-}
-
-/// Adds `character`, one that breaks a line, to `shown` in its escaped form:
-/// `\n`, `\r` and `\t` for the three that have a short one, the number for the
-/// others (`\u{1b}`).
-fn push_escaped(shown: &mut String, character: char) {
-    match character {
-        '\n' | '\r' | '\t' => shown.extend(character.escape_default()),
-        other => shown.extend(other.escape_unicode()),
     }
 }
 

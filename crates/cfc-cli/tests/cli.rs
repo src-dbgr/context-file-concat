@@ -398,6 +398,199 @@ fn a_repository_is_scanned_the_way_git_sees_it() {
     assert_eq!(embedded(&backend, &named), [".env"]);
 }
 
+/// A command that runs in a home directory of the test, for `cfc` and for git
+/// alike: the global gitignore and the configuration of git are those of `home`,
+/// and nothing of the machine or of the process that runs the tests has a say.
+fn at_home(home: &Path, program: &str) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("GIT_CONFIG_SYSTEM")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE");
+    command
+}
+
+/// What git prints when it runs at `home` in `directory`; `None` without git.
+fn git_at_home(home: &Path, directory: &Path, arguments: &[&str]) -> Option<String> {
+    let output = at_home(home, "git")
+        .current_dir(directory)
+        .args(arguments)
+        .output()
+        .ok()?;
+    assert!(
+        output.status.success(),
+        "git {arguments:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Some(String::from_utf8(output.stdout).unwrap())
+}
+
+/// The files git neither tracks nor ignores in `directory`, below it, sorted.
+fn untracked_at_home(home: &Path, directory: &Path) -> Option<Vec<String>> {
+    let listed = git_at_home(
+        home,
+        directory,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )?;
+    let mut names: Vec<String> = listed
+        .split('\0')
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect();
+    names.sort();
+    Some(names)
+}
+
+/// The files of the document a plan of `root` names, for a `cfc` at `home`.
+fn planned_at_home(home: &Path, root: &Path) -> Vec<String> {
+    let output = at_home(home, env!("CARGO_BIN_EXE_cfc"))
+        .arg("plan")
+        .arg(root)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    files_where(root, &result, |file| file["in_document"] == true)
+}
+
+/// A repository inside `ROOT` has its exclude file between the ignore files and
+/// the global gitignore, as every repository: a pattern in it takes back (`!`)
+/// what the global gitignore hides. Nothing above `ROOT` takes anything back
+/// here, so the walk of the run reads the global file, as nearly every run does.
+#[test]
+fn the_exclude_file_of_a_repository_inside_the_root_takes_back_from_the_global_gitignore() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let project = dir.path().join("project");
+    let nested = project.join("tools").join("nested");
+    fs::create_dir_all(home.join(".config/git")).unwrap();
+    fs::create_dir_all(nested.join("src")).unwrap();
+    fs::write(home.join(".config/git/ignore"), "*.secret\n").unwrap();
+    // A repository git has made, or, without git, what makes a directory one.
+    let has_git = git_at_home(&home, &nested, &["init", "--quiet"]).is_some();
+    fs::create_dir_all(nested.join(".git/info")).unwrap();
+    fs::write(
+        nested.join(".git/info/exclude"),
+        "!kept.secret\nlocal.txt\n",
+    )
+    .unwrap();
+    for file in [
+        "kept.secret",
+        "other.secret",
+        "local.txt",
+        "src/kept.secret",
+        "src/other.secret",
+        "src/lib.rs",
+    ] {
+        fs::write(nested.join(file), "content\n").unwrap();
+    }
+    fs::write(project.join("kept.secret"), "content\n").unwrap();
+    fs::write(project.join("notes.txt"), "content\n").unwrap();
+
+    let of_the_repository = planned_at_home(&home, &nested);
+    assert_eq!(
+        of_the_repository,
+        ["kept.secret", "src/kept.secret", "src/lib.rs"]
+    );
+    // From above it, the same files of it; the exclude file is no rule beside
+    // its repository.
+    assert_eq!(
+        planned_at_home(&home, &project),
+        [
+            "notes.txt",
+            "tools/nested/kept.secret",
+            "tools/nested/src/kept.secret",
+            "tools/nested/src/lib.rs"
+        ]
+    );
+    assert_eq!(
+        planned_at_home(&home, &nested.join("src")),
+        ["kept.secret", "lib.rs"]
+    );
+
+    if !has_git {
+        eprintln!("no git: the comparison with it is left out");
+        return;
+    }
+    assert_eq!(Some(of_the_repository), untracked_at_home(&home, &nested));
+}
+
+/// The global gitignore of the user is the last ignore file to decide, for git
+/// and for a run: a pattern of the repository takes back (`!`) what it hides,
+/// also where the pattern is in a file above `ROOT`. Where there is a git to
+/// run, the files of a run are those git lists there.
+///
+/// The global file is that of a home directory of the test, for `cfc` and for
+/// git alike: nothing of the machine has a say.
+#[test]
+fn a_pattern_above_the_root_takes_back_what_the_global_gitignore_hides() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let repo = dir.path().join("repo");
+    let backend = repo.join("backend");
+    fs::create_dir_all(home.join(".config/git")).unwrap();
+    fs::create_dir_all(backend.join("src")).unwrap();
+    fs::create_dir_all(backend.join("only-global")).unwrap();
+    fs::write(home.join(".config/git/ignore"), "*.secret\nonly-global/\n").unwrap();
+    fs::write(repo.join(".gitignore"), "!kept.secret\n").unwrap();
+    for file in [
+        "app.rs",
+        "kept.secret",
+        "other.secret",
+        "src/kept.secret",
+        "src/other.secret",
+        "only-global/notes.txt",
+    ] {
+        fs::write(backend.join(file), "content\n").unwrap();
+    }
+    // A repository git has made, or, without git, what makes a directory one.
+    let has_git = git_at_home(&home, &repo, &["init", "--quiet"]).is_some();
+    if !has_git {
+        fs::create_dir_all(repo.join(".git")).unwrap();
+    }
+    let planned = |root: &Path| planned_at_home(&home, root);
+
+    let of_the_directory = planned(&backend);
+    assert_eq!(
+        of_the_directory,
+        ["app.rs", "kept.secret", "src/kept.secret"]
+    );
+    // The repository lists the same below the directory, and a directory below
+    // it its part.
+    assert_eq!(
+        planned(&repo),
+        [
+            ".gitignore",
+            "backend/app.rs",
+            "backend/kept.secret",
+            "backend/src/kept.secret"
+        ]
+    );
+    assert_eq!(planned(&backend.join("src")), ["kept.secret"]);
+
+    if !has_git {
+        eprintln!("no git: the comparison with it is left out");
+        return;
+    }
+    for (directory, of_the_run) in [
+        (&backend, of_the_directory),
+        (&backend.join("src"), vec!["kept.secret".to_string()]),
+    ] {
+        let as_git_sees_it = untracked_at_home(&home, directory).unwrap();
+        assert_eq!(of_the_run, as_git_sees_it);
+    }
+}
+
 /// A directory below a repository whose ignore file hides everything gives an
 /// empty document, as git has it, and the run says which file did that: on
 /// standard error, in `warnings`, and as an event.
@@ -1145,6 +1338,89 @@ fn a_document_beyond_its_limit_ends_with_3_and_leaves_the_file_alone() {
     let mut arguments = vec!["plan".into()];
     arguments.extend(at(&root, &["--max-output", "1", "--json"]));
     cfc(arguments).succeeded();
+}
+
+/// A file name may hold a line end. The list of a plan is one line per file all
+/// the same, on standard output and in what standard error says is left out, and
+/// so is the line that heads the block of the file in the plain format: the path
+/// is written as the tree writes a name. The JSON has the path as it is.
+#[cfg(unix)]
+#[test]
+fn a_name_with_a_line_end_is_one_line_of_a_plan_and_of_the_plain_format() {
+    let (_dir, root) = project();
+    fs::write(root.join("src/new\nline.rs"), "fn new() {}\n").unwrap();
+    fs::write(root.join("bro\rken\u{1b}[2J.png"), [0x89, b'P', 0, 1]).unwrap();
+
+    let run = cfc(["plan".as_ref(), root.as_os_str()]);
+    run.succeeded();
+    let listed: Vec<&str> = run.stdout().lines().collect();
+    assert_eq!(
+        listed,
+        [
+            "project/.gitignore",
+            "project/docs/guide.md",
+            "project/notes.txt",
+            "project/src/lib.rs",
+            "project/src/main.rs",
+            "project/src/new\\nline.rs"
+        ]
+    );
+    assert!(
+        run.stderr
+            .contains("cfc: left out (binary): project/bro\\rken\\u{1b}[2J.png\n"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.stderr.contains(['\r', '\u{1b}']), "{}", run.stderr);
+
+    // A failure that names a path is one line as well, and so is a path whose
+    // characters would turn the direction of the text around.
+    let run = cfc([
+        "plan".as_ref(),
+        root.join("no\nsuch\u{202e}dir").as_os_str(),
+    ]);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert_eq!(run.stderr.lines().count(), 1, "{}", run.stderr);
+    assert!(
+        run.stderr.contains("no\\nsuch\\u{202e}dir"),
+        "{}",
+        run.stderr
+    );
+
+    // The paths as they are: for a program.
+    let planned = cfc(["plan".as_ref(), root.as_os_str(), "--json".as_ref()]).json();
+    let shown: Vec<&str> = planned["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|file| file["display_path"].as_str())
+        .collect();
+    assert!(shown.contains(&"project/src/new\nline.rs"), "{shown:?}");
+    assert!(
+        shown.contains(&"project/bro\rken\u{1b}[2J.png"),
+        "{shown:?}"
+    );
+
+    // The document: one line heads the block, and no line is a path that is not
+    // there.
+    let run = cfc([
+        root.as_os_str(),
+        "--no-tree".as_ref(),
+        "--no-header".as_ref(),
+        "--ext".as_ref(),
+        "rs".as_ref(),
+    ]);
+    run.succeeded();
+    let document = run.stdout();
+    assert!(
+        document.contains("\nproject/src/new\\nline.rs\n===FILE-START===\nfn new() {}\n"),
+        "{document}"
+    );
+    assert_eq!(document.matches("===FILE-START===").count(), 3);
+    assert_eq!(
+        document.lines().filter(|line| *line == "line.rs").count(),
+        0
+    );
 }
 
 /// A name that is not valid Unicode cannot be written into JSON as it is: the
