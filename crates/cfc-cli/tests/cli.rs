@@ -2327,3 +2327,265 @@ fn what_git_cannot_tell_fails_the_run() {
         assert!(error["path"].as_str().unwrap().ends_with("plain"));
     }
 }
+
+// --- a budget of tokens --------------------------------------------------------
+
+/// The project of these tests with a lock file and a source file of some size in
+/// it: what a document with a budget leaves out first, and what it takes late.
+fn project_with_more() -> (TempDir, PathBuf) {
+    let (dir, root) = project();
+    let lines = |topic: &str, lines: usize| -> String {
+        (0..lines)
+            .map(|line| format!("{topic} {line}: let value = compute({line});\n"))
+            .collect()
+    };
+    fs::write(root.join("Cargo.lock"), lines("lock", 30)).unwrap();
+    fs::write(root.join("src/long.rs"), lines("long", 20)).unwrap();
+    (dir, root)
+}
+
+/// The tokens of `text`, as the core counts them.
+fn tokens_of(text: &str) -> u64 {
+    count_tokens(text, &CancellationToken::new()).unwrap() as u64
+}
+
+/// The files of a JSON result that did not fit the budget.
+fn over_budget(root: &Path, result: &Value) -> Vec<String> {
+    files_where(root, result, |file| {
+        file["skipped"]["reason"] == "over_budget"
+    })
+}
+
+#[test]
+fn a_document_with_a_budget_holds_the_files_that_fit_and_names_the_others() {
+    let (dir, root) = project_with_more();
+    // The tree of such a document is that of its files, unless another is asked
+    // for.
+    let whole = facade(&root)
+        .tree_scope(TreeScope::Selection)
+        .run()
+        .unwrap();
+    let all = tokens_of(&whole.document);
+    let budget = (all - 1).to_string();
+    let expected = facade(&root)
+        .tree_scope(TreeScope::Selection)
+        .token_budget(all - 1)
+        .run()
+        .unwrap();
+    assert!(tokens_of(&expected.document) < all);
+
+    // The document, and on standard error what was left out and what became of
+    // the budget.
+    let run = cfc(at(&root, &["--token-budget", &budget]));
+    assert_eq!(run.succeeded().stdout(), expected.document);
+    let stderr = run.stderr.replace('\\', "/");
+    assert!(
+        stderr.contains("cfc: left out (over_budget): project/Cargo.lock\n"),
+        "{stderr}"
+    );
+    let used = tokens_of(&expected.document);
+    assert!(
+        stderr.contains(&format!(
+            ", {used} tokens (cl100k_base) of a budget of {budget}, 1 files over the budget"
+        )),
+        "{stderr}"
+    );
+    // Into a file, and counted on request: the count is the one of the run.
+    let output = dir.path().join("out.txt");
+    let run = cfc(at(
+        &root,
+        &[
+            "--token-budget",
+            &budget,
+            "--tokens",
+            "--json",
+            "-o",
+            output.to_str().unwrap(),
+        ],
+    ));
+    let result = run.succeeded().json();
+    assert_eq!(fs::read_to_string(&output).unwrap(), expected.document);
+    assert_eq!(
+        result["tokens"],
+        json!({"encoding": "cl100k_base", "count": used})
+    );
+    assert_eq!(result["token_budget"], all - 1);
+    assert_eq!(result["bytes"], expected.document.len());
+    assert_eq!(over_budget(&root, &result), ["Cargo.lock"]);
+    let left = &result["files"][1];
+    assert_eq!(left["in_document"], false);
+    assert_eq!(left["skipped"], json!({"reason": "over_budget"}));
+    assert_eq!(result["counts"], json!({"embedded": 6, "skipped": 2}));
+    // The tokens are part of the result without being asked for.
+    let run = cfc(at(&root, &["--token-budget", &budget, "--json"]));
+    assert_eq!(run.succeeded().json()["tokens"], result["tokens"]);
+
+    // A budget with room for everything, written with a unit: the document of a
+    // run without one. A run without a budget says nothing about one.
+    let run = cfc(at(
+        &root,
+        &["--token-budget", "100k", "--json", "--include-document"],
+    ));
+    let result = run.succeeded().json();
+    assert_eq!(result["document"], whole.document.as_str());
+    assert_eq!(result["token_budget"], 100_000);
+    assert_eq!(result["tokens"]["count"], all);
+    assert_eq!(over_budget(&root, &result), [""; 0]);
+    let result = cfc(at(&root, &["--json"])).succeeded().json();
+    assert!(result.get("token_budget").is_none() && result["tokens"].is_null());
+
+    // The tree of the project, if it is asked for; a named file comes first.
+    let run = cfc(at(&root, &["--token-budget", "100k", "--tree", "project"]));
+    assert_eq!(
+        run.succeeded().stdout(),
+        facade(&root).run().unwrap().document
+    );
+    let lock = facade(&root)
+        .tree_scope(TreeScope::Selection)
+        .only_files(["Cargo.lock"])
+        .run()
+        .unwrap();
+    let budget = tokens_of(&lock.document).to_string();
+    let run = cfc(at(
+        &root,
+        &[
+            "--token-budget",
+            &budget,
+            "--file",
+            "Cargo.lock",
+            "--file",
+            "src",
+        ],
+    ));
+    assert_eq!(run.succeeded().stdout(), lock.document);
+}
+
+#[test]
+fn a_plan_with_a_budget_is_the_plan_of_the_run() {
+    let (_dir, root) = project_with_more();
+    let whole = facade(&root)
+        .tree_scope(TreeScope::Selection)
+        .format(Format::Markdown)
+        .run()
+        .unwrap();
+    // Room for about half of it.
+    let budget = (tokens_of(&whole.document) / 2).to_string();
+    let options = ["--token-budget", &budget, "--format", "markdown"];
+
+    let run = cfc(at(&root, &[&options[..], &["--json"]].concat()));
+    let result = run.succeeded().json();
+    let mut arguments = vec!["plan".into()];
+    arguments.extend(at(&root, &[&options[..], &["--json"]].concat()));
+    let plan = cfc(arguments).succeeded().json();
+    assert_eq!(plan["files"], result["files"]);
+    assert_eq!(plan["tokens"], result["tokens"]);
+    assert_eq!(plan["token_budget"], result["token_budget"]);
+    assert_eq!(plan["estimated_bytes"], result["bytes"]);
+    let left = over_budget(&root, &plan);
+    assert!(left.contains(&"Cargo.lock".to_string()), "{left:?}");
+    assert!(left.contains(&"src/long.rs".to_string()), "{left:?}");
+    assert!(plan["tokens"]["count"].as_u64().unwrap() <= budget.parse().unwrap());
+
+    // For a person: the files of the document on standard output, the others
+    // with the reason on standard error.
+    let mut arguments = vec!["plan".into()];
+    arguments.extend(at(&root, &options));
+    let run = cfc(arguments);
+    let listed: Vec<String> = run
+        .succeeded()
+        .stdout()
+        .lines()
+        .map(|line| line.replace('\\', "/"))
+        .collect();
+    let in_document: Vec<String> = embedded(&root, &plan)
+        .into_iter()
+        .map(|path| format!("project/{path}"))
+        .collect();
+    assert_eq!(listed, in_document);
+    let stderr = run.stderr.replace('\\', "/");
+    for path in left {
+        assert!(
+            stderr.contains(&format!("cfc: left out (over_budget): project/{path}\n")),
+            "{stderr}"
+        );
+    }
+    assert!(
+        stderr.contains(&format!("(cl100k_base) of a budget of {budget}, ")),
+        "{stderr}"
+    );
+    // A plan without a budget reads no file and counts nothing.
+    let plan = cfc(["plan".as_ref(), root.as_os_str(), "--json".as_ref()]);
+    let plan = plan.succeeded().json();
+    assert!(plan.get("tokens").is_none() && plan.get("token_budget").is_none());
+}
+
+#[test]
+fn a_budget_the_document_does_not_fit_without_a_file_ends_with_3() {
+    let (dir, root) = project_with_more();
+    let output = dir.path().join("out.txt");
+    let none = facade(&root)
+        .tree_scope(TreeScope::Selection)
+        .only_files([""; 0])
+        .run()
+        .unwrap();
+    let needed = tokens_of(&none.document);
+    let too_small = (needed - 1).to_string();
+
+    let run = cfc(at(
+        &root,
+        &["--token-budget", &too_small, "-o", output.to_str().unwrap()],
+    ));
+    assert_eq!(run.code, Some(3), "{}", run.stderr);
+    assert_eq!(
+        run.stderr,
+        format!(
+            "cfc: The token budget of {too_small} tokens is too small: the document takes \
+             {needed} tokens before its first file\n"
+        )
+    );
+    assert_eq!(names_in(dir.path()), ["project"]);
+    let run = cfc(at(&root, &["--token-budget", &too_small, "--json"]));
+    let error = run.json_error(3, "token_budget_too_small");
+    assert_eq!(error["token_budget"], needed - 1);
+    assert_eq!(error["tokens_needed"], needed);
+    let mut arguments = vec!["plan".into()];
+    arguments.extend(at(&root, &["--token-budget", &too_small, "--json"]));
+    cfc(arguments).json_error(3, "token_budget_too_small");
+
+    // With room for exactly that: the document without a file.
+    let run = cfc(at(&root, &["--token-budget", &needed.to_string()]));
+    assert_eq!(run.succeeded().stdout(), none.document);
+    // A budget that is no number of tokens is no command line.
+    for no_budget in ["many", "1.5k", "10KiB", "-1"] {
+        let run = cfc(at(&root, &["--token-budget", no_budget]));
+        assert_eq!(run.code, Some(2), "{no_budget}");
+    }
+}
+
+#[test]
+fn the_changed_files_that_fit_a_budget_stand_beside_all_of_the_changes() {
+    use cfc_core::ChangedFiles;
+    let Some((_dir, root)) = changed_project() else {
+        return;
+    };
+    let facade = || {
+        facade(&root)
+            .changed(ChangedFiles::in_working_tree().with_diff(true))
+            .tree_scope(TreeScope::Selection)
+    };
+    let all = tokens_of(&facade().run().unwrap().document);
+    let budget = (all - 1).to_string();
+    let expected = facade().token_budget(all - 1).run().unwrap();
+
+    let options = ["--changed", "--diff", "--token-budget", &budget];
+    let run = cfc(at(&root, &options));
+    assert_eq!(run.succeeded().stdout(), expected.document);
+    let result = cfc(at(&root, &[&options[..], &["--json"]].concat()));
+    let result = result.succeeded().json();
+    assert_eq!(result["tokens"]["count"], tokens_of(&expected.document));
+    // What did not fit is a change like the others: listed, and in the diff.
+    assert_eq!(over_budget(&root, &result).len(), 1);
+    assert_eq!(changes(&result).len(), 4);
+    assert!(expected.document.contains("untracked"));
+    assert!(expected.document.contains("+and more"));
+}

@@ -9,7 +9,8 @@ pub const FAILURE: u8 = 1;
 /// The command line is not one of `cfc`, or names what cannot be: a pattern
 /// that is no glob, a file that is not one of the project.
 pub const USAGE: u8 = 2;
-/// The document would be larger than `--max-output` allows.
+/// The document does not fit the limit it was given: it would be larger than
+/// `--max-output` allows, or it does not fit `--token-budget` even without a file.
 pub const OUTPUT_TOO_LARGE: u8 = 3;
 /// The run was interrupted (Ctrl-C) or asked to end (SIGTERM, SIGHUP): 128 +
 /// SIGINT, as a shell reports an interrupted process. One code for all three,
@@ -29,7 +30,7 @@ pub fn of(kind: ErrorKind) -> u8 {
         | ErrorKind::NotAFile
         | ErrorKind::VcsMetadata
         | ErrorKind::InvalidRevision => USAGE,
-        ErrorKind::OutputTooLarge => OUTPUT_TOO_LARGE,
+        ErrorKind::OutputTooLarge | ErrorKind::TokenBudgetTooSmall => OUTPUT_TOO_LARGE,
         ErrorKind::Cancelled => INTERRUPTED,
         ErrorKind::ClosedPipe => CLOSED_PIPE,
         ErrorKind::Io
@@ -52,6 +53,7 @@ mod tests {
         assert_eq!(of(ErrorKind::Usage), 2);
         assert_eq!(of(ErrorKind::InvalidPattern), 2);
         assert_eq!(of(ErrorKind::OutputTooLarge), 3);
+        assert_eq!(of(ErrorKind::TokenBudgetTooSmall), 3);
         assert_eq!(of(ErrorKind::Cancelled), 130);
         assert_eq!(of(ErrorKind::Io), 1);
         assert_eq!(of(ErrorKind::InvalidRevision), 2);

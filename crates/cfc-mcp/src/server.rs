@@ -212,8 +212,11 @@ impl Server {
         description = "Lists what a `concat` call with the same arguments would do, without \
             generating the document: every file of the project directory that passes the filters \
             (path, size, whether it would be in the document, and if not why: binary, too_large, \
-            link_out_of_project, special_file, ignored, vcs_metadata, deleted), and the size the document would have \
-            (`estimated_bytes`). Respects .gitignore. With `changed` (on a server started with \
+            link_out_of_project, special_file, ignored, vcs_metadata, deleted, over_budget), and the size the document would have \
+            (`estimated_bytes`). Respects .gitignore. With `token_budget` the plan is of the \
+            document that fits into that many tokens: it reads the files, says which of them \
+            fit and which do not (`over_budget`), and names the tokens (`tokens`) and the exact \
+            size of the document. With `changed` (on a server started with \
             --git) only the files git reports as changed (in the working tree, or since a \
             revision: `since`), each with what became of it (`change`). The scan looks at the beginning of each \
             file to tell text from binary; files are read in full only if `content_contains` is \
@@ -283,6 +286,9 @@ impl Server {
             that have changed (in the working tree, or since a revision: `since`) and lists the \
             changes; with `diff` it shows their unified diff as well: for a review of the work \
             at hand. \
+            With `token_budget` the document is made of the files that fit into that many \
+            tokens (cl100k_base), the tree and the changes included: pass what your context \
+            has room for, and read in the summary which files were left out (`over_budget`). \
             Fails with the error kind `output_too_large` if the answer (the document and the \
             summary with its list of files) would be larger than the output limit of the server \
             (or `max_output_bytes`): call `plan` with the same arguments first to see the size \
@@ -317,7 +323,8 @@ impl Server {
             let output = call.until_done(run.run_async(), watched).await?;
             let (mut document, report) = (output.document, output.report);
             let mut tokens = None;
-            if params.count_tokens {
+            // A run with a budget of tokens has counted them: its report has them.
+            if params.count_tokens && report.tokens.is_none() {
                 let text = SharedText(Arc::new(document));
                 let count = count_tokens_async(text.clone(), call.cancel.clone());
                 let counted = call.until_done(count, None).await;

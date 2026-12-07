@@ -158,8 +158,8 @@ macro_rules! selection_params {
             /// project, whatever is selected, so the tree is as large as the
             /// project) or `selection` (only the files of the document and the
             /// directories that lead to them). Default: `project`, and `selection`
-            /// with `changed`. Ask for `selection` when you name a few files of a
-            /// large project.
+            /// with `changed` or `token_budget`. Ask for `selection` when you name
+            /// a few files of a large project.
             #[serde(default)]
             pub tree_scope: TreeScopeParam,
 
@@ -187,6 +187,25 @@ macro_rules! selection_params {
             /// document.
             #[serde(default)]
             pub header: bool,
+
+            /// Make the document of the files that fit into this many tokens
+            /// (cl100k_base), with everything else it holds: the tree, the list
+            /// of the changes and their diff, the header. Pass what your context
+            /// has room for. The selected files are offered a place in this
+            /// order, and each is taken if the document with it still fits (one
+            /// that does not fit is passed over and the next is tried): files
+            /// named in `files` first; lock files, minified and generated files,
+            /// snapshots, data and logs (`*.lock`, `*.min.js`, `*.map`, `*.csv`,
+            /// `vendor/`, `node_modules/`, `dist/` and the like) last; then files
+            /// nearer to the root before deeper ones, smaller before larger ones,
+            /// and by path. A file that did not fit is reported
+            /// (`skipped.reason`: `over_budget`) and has no block. The result
+            /// names the tokens of the document (`tokens`) and the budget
+            /// (`token_budget`). Fails with the error kind
+            /// `token_budget_too_small` if not even the document without a file
+            /// fits. Default: no budget.
+            #[serde(default)]
+            pub token_budget: Option<u64>,
 
             $($(#[$own_meta])* pub $own: $own_type,)*
         }
@@ -220,7 +239,12 @@ options.case_sensitive = self.case_sensitive;
 options.max_file_size = self.max_file_size;
 options.binary_markers = self.binary_markers;
 options.tree = self.tree;
-options.tree_scope = tree_scope(self.tree_scope.0, self.changed);
+options.tree_scope = tree_scope(
+                        self.tree_scope.0,
+                        self.changed,
+                        self.token_budget.is_some(),
+                    );
+options.token_budget = self.token_budget;
 options.tree_ignore = self.tree_ignore.clone();
 options.prune_empty_dirs = self.prune_empty_dirs;
 options.relative_paths = !self.absolute_paths;
@@ -374,6 +398,7 @@ mod tests {
             "content_contains": null,
             "since": null,
             "max_file_size": null,
+            "token_budget": null,
             "max_output_bytes": null,
         }))
         .unwrap();
@@ -446,6 +471,7 @@ mod tests {
             "binary_markers": true,
             "absolute_paths": true,
             "header": true,
+            "token_budget": 20000,
         });
         let expected = {
             let mut options = RunOptions::new(base.join("allowed/project"));
@@ -474,6 +500,7 @@ mod tests {
             options.relative_paths = false;
             options.header = Header::Now;
             options.max_output = None;
+            options.token_budget = Some(20_000);
             options
         };
         let plan: PlanParams = from_value(arguments.clone()).unwrap();

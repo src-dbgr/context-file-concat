@@ -82,6 +82,9 @@ pub struct RunOptions {
     pub header: Header,
     /// The most the document may weigh, in bytes. `None`: no limit.
     pub max_output: Option<u64>,
+    /// The most tokens the document may hold: it is made of the files that fit
+    /// ([`Concat::token_budget`]). `None`: no budget.
+    pub token_budget: Option<u64>,
 }
 
 impl RunOptions {
@@ -112,6 +115,7 @@ impl RunOptions {
             relative_paths: true,
             header: Header::default(),
             max_output: None,
+            token_budget: None,
         }
     }
 
@@ -151,6 +155,9 @@ impl RunOptions {
         }
         if let Some(bytes) = self.max_output {
             concat = concat.max_output_size(bytes);
+        }
+        if let Some(tokens) = self.token_budget {
+            concat = concat.token_budget(tokens);
         }
         concat
     }
@@ -194,12 +201,18 @@ pub fn changed_files(
 /// who has `chosen` or has not, in every front end.
 ///
 /// The choice of the caller stands. Without one the tree is that of the project,
-/// unless the run is over the `changed` files: then it is that of the selection.
-/// Whoever asks what has changed wants to see that, a tree of everything else
-/// around it is as large as the project, and it is what makes such a run walk the
-/// project instead of the changed files (see [`Concat::tree_scope`]).
-pub fn tree_scope(chosen: Option<TreeScope>, changed: bool) -> TreeScope {
-    chosen.unwrap_or(match changed {
+/// with two exceptions, in which it is that of the selection:
+///
+/// - The run is over the `changed` files. Whoever asks what has changed wants to
+///   see that, a tree of everything else around it is as large as the project,
+///   and it is what makes such a run walk the project instead of the changed
+///   files (see [`Concat::tree_scope`]).
+/// - The document has a `token_budget`. A tree of the project takes its tokens
+///   from the files, however few of them fit, and a tree of a large project is
+///   more than a small budget holds; the tree of the selection is the table of
+///   contents of what the document has room for.
+pub fn tree_scope(chosen: Option<TreeScope>, changed: bool, token_budget: bool) -> TreeScope {
+    chosen.unwrap_or(match changed || token_budget {
         true => TreeScope::Selection,
         false => TreeScope::default(),
     })
@@ -264,6 +277,7 @@ mod tests {
             relative_paths: false,
             header: Header::Timestamp("then".to_string()),
             max_output: Some(100_000),
+            token_budget: Some(50_000),
             ..RunOptions::new(&root)
         };
         let expected = Concat::new(&root)
@@ -282,6 +296,7 @@ mod tests {
             .relative_paths(false)
             .header(Header::Timestamp("then".to_string()))
             .max_output_size(100_000)
+            .token_budget(50_000)
             .run()
             .unwrap();
 
@@ -289,8 +304,9 @@ mod tests {
         assert_eq!(output.document, expected.document);
         assert_eq!(output.report, expected.report);
         assert_eq!(output.report.embedded().count(), 1);
+        assert!(output.report.tokens.is_some());
 
-        // The case, the limit of the document and the token to cancel with.
+        // The case, the limits of the document and the token to cancel with.
         let case_sensitive = RunOptions {
             case_sensitive: true,
             ..options.clone()
@@ -305,6 +321,14 @@ mod tests {
             too_small.to_concat(&never()).run().unwrap_err(),
             CoreError::OutputTooLarge { limit: 10 }
         );
+        let no_room = RunOptions {
+            token_budget: Some(1),
+            ..options.clone()
+        };
+        assert!(matches!(
+            no_room.to_concat(&never()).run().unwrap_err(),
+            CoreError::TokenBudgetTooSmall { budget: 1, .. }
+        ));
         let cancel = never();
         cancel.cancel();
         assert_eq!(
@@ -314,12 +338,16 @@ mod tests {
     }
 
     #[test]
-    fn the_tree_of_a_run_over_the_changed_files_is_that_of_the_selection_unless_chosen() {
-        assert_eq!(tree_scope(None, false), TreeScope::Project);
-        assert_eq!(tree_scope(None, true), TreeScope::Selection);
+    fn the_tree_is_that_of_the_selection_for_the_changed_files_and_for_a_budget_unless_chosen() {
+        assert_eq!(tree_scope(None, false, false), TreeScope::Project);
+        assert_eq!(tree_scope(None, true, false), TreeScope::Selection);
+        assert_eq!(tree_scope(None, false, true), TreeScope::Selection);
+        assert_eq!(tree_scope(None, true, true), TreeScope::Selection);
         for changed in [false, true] {
-            for chosen in [TreeScope::Project, TreeScope::Selection] {
-                assert_eq!(tree_scope(Some(chosen), changed), chosen);
+            for token_budget in [false, true] {
+                for chosen in [TreeScope::Project, TreeScope::Selection] {
+                    assert_eq!(tree_scope(Some(chosen), changed, token_budget), chosen);
+                }
             }
         }
     }
