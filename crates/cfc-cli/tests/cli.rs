@@ -2589,3 +2589,76 @@ fn the_changed_files_that_fit_a_budget_stand_beside_all_of_the_changes() {
     assert!(expected.document.contains("untracked"));
     assert!(expected.document.contains("+and more"));
 }
+
+#[test]
+fn the_fitting_of_a_budget_is_a_phase_of_the_progress() {
+    let (dir, root) = project_with_more();
+    let output = dir.path().join("out.txt");
+    let run = cfc(at(
+        &root,
+        &[
+            "--token-budget",
+            "100k",
+            "--progress",
+            "--json",
+            "-o",
+            output.to_str().unwrap(),
+        ],
+    ));
+    run.succeeded();
+    let events = events_of(&run.stderr);
+    let last_fit = events
+        .iter()
+        .rposition(|event| event["event"] == "fit")
+        .expect("a fit event");
+    assert_eq!(
+        events[last_fit],
+        json!({"event": "fit", "offered": 7, "total": 7, "taken": 7})
+    );
+    // Between the scan and the files of the document.
+    let first_file = events.iter().position(|event| event["event"] == "file");
+    assert!(Some(last_fit) < first_file, "{events:?}");
+    assert!(events[..last_fit]
+        .iter()
+        .all(|event| event["event"] == "scan" || event["event"] == "fit"));
+
+    // A plan with a budget fits the files as well; a run without one does not.
+    let mut arguments = vec!["plan".into()];
+    arguments.extend(at(&root, &["--token-budget", "100k", "--progress"]));
+    let run = cfc(arguments);
+    let events = events_of(&run.succeeded().stderr);
+    assert_eq!(events.last().unwrap()["event"], "fit");
+    let run = cfc(at(&root, &["--progress"]));
+    assert!(events_of(&run.succeeded().stderr)
+        .iter()
+        .all(|event| event["event"] != "fit"));
+}
+
+/// The size of a document with a budget is known before it is written: one beyond
+/// `--max-output` leaves no file and no part of one.
+#[test]
+fn a_document_with_a_budget_beyond_its_size_limit_ends_with_3_before_it_is_written() {
+    let (dir, root) = project_with_more();
+    let output = dir.path().join("out.txt");
+    let options = [
+        "--token-budget",
+        "100k",
+        "--max-output",
+        "200",
+        "-o",
+        output.to_str().unwrap(),
+    ];
+    let run = cfc(at(&root, &options));
+    assert_eq!(run.code, Some(3), "{}", run.stderr);
+    assert!(run
+        .stderr
+        .contains("cfc: The output would be larger than the limit of 200 bytes"));
+    assert_eq!(names_in(dir.path()), ["project"]);
+    let run = cfc(at(&root, &[&options[..], &["--json"]].concat()));
+    assert_eq!(run.json_error(3, "output_too_large")["limit"], 200);
+    // The plan of that run tells what it would be.
+    let mut arguments = vec!["plan".into()];
+    arguments.extend(at(&root, &[&options[..4], &["--json"]].concat()));
+    let plan = cfc(arguments).succeeded().json();
+    assert!(plan["estimated_bytes"].as_u64().unwrap() > 200);
+}

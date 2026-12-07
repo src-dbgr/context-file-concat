@@ -462,6 +462,18 @@ pub enum Event<'a> {
         /// The entry it is at.
         path: &'a str,
     },
+    /// The selected files are being fitted into a budget of tokens: read, and
+    /// offered a place in the document. Written from time to time, not per file,
+    /// and once when the last file has been offered a place; only by a run with a
+    /// budget.
+    Fit {
+        /// How many of the selected files have been offered a place.
+        offered: usize,
+        /// How many files were selected, before the budget.
+        total: usize,
+        /// How many of the files that were offered a place fit so far.
+        taken: usize,
+    },
     /// The block of a file has been appended to the document.
     File {
         /// The number of the file among the selected ones, from 1.
@@ -724,6 +736,15 @@ mod tests {
             })
             .unwrap(),
             json!({"event": "file", "index": 1, "total": 2, "display_path": "p/a.txt", "bytes": 10, "skipped": null})
+        );
+        assert_eq!(
+            to_value(Event::Fit {
+                offered: 40,
+                total: 90,
+                taken: 12
+            })
+            .unwrap(),
+            json!({"event": "fit", "offered": 40, "total": 90, "taken": 12})
         );
         assert_eq!(
             to_value(Event::Cancelling).unwrap(),

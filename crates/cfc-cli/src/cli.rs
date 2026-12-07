@@ -6,7 +6,7 @@
 
 use cfc_core::{Format, Header, TreeScope};
 use cfc_interface::error::Failure;
-use cfc_interface::options::{changed_files, tree_scope, RunOptions};
+use cfc_interface::options::{changed_files, tree_scope, Narrowed, RunOptions};
 use cfc_interface::size::{parse_size, parse_token_count};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use std::ffi::OsString;
@@ -332,10 +332,11 @@ pub struct ProjectArgs {
 
     /// Make the document of the files that fit into this many tokens
     /// (cl100k_base; a number, or with k, M: 100k), the header, the tree and the
-    /// changes included. Files that were named come first, lock files, generated
-    /// files and data last, then files near the root and small files; what does
-    /// not fit is left out and reported (over_budget). Exit code 3 if not even
-    /// the document without a file fits
+    /// changes included. Files that were named come first, then the README and
+    /// the manifests of the project; lock files, generated files and data last;
+    /// in between, files near the root and small files first. What does not fit
+    /// is left out and reported (over_budget). Exit code 3 if not even the
+    /// document without a file fits
     #[arg(
         long,
         value_name = "TOKENS",
@@ -386,7 +387,13 @@ impl ProjectArgs {
         options.max_file_size = self.max_file_size;
         options.binary_markers = self.binary_markers;
         options.tree = !self.no_tree;
-        options.tree_scope = tree_scope(self.tree, self.changed, self.token_budget.is_some());
+        options.tree_scope = tree_scope(
+            self.tree,
+            Narrowed {
+                to_changed_files: self.changed,
+                to_token_budget: self.token_budget.is_some(),
+            },
+        );
         options.tree_ignore = self.tree_ignore.clone();
         options.prune_empty_dirs = self.prune_empty_dirs;
         options.relative_paths = !self.absolute;
