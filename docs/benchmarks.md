@@ -14,7 +14,7 @@ How long `cfc` takes to turn a large repository into one document, beside three 
 | --- | --- |
 | Machine | Apple M3 Max (16 cores: 12 performance, 4 efficiency), 64 GiB; the documents were written to the internal SSD (noted by hand, the rest is what the script records) |
 | System | macOS 27.2.1 (Darwin 27.2.0, arm64) |
-| `cfc` | 0.7.0, `cargo build --release --locked -p cfc-cli` with rustc 1.99.1 (the sources of the tag `v0.7.0`: the commit that was built differs from it in the README only) |
+| `cfc` | 0.7.0, `cargo build --release --locked -p cfc-cli` with rustc 1.99.1 (the sources of the tag `v0.7.0`: the commit that was built differs from it in documentation and this script only) |
 | yek | 0.26.0 |
 | code2prompt | 4.3.0 |
 | repomix | 1.19.0, on Node.js 26.13.1 |
@@ -103,12 +103,12 @@ The tools do not select exactly the same files. All of them respect `.gitignore`
 - **The token cache of repomix.** repomix keeps the token counts of files it has seen in a cache on disk. It was switched off so that every run does the same work, which is what a first run costs. With the cache, repeated runs over the unchanged VS Code checkout took 3.30 s ± 0.66 instead of 4.37 s.
 - **The token counts are not the same number.** `cfc` and code2prompt count the document in `cl100k_base`; repomix counts in `o200k_base` unless told otherwise. The time to count is compared here, not the counts.
 - **yek had no history to order by.** yek puts the files it takes for the important ones last, and reads the history of the repository for that. The corpora are shallow checkouts of one commit, so there was next to nothing to read; on a full clone yek has more to do.
-- **Peak memory is that of one process.** It is the largest resident set hyperfine reports for the command (`ru_maxrss`), not a sum over processes. `cfc`, yek and code2prompt are one process each. repomix counts tokens in threads of its process, but its pool of workers runs other work in child processes (the scan for secrets among it), whose memory is not added: its figure is a lower bound.
+- **Peak memory is that of one process.** It is the largest resident set hyperfine reports for the command (`ru_maxrss`), not a sum over processes. `cfc`, yek and code2prompt are one process each. repomix 1.19.0 runs its workers (reading the files, the token count, the scan for secrets) as threads of one process, so its figure includes them; only short-lived helper processes (git) are not in it.
 - **Speed is one property.** The tools differ in what they are for: repomix scans for secrets and can compress code, code2prompt has templates, yek orders files by importance. None of that is measured.
 
 ## Running it yourself
 
-Needed: `cfc` built from the tag `v0.7.0` of this repository, [hyperfine](https://github.com/sharkdp/hyperfine) and `jq`, and whichever of the other tools are to be measured (one that is not installed is left out). The versions of this page, installed into a directory of their own (repomix ran on Node.js 26.13.1):
+Needed: `cfc` built from the tag `v0.7.0` of this repository, [hyperfine](https://github.com/sharkdp/hyperfine) and `jq`, and whichever of the other tools are to be measured (one that is not installed is left out). The versions of this page, installed into a directory of their own, with the commands run from the root of this repository (repomix ran on Node.js 26.13.1; `npm install` pins repomix itself, not what it depends on, so those packages may be newer than the ones measured):
 
 ```sh
 git worktree add ../cfc-0.7.0 v0.7.0
@@ -139,4 +139,4 @@ BENCH_RUNS=10 BENCH_WARMUP=2 scripts/bench.sh ../vscode
 BENCH_RUNS=5 BENCH_WARMUP=1 scripts/bench.sh ../linux
 ```
 
-The script writes into `./bench-results` (or `$BENCH_OUT`): `<name>-<variant>.json` with every single run as hyperfine measured it, `<name>-env.txt` with the versions, the commits of the corpus and of this repository and the machine, and `<name>.md` with the table. `CFC`, `YEK`, `CODE2PROMPT`, `REPOMIX` and `HYPERFINE` name the programs if they are not on the `PATH`; `BENCH_VARIANTS` chooses what is measured, `BENCH_RUNS=0` only counts files, bytes and tokens. The JSON files hold the command lines with the paths of the machine, which is why `bench-results` is not under version control. The head of the script says the rest.
+The script writes into `./bench-results` (or `$BENCH_OUT`): `<name>-<variant>.json` with every single run as hyperfine measured it, `<name>-env.txt` with the versions, the commits of the corpus and of the repository the script is in, and the machine, and `<name>.md` with the table. `CFC`, `YEK`, `CODE2PROMPT`, `REPOMIX` and `HYPERFINE` name the programs if they are not on the `PATH`; `BENCH_VARIANTS` chooses what is measured, `BENCH_RUNS=0` only counts files, bytes and tokens. The JSON files hold the command lines with the paths of the machine, which is why `bench-results` is not under version control. The head of the script says the rest.

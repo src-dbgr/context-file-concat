@@ -33,8 +33,9 @@
 #   <name>-<variant>.json   what hyperfine measured (every single run)
 #   <name>-<variant>.stderr only for a command that failed: how long it ran, its
 #                           exit code and all it wrote to standard error
-#   <name>-env.txt          versions, the commits of the corpus and of this
-#                           repository, the machine
+#   <name>-env.txt          versions, the commits of the corpus and of the
+#                           repository this script is in (which is not
+#                           necessarily what $CFC was built from), the machine
 #   <name>.md               the table: median, standard deviation, range, peak
 #                           memory, the files in the document, its size and its
 #                           tokens (cl100k_base, every document counted by
@@ -76,11 +77,21 @@ hyperfine=${HYPERFINE:-hyperfine}
 runs=${BENCH_RUNS:-10}
 warmup=${BENCH_WARMUP:-1}
 variants=${BENCH_VARIANTS:-cfc cfc-tokens yek code2prompt repomix repomix-default}
-repomix_extra=${REPOMIX_EXTRA:-}
+repomix_extra=()
+read -r -a repomix_extra <<<"${REPOMIX_EXTRA:-}" || true
+
+for number in "$runs" "$warmup"; do
+    case "$number" in
+    '' | *[!0-9]*)
+        echo "BENCH_RUNS and BENCH_WARMUP are numbers of runs (0, 1, 2, ...)" >&2
+        exit 2
+        ;;
+    esac
+done
 export REPOMIX_TOKEN_CACHE=${REPOMIX_TOKEN_CACHE:-0}
 
 needed=("$cfc" jq)
-if [ "$runs" != 0 ]; then
+if [ "$runs" -ne 0 ]; then
     needed+=("$hyperfine")
 fi
 for tool in "${needed[@]}"; do
@@ -95,15 +106,29 @@ out=$(cd "${BENCH_OUT:-bench-results}" && pwd)
 
 # hyperfine is given a command as one line, which it splits the way a shell does.
 # A path with a control character in it (a line feed, say) does not get through
-# that as what it is, so there is none.
-for path in "$corpus" "$out" "$name" "$cfc" "$yek" "$code2prompt" "$repomix"; do
+# that as what it is, so there is none; and where the locale is not UTF-8, bash
+# writes the bytes of other than ASCII characters in a way hyperfine does not
+# read, so there such a path is refused as well.
+only_ascii() {
+    local LC_ALL=C
+    case "$1" in
+    *[!\ -~]*) return 1 ;;
+    esac
+}
+charmap=$(locale charmap 2>/dev/null || true)
+for path in "$corpus" "$out" "$name" "$cfc" "$yek" "$code2prompt" "$repomix" "${REPOMIX_EXTRA:-}"; do
     case "$path" in
     *[[:cntrl:]]*)
         echo "a path or name with a control character in it cannot be measured" >&2
         exit 2
         ;;
     esac
+    if [ "$charmap" != UTF-8 ] && ! only_ascii "$path"; then
+        echo "a path or name with other than ASCII characters needs a UTF-8 locale (this one: ${charmap:-unknown})" >&2
+        exit 2
+    fi
 done
+
 # The documents are written here and removed again. Spotlight of macOS does not
 # index a directory of this name, so it does not read them while the next run is
 # measured.
@@ -145,15 +170,15 @@ variant() {
     repomix)
         # The same work as `cfc --tokens`: the same encoding, no scan for secrets.
         tool=$repomix doc=$work/repomix.xml heading='^<file path="'
-        # shellcheck disable=SC2206  # split at blanks, as documented
         cmd=("$repomix" "$corpus" --quiet --no-security-check
-            --token-count-encoding cl100k_base -o "$doc" $repomix_extra)
+            --token-count-encoding cl100k_base -o "$doc"
+            ${repomix_extra[@]+"${repomix_extra[@]}"})
         ;;
     repomix-default)
         # As it is installed: tokens in o200k_base and a scan for secrets.
         tool=$repomix doc=$work/repomix-default.xml heading='^<file path="'
-        # shellcheck disable=SC2206
-        cmd=("$repomix" "$corpus" --quiet -o "$doc" $repomix_extra)
+        cmd=("$repomix" "$corpus" --quiet -o "$doc"
+            ${repomix_extra[@]+"${repomix_extra[@]}"})
         ;;
     *)
         echo "unknown variant: $1" >&2
@@ -174,7 +199,7 @@ first_line() {
     fi
     echo "cfc: $(first_line "$cfc" --version)"
     if git -C "$repo" rev-parse HEAD >/dev/null 2>&1; then
-        echo "cfc repository: $(git -C "$repo" rev-parse HEAD)"
+        echo "script repository: $(git -C "$repo" rev-parse HEAD)"
     fi
     for other in rustc node "$hyperfine"; do
         if command -v "$other" >/dev/null 2>&1; then
@@ -186,7 +211,7 @@ first_line() {
             echo "$(basename "$other"): $(first_line "$other" --version)"
         fi
     done
-    echo "runs: $runs, warmup: $warmup, REPOMIX_TOKEN_CACHE=$REPOMIX_TOKEN_CACHE, REPOMIX_EXTRA=$repomix_extra"
+    echo "runs: $runs, warmup: $warmup, REPOMIX_TOKEN_CACHE=$REPOMIX_TOKEN_CACHE, REPOMIX_EXTRA=${REPOMIX_EXTRA:-}"
     echo "system: $(uname -srm)"
     if [ "$(uname -s)" = Darwin ]; then
         echo "os: $(sw_vers -productName) $(sw_vers -productVersion)"
@@ -247,7 +272,7 @@ for v in $variants; do
         echo "| \`$v\` | failed (exit code $status, after $SECONDS s) | | | | | | |" >>"$table"
         continue
     fi
-    if [ "$runs" != 0 ]; then
+    if [ "$runs" -ne 0 ]; then
         "$hyperfine" -N --warmup "$warmup" --runs "$runs" \
             --export-json "$out/$name-$v.json" -n "$v" "$(printf '%q ' "${cmd[@]}")" >&2
         measured=$(jq -r "$cells" "$out/$name-$v.json")
