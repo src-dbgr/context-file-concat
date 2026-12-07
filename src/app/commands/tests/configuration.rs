@@ -401,6 +401,19 @@ async fn test_config_commands_persist_their_change() {
 
 /// Many changes in a row, each saved in the background by a task of its own: the
 /// saves get to run in any order, and what ends up on disk is still the last one.
+///
+/// "In any order" takes the worker threads: the tasks of the saves start beside each
+/// other and beside the changes that follow, and which of them gets to the file
+/// first is open. (On the single-threaded runtime they start one after the other,
+/// in the order of the changes, and the test passes even if a save does not look
+/// at what has been written since its snapshot.)
+///
+/// "Ends up" is every save having ended, however long that takes on the machine (41
+/// saves, each with a file to sync, on a disk that may be busy). The test therefore
+/// waits for the tasks of the saves, without a deadline, and then looks once. A
+/// deadline for the last change to be on disk is an assumption about that disk, and
+/// a pause for the stragglers behind it is over before them when the machine is
+/// busy: the test then passes without having seen what they do.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn test_rapid_config_changes_end_with_the_last_one_on_disk() {
     for round in 0..10 {
@@ -412,17 +425,15 @@ async fn test_rapid_config_changes_end_with_the_last_one_on_disk() {
             set_option(&harness, ConfigOption::OutputFilename(name)).await;
         }
         // Wait for every background save, then look at what is there.
-        let expected = format!("round-{round}-change-{last}.txt");
-        let saved = config_on_disk(&store, |saved| saved.output_filename == expected).await;
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        background_tasks_have_ended().await;
 
-        assert_eq!(saved, *harness.state.lock().config());
-        let path = store.path().unwrap();
+        let saved = config::settings::load_config(store.path().unwrap()).unwrap();
         assert_eq!(
-            config::settings::load_config(path).unwrap().output_filename,
-            expected,
+            saved.output_filename,
+            format!("round-{round}-change-{last}.txt"),
             "round {round}: an older save must not have overwritten the last one"
         );
+        assert_eq!(saved, *harness.state.lock().config());
     }
 }
 

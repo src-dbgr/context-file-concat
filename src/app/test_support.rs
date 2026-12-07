@@ -35,12 +35,117 @@ use std::time::Duration;
 use tempfile::{tempdir, TempDir};
 use tokio::sync::mpsc;
 
-/// Upper bound for waiting on something a test expects to happen. It is only ever
-/// reached by a failing test, so it does not slow the suite down.
+/// Upper bound for waiting on something a test expects to happen, see [`within`].
+/// It is only ever reached by a failing test, so it does not slow the suite down.
 pub(crate) const EVENT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long a test listens for events that must not be sent.
+/// How long a test listens for events that must not be sent, see [`within`].
 pub(crate) const QUIET_PERIOD: Duration = Duration::from_millis(50);
+
+// --- Waiting --------------------------------------------------------------------------
+
+/// Waits for `expected`, but no longer than `window`; `None` if the window has passed.
+///
+/// The window is not a span on the wall clock. How long the work a test waits for
+/// takes there depends on the machine and on what else it is doing: the first token
+/// count of a process takes about two seconds of one core in a debug build, and when
+/// several copies of the suite share two cores, that work gets its turn late and in
+/// small pieces. A deadline on the wall clock makes of every such wait an assumption
+/// about the load of the machine, and a larger one only moves the load at which the
+/// test fails.
+///
+/// On the single-threaded runtime (the one of a plain `#[tokio::test]`) the window is
+/// therefore measured on the clock of the runtime, stopped for the wait
+/// ([`tokio::time::pause`]). That clock stands still while the runtime has a task to
+/// run and while work is under way on the blocking pool, which is where the
+/// application does everything that is not a task (scans, searches, reads, the token
+/// count, saving the configuration). It moves only when all of that has come to rest:
+/// then, and at once, it jumps to the next timer. So
+///
+/// * a wait for something that arrives takes as long as the work takes, however long
+///   that is on this machine;
+/// * a wait for something that never arrives ends as soon as the application is at
+///   rest and no timer of its own is pending, without the window passing in real
+///   time: a failing test fails at once;
+/// * a quiet period ("nothing is sent within `window`") begins when the application
+///   is at rest. On the wall clock it could pass before a background task had its
+///   first turn, and prove nothing.
+///
+/// Timers of the application (the pace at which a running scan publishes) are on
+/// the same clock. During such a wait they run out when the application is at rest,
+/// in their order and without the real time passing, and not while work is under way
+/// on the blocking pool: a test of what a timer does beside such work has to bring
+/// the two together itself.
+///
+/// What the stopped clock cannot see is work on a thread the runtime knows nothing of
+/// (a thread of the test itself that answers later). A test that waits for such a
+/// thread waits for it directly, not through this function.
+///
+/// On a runtime with worker threads the clock cannot be stopped, and the window is
+/// real time there. A test takes that runtime when tasks have to run beside each
+/// other, and waits for what it expects in a way that fits its case.
+pub(crate) async fn within<F: Future>(window: Duration, expected: F) -> Option<F::Output> {
+    let _stopped = StoppedClock::for_this_wait();
+    tokio::time::timeout(window, expected).await.ok()
+}
+
+/// Waits until no task of the runtime is alive but the test itself, i.e. until the
+/// background tasks the test has started (through the commands it called) have
+/// ended, on whichever runtime. Work on the blocking pool counts through the task
+/// that waits for it.
+///
+/// This is for a test that has nothing to wait for but the end of that work (no
+/// event tells of a configuration that has been saved). There is no deadline: the
+/// work ends, and how long it takes is not what such a test is about. A task that
+/// does not end shows as a test that does not, like every task a test awaits.
+pub(crate) async fn background_tasks_have_ended() {
+    let metrics = tokio::runtime::Handle::current().metrics();
+    while metrics.num_alive_tasks() > 0 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// The clock of the runtime, stopped from [`StoppedClock::for_this_wait`] until this
+/// value is dropped, or until the last of them is where waits overlap (a wait within
+/// a wait, the waits of two tasks). Does nothing where the clock cannot be stopped (a
+/// runtime with worker threads).
+struct StoppedClock {
+    single_threaded: bool,
+}
+
+thread_local! {
+    /// How many waits of this thread hold the clock of its runtime stopped. A
+    /// single-threaded runtime runs a test and its tasks on the thread of the test.
+    static WAITS_ON_THE_STOPPED_CLOCK: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+impl StoppedClock {
+    fn for_this_wait() -> Self {
+        let single_threaded = tokio::runtime::Handle::current().runtime_flavor()
+            == tokio::runtime::RuntimeFlavor::CurrentThread;
+        if single_threaded {
+            let others = WAITS_ON_THE_STOPPED_CLOCK.get();
+            WAITS_ON_THE_STOPPED_CLOCK.set(others + 1);
+            if others == 0 {
+                tokio::time::pause();
+            }
+        }
+        Self { single_threaded }
+    }
+}
+
+impl Drop for StoppedClock {
+    fn drop(&mut self) {
+        if self.single_threaded {
+            let others = WAITS_ON_THE_STOPPED_CLOCK.get() - 1;
+            WAITS_ON_THE_STOPPED_CLOCK.set(others);
+            if others == 0 {
+                tokio::time::resume();
+            }
+        }
+    }
+}
 
 // --- Events ---------------------------------------------------------------------------
 
@@ -122,10 +227,7 @@ impl EventStream {
     /// Waits for the next event; `None` if none arrives (which fails the test that
     /// expected one, so the waiting time does not matter).
     pub(crate) async fn next(&mut self) -> Option<UserEvent> {
-        tokio::time::timeout(EVENT_TIMEOUT, self.0.recv())
-            .await
-            .ok()
-            .flatten()
+        within(EVENT_TIMEOUT, self.0.recv()).await.flatten()
     }
 
     /// The most recent state update among the events sent so far, without waiting
@@ -159,7 +261,8 @@ impl EventStream {
 
     /// Asserts that no event is sent within `window`. Background tasks get the
     /// chance to run during that time, so this also covers code that might have
-    /// (wrongly) started one.
+    /// (wrongly) started one: the window begins when they have come to rest, see
+    /// [`within`].
     #[track_caller]
     pub(crate) fn expect_no_event_within<'a>(
         &'a mut self,
@@ -168,7 +271,7 @@ impl EventStream {
     ) -> impl Future<Output = ()> + 'a {
         let caller = std::panic::Location::caller();
         async move {
-            if let Ok(event) = tokio::time::timeout(window, self.0.recv()).await {
+            if let Some(event) = within(window, self.0.recv()).await {
                 panic!("{context} (at {caller}), got {event:?}");
             }
         }
@@ -246,12 +349,14 @@ pub(crate) async fn config_on_disk(
     predicate: impl Fn(&AppConfig) -> bool,
 ) -> AppConfig {
     let path = store.path().expect("the store is bound to a file");
-    tokio::time::timeout(EVENT_TIMEOUT, async {
+    within(EVENT_TIMEOUT, async {
         loop {
             let saved = settings::load_config(path).unwrap();
             if predicate(&saved) {
                 return saved;
             }
+            // On the stopped clock this pause ends when the saves under way have
+            // ended, see [`within`].
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     })
@@ -438,7 +543,7 @@ impl TestHarness {
     /// Waits for the next event of a task that is still running in the background,
     /// which has to arrive.
     pub(crate) async fn next_event(&mut self) -> UserEvent {
-        tokio::time::timeout(EVENT_TIMEOUT, self.event_rx.recv())
+        within(EVENT_TIMEOUT, self.event_rx.recv())
             .await
             .expect("Timed out waiting for an event")
             .expect("Event channel closed")
@@ -486,5 +591,134 @@ impl TestHarness {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a slow machine does to background work, in small: work on the blocking
+    /// pool that takes fifty times the window.
+    const WINDOW: Duration = Duration::from_millis(2);
+    const WORK: Duration = Duration::from_millis(100);
+
+    /// A window does not pass while the work the test waits for is under way,
+    /// however long that takes.
+    #[tokio::test]
+    async fn a_window_does_not_pass_while_blocking_work_is_under_way() {
+        let work = tokio::task::spawn_blocking(|| std::thread::sleep(WORK));
+        assert!(within(WINDOW, work).await.is_some());
+    }
+
+    /// The same for work in several steps, each of which a task starts when the one
+    /// before it has ended (a scan in two phases, a search after a scan).
+    #[tokio::test]
+    async fn a_window_does_not_pass_between_the_steps_of_a_task() {
+        let (proxy, mut events) = event_channel();
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                tokio::task::spawn_blocking(|| std::thread::sleep(WORK / 3))
+                    .await
+                    .unwrap();
+                tokio::task::yield_now().await;
+            }
+            proxy.send_event(UserEvent::ConfigExported(true));
+        });
+
+        let event = within(WINDOW, events.recv()).await.flatten();
+        assert!(matches!(event, Some(UserEvent::ConfigExported(true))));
+    }
+
+    /// A quiet period begins when the application is at rest: an event that is sent
+    /// after work that outlasts the period many times over is still noticed.
+    #[tokio::test]
+    #[should_panic(expected = "nothing must be sent")]
+    async fn a_quiet_period_begins_when_the_work_has_ended() {
+        let (proxy, mut events) = event_channel();
+        tokio::spawn(async move {
+            tokio::task::spawn_blocking(|| std::thread::sleep(WORK))
+                .await
+                .unwrap();
+            proxy.send_event(UserEvent::ConfigExported(true));
+        });
+
+        events
+            .expect_no_event_within(WINDOW, "nothing must be sent")
+            .await;
+    }
+
+    /// What never arrives is given up on once the application is at rest, without
+    /// the window passing in real time: the hour of this test is over at once.
+    #[tokio::test]
+    async fn a_wait_for_nothing_ends_when_the_application_is_at_rest() {
+        let (_proxy, mut events) = event_channel();
+        tokio::spawn(async {
+            tokio::task::spawn_blocking(|| std::thread::sleep(WORK))
+                .await
+                .unwrap();
+        });
+
+        let started = std::time::Instant::now();
+        let hour = Duration::from_secs(3600);
+        assert!(within(hour, events.recv()).await.is_none());
+        assert!(started.elapsed() >= WORK, "the work was waited for");
+    }
+
+    /// The clock runs again after a wait, and a wait within a wait leaves it to the
+    /// outer one.
+    #[tokio::test]
+    async fn the_clock_is_stopped_for_the_wait_only() {
+        let nested = within(WINDOW, async {
+            within(WINDOW, std::future::ready(())).await;
+            // Still stopped: this pause would outlast the window on a running clock.
+            tokio::task::spawn_blocking(|| std::thread::sleep(WINDOW * 5))
+                .await
+                .unwrap();
+        });
+        assert!(nested.await.is_some());
+
+        let before = tokio::time::Instant::now();
+        std::thread::sleep(WINDOW);
+        assert!(before.elapsed() >= WINDOW, "the clock is running");
+    }
+
+    /// The end of background work is waited for without a deadline, on both runtimes.
+    async fn the_work_has_ended_after_the_wait() {
+        let ended = Arc::new(Mutex::new(false));
+        let work = ended.clone();
+        tokio::spawn(async move {
+            tokio::task::spawn_blocking(|| std::thread::sleep(WORK))
+                .await
+                .unwrap();
+            *work.lock().unwrap() = true;
+        });
+
+        background_tasks_have_ended().await;
+
+        assert!(*ended.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn background_tasks_are_waited_for_on_the_single_threaded_runtime() {
+        the_work_has_ended_after_the_wait().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn background_tasks_are_waited_for_with_worker_threads() {
+        the_work_has_ended_after_the_wait().await;
+    }
+
+    /// Where the clock cannot be stopped, the window is real time: it passes while
+    /// the work is under way (which, for this test, is until the window has passed).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_worker_threads_a_window_is_real_time() {
+        let (window_has_passed, release) = std::sync::mpsc::channel::<()>();
+        let mut work = tokio::task::spawn_blocking(move || release.recv().unwrap());
+
+        assert!(within(WINDOW, &mut work).await.is_none());
+
+        window_has_passed.send(()).unwrap();
+        work.await.unwrap();
     }
 }
