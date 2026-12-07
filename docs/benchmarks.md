@@ -12,9 +12,9 @@ How long `cfc` takes to turn a large repository into one document, beside three 
 
 | | |
 | --- | --- |
-| Machine | Apple M3 Max (16 cores: 12 performance, 4 efficiency), 64 GiB, internal SSD |
+| Machine | Apple M3 Max (16 cores: 12 performance, 4 efficiency), 64 GiB; the documents were written to the internal SSD (noted by hand, the rest is what the script records) |
 | System | macOS 27.2.1 (Darwin 27.2.0, arm64) |
-| `cfc` | 0.7.0, `cargo build --release --locked -p cfc-cli` |
+| `cfc` | 0.7.0, `cargo build --release --locked -p cfc-cli` with rustc 1.99.1 (the sources of the tag `v0.7.0`: the commit that was built differs from it in the README only) |
 | yek | 0.26.0 |
 | code2prompt | 4.3.0 |
 | repomix | 1.19.0, on Node.js 26.13.1 |
@@ -26,9 +26,11 @@ The corpora are shallow checkouts of one commit each, without build output:
 | Corpus | Commit | Files `cfc` embeds | Document |
 | --- | --- | ---: | ---: |
 | [VS Code](https://github.com/microsoft/vscode) | `add4101fc4740ca1a23b3177070f53fad1d24526` (2026-12-05) | 21,989 | 330 MB |
-| [Linux kernel](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git) | `8e5ca834ee396006ec90fb3b9e404bdb5e3357d7` (2026-12-05, after 7.4-rc5) | 97,249 | 1.69 GB |
+| [Linux kernel](https://github.com/torvalds/linux) | `8e5ca834ee396006ec90fb3b9e404bdb5e3357d7` (2026-12-05, after 7.4-rc5) | 97,249 | 1.69 GB |
 
 Every command was run by hyperfine without a shell (`-N`), with the file cache warm: 2 warm-up runs and 10 measured runs for VS Code, 1 and 5 for the Linux kernel. Every tool wrote its document into a file on the same disk.
+
+Numbers in the [CHANGELOG](../CHANGELOG.md) and in other pages of this folder come from earlier measurements, of earlier versions and with other settings; they are not from this series and need not agree with it.
 
 ## Results
 
@@ -55,7 +57,7 @@ Wall clock time as the median of the measured runs, ± the standard deviation; p
 | code2prompt | `cl100k_base` | 61.3 s ± 2.2 | 8,494 MiB | 1,685 MB | 508.8 M |
 | repomix | | fails | | | |
 
-repomix 1.19.0 does not get through the kernel: after about 22 s it ends with `Output size exceeds JavaScript string limit`, with and without `--split-output`.
+repomix 1.19.0 does not get through the kernel: both variants end with exit code 1 and `Output size exceeds JavaScript string limit`, after 26 to 47 s, and the same with `--split-output 400mb` (`REPOMIX_EXTRA`). The script keeps the duration and the whole of standard error of a command that fails (`<name>-<variant>.stderr`).
 
 Read side by side:
 
@@ -79,7 +81,7 @@ repomix "$corpus" --quiet -o "$work/repomix-default.xml"      # "as installed"
 
 Each tool is asked for the whole project in one document with a directory tree, in its own default format, and otherwise left at its defaults. Where the settings differ from the defaults, it is to make the work the same:
 
-- **`cfc`**: `--max-file-size 1G`. By default `cfc` leaves files above 20 MiB out, which the other tools do not; the kernel has one such file (22.9 MB). VS Code has none.
+- **`cfc`**: `--max-file-size 1G`. By default `cfc` leaves files above 20 MiB out, which the other tools do not; the kernel has one such file (24.0 MB). VS Code has none.
 - **yek**: `--max-size 100GB`, as yek otherwise cuts the document at 10 MB; `--output-name`, as yek otherwise writes to standard output when that is no terminal (under hyperfine: to nowhere).
 - **repomix**: measured twice. Once as installed, which counts tokens in `o200k_base` and scans every file for secrets; once with the encoding `cfc` and code2prompt use and without the scan, which is the row to compare with `cfc --tokens`. Its cache of token counts was switched off (`REPOMIX_TOKEN_CACHE=0`), see below.
 - **code2prompt**: counts tokens on every run; it has no option to leave that out, so it has no row without a count.
@@ -91,31 +93,50 @@ The tools do not select exactly the same files. All of them respect `.gitignore`
 | VS Code | 21,989 | 20,770 | 21,324 | 21,001 |
 | Linux kernel | 97,249 | 97,116 | 97,252 | - |
 
-(`cfc` and repomix report the number; for yek and code2prompt the headings of the files in the document were counted.) The documents differ by at most 4 % in size, and `cfc` writes the largest one on both corpora.
+(As the script counts them, in a run of its own with `BENCH_RUNS=0`: for `cfc` the number `cfc plan --json` states, for the others the headings of the files in the document. A file that holds a line which looks like such a heading counts twice, so these three numbers may be slightly high. repomix as installed has 20,985: its scan for secrets takes 16 files out.) The documents differ by at most 4 % in size, and `cfc` writes the largest one on both corpora.
 
 ## Limitations
 
 - **One machine, one operating system.** The ratios on Linux, on Windows, on a disk that is slower or with fewer cores may be different. Nothing here was measured with a cold file cache; a first run after a boot is slower for every tool.
 - **The machine was not idle.** It is a desktop with its usual background processes, and other work ran on it during the measurement. The whole series was run twice; the medians of the two passes differ by at most 7 %, which is the precision to read these numbers with. The tables show the second pass.
-- **Two corpora, both large.** For a project of a few hundred files every one of these tools is done in a fraction of a second, and the time to start the process and, with a token count, to load the vocabulary is most of it (`cfc --tokens` needs about 0.25 s for that).
+- **Two corpora, both large.** For a project of a few hundred files every one of these tools is done in a fraction of a second, and the time to start the process and, with a token count, to load the vocabulary is most of it: for the `crates` directory of this repository (84 files, 1.3 MB) `cfc` took 0.016 s and `cfc --tokens` 0.27 s (median of 20 runs).
 - **The token cache of repomix.** repomix keeps the token counts of files it has seen in a cache on disk. It was switched off so that every run does the same work, which is what a first run costs. With the cache, repeated runs over the unchanged VS Code checkout took 3.30 s ± 0.66 instead of 4.37 s.
 - **The token counts are not the same number.** `cfc` and code2prompt count the document in `cl100k_base`; repomix counts in `o200k_base` unless told otherwise. The time to count is compared here, not the counts.
+- **yek had no history to order by.** yek puts the files it takes for the important ones last, and reads the history of the repository for that. The corpora are shallow checkouts of one commit, so there was next to nothing to read; on a full clone yek has more to do.
+- **Peak memory is that of one process.** It is the largest resident set hyperfine reports for the command (`ru_maxrss`), not a sum over processes. `cfc`, yek and code2prompt are one process each. repomix counts tokens in threads of its process, but its pool of workers runs other work in child processes (the scan for secrets among it), whose memory is not added: its figure is a lower bound.
 - **Speed is one property.** The tools differ in what they are for: repomix scans for secrets and can compress code, code2prompt has templates, yek orders files by importance. None of that is measured.
 
 ## Running it yourself
 
-Needed: `cfc` built from this repository, [hyperfine](https://github.com/sharkdp/hyperfine) and `jq`, and whichever of the other tools are to be measured (one that is not installed is left out).
+Needed: `cfc` built from the tag `v0.7.0` of this repository, [hyperfine](https://github.com/sharkdp/hyperfine) and `jq`, and whichever of the other tools are to be measured (one that is not installed is left out). The versions of this page, installed into a directory of their own (repomix ran on Node.js 26.13.1):
 
 ```sh
-cargo build --release --locked -p cfc-cli
+git worktree add ../cfc-0.7.0 v0.7.0
+cargo build --release --locked -p cfc-cli --manifest-path ../cfc-0.7.0/Cargo.toml
+export CFC="$PWD/../cfc-0.7.0/target/release/cfc"
 
-git clone --depth 1 https://github.com/microsoft/vscode.git
-# for the commit of this page:
-#   git -C vscode fetch --depth 1 origin add4101fc4740ca1a23b3177070f53fad1d24526
-#   git -C vscode checkout FETCH_HEAD
-
-BENCH_RUNS=10 BENCH_WARMUP=2 scripts/bench.sh vscode
-BENCH_RUNS=5 BENCH_WARMUP=1 scripts/bench.sh path/to/linux
+cargo install --locked --root ../bench-tools hyperfine@2.0.0 yek@0.26.0 code2prompt@4.3.0
+npm install --prefix ../bench-tools repomix@1.19.0
+export PATH="$PWD/../bench-tools/bin:$PWD/../bench-tools/node_modules/.bin:$PATH"
 ```
 
-The script writes into `./bench-results` (or `$BENCH_OUT`): `<name>-<variant>.json` with every single run as hyperfine measured it, `<name>-env.txt` with the versions, the commit of the corpus and the machine, and `<name>.md` with the table. `CFC`, `YEK`, `CODE2PROMPT`, `REPOMIX` and `HYPERFINE` name the programs if they are not on the `PATH`; `BENCH_VARIANTS` chooses what is measured. The head of the script says the rest.
+The corpora, as shallow checkouts of the commits of this page, beside the repository and not inside it:
+
+```sh
+git init ../vscode
+git -C ../vscode fetch --depth 1 https://github.com/microsoft/vscode.git add4101fc4740ca1a23b3177070f53fad1d24526
+git -C ../vscode checkout FETCH_HEAD
+
+git init ../linux
+git -C ../linux fetch --depth 1 https://github.com/torvalds/linux.git 8e5ca834ee396006ec90fb3b9e404bdb5e3357d7
+git -C ../linux checkout FETCH_HEAD
+```
+
+The measurement, from the root of this repository:
+
+```sh
+BENCH_RUNS=10 BENCH_WARMUP=2 scripts/bench.sh ../vscode
+BENCH_RUNS=5 BENCH_WARMUP=1 scripts/bench.sh ../linux
+```
+
+The script writes into `./bench-results` (or `$BENCH_OUT`): `<name>-<variant>.json` with every single run as hyperfine measured it, `<name>-env.txt` with the versions, the commits of the corpus and of this repository and the machine, and `<name>.md` with the table. `CFC`, `YEK`, `CODE2PROMPT`, `REPOMIX` and `HYPERFINE` name the programs if they are not on the `PATH`; `BENCH_VARIANTS` chooses what is measured, `BENCH_RUNS=0` only counts files, bytes and tokens. The JSON files hold the command lines with the paths of the machine, which is why `bench-results` is not under version control. The head of the script says the rest.

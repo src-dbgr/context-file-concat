@@ -16,10 +16,14 @@
 #                   the programs (default: target/release/cfc of this repository,
 #                   the others from PATH)
 #   BENCH_OUT       where the results go (default: ./bench-results)
-#   BENCH_RUNS      measured runs per command (default: 10)
+#   BENCH_RUNS      measured runs per command (default: 10); 0 measures nothing
+#                   and only runs every command once, for the sizes and the
+#                   numbers of files (hyperfine is not needed then)
 #   BENCH_WARMUP    runs before them that are not measured (default: 1)
 #   BENCH_VARIANTS  what to measure, in this order (default: all of
 #                   "cfc cfc-tokens yek code2prompt repomix repomix-default")
+#   REPOMIX_EXTRA   further arguments for both variants of repomix, split at
+#                   blanks (for example "--split-output 400mb")
 #   REPOMIX_TOKEN_CACHE
 #                   repomix keeps the token counts of files it has seen in a cache
 #                   on disk; 0 (default here) switches it off, so that every run
@@ -27,12 +31,28 @@
 #
 # Results, in $BENCH_OUT:
 #   <name>-<variant>.json   what hyperfine measured (every single run)
-#   <name>-env.txt          versions, the commit of the corpus, the machine
+#   <name>-<variant>.stderr only for a command that failed: how long it ran, its
+#                           exit code and all it wrote to standard error
+#   <name>-env.txt          versions, the commits of the corpus and of this
+#                           repository, the machine
 #   <name>.md               the table: median, standard deviation, range, peak
-#                           memory, size of the document and its tokens
-#                           (cl100k_base, every document counted by `cfc tokens`)
+#                           memory, the files in the document, its size and its
+#                           tokens (cl100k_base, every document counted by
+#                           `cfc tokens`)
 #
-# Needs hyperfine and jq. Build cfc first: cargo build --release --locked -p cfc-cli
+# The files in a document are the blocks it has: for cfc the number its plan
+# states, for the others the headings of the files, counted in the document (a
+# file that holds a line which looks like such a heading counts twice).
+#
+# The JSON of hyperfine and the .stderr files hold the command lines, and with
+# them the paths of this machine.
+#
+# Before a command is measured it is run once, to see whether the tool gets
+# through the corpus at all. That costs the time of one run more: about a minute
+# for code2prompt on the Linux kernel.
+#
+# Needs jq, and hyperfine unless BENCH_RUNS is 0. Build cfc first:
+#   cargo build --release --locked -p cfc-cli
 
 set -euo pipefail
 
@@ -56,9 +76,14 @@ hyperfine=${HYPERFINE:-hyperfine}
 runs=${BENCH_RUNS:-10}
 warmup=${BENCH_WARMUP:-1}
 variants=${BENCH_VARIANTS:-cfc cfc-tokens yek code2prompt repomix repomix-default}
+repomix_extra=${REPOMIX_EXTRA:-}
 export REPOMIX_TOKEN_CACHE=${REPOMIX_TOKEN_CACHE:-0}
 
-for tool in "$cfc" "$hyperfine" jq; do
+needed=("$cfc" jq)
+if [ "$runs" != 0 ]; then
+    needed+=("$hyperfine")
+fi
+for tool in "${needed[@]}"; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "$tool is not there (cfc: cargo build --release --locked -p cfc-cli)" >&2
         exit 1
@@ -67,6 +92,18 @@ done
 
 mkdir -p "${BENCH_OUT:-bench-results}"
 out=$(cd "${BENCH_OUT:-bench-results}" && pwd)
+
+# hyperfine is given a command as one line, which it splits the way a shell does.
+# A path with a control character in it (a line feed, say) does not get through
+# that as what it is, so there is none.
+for path in "$corpus" "$out" "$name" "$cfc" "$yek" "$code2prompt" "$repomix"; do
+    case "$path" in
+    *[[:cntrl:]]*)
+        echo "a path or name with a control character in it cannot be measured" >&2
+        exit 2
+        ;;
+    esac
+done
 # The documents are written here and removed again. Spotlight of macOS does not
 # index a directory of this name, so it does not read them while the next run is
 # measured.
@@ -77,43 +114,46 @@ trap 'rm -rf "$work"' EXIT
 # file of its own in the current one.
 cd "$work"
 
-# Sets `cmd` (the command line), `doc` (the document it writes) and `tool` (the
-# program) for a variant.
+# Sets `cmd` (the command line), `doc` (the document it writes), `tool` (the
+# program) and `heading` (what the line that heads a file in the document looks
+# like, for grep; empty for cfc, which is asked) for a variant.
 variant() {
     case "$1" in
     cfc)
         # cfc leaves files above 20 MiB out unless told otherwise; the other tools
         # have no such limit (the Linux kernel has one such file).
-        tool=$cfc doc=$work/cfc.txt
+        tool=$cfc doc=$work/cfc.txt heading=
         cmd=("$cfc" "$corpus" -q --max-file-size 1G -o "$doc")
         ;;
     cfc-tokens)
-        tool=$cfc doc=$work/cfc-tokens.txt
+        tool=$cfc doc=$work/cfc-tokens.txt heading=
         cmd=("$cfc" "$corpus" -q --max-file-size 1G --tokens -o "$doc")
         ;;
     yek)
         # Without --output-name yek writes to standard output when that is not a
         # terminal; --max-size keeps it from cutting the document at 10 MB.
-        tool=$yek doc=$work/yek/yek.txt
+        tool=$yek doc=$work/yek/yek.txt heading='^>>>> '
         mkdir -p "$work/yek"
         cmd=("$yek" "$corpus" --no-config --max-size 100GB --tree-header
             --output-dir "$work/yek" --output-name yek.txt)
         ;;
     code2prompt)
         # Counts tokens on every run; there is no option to leave that out.
-        tool=$code2prompt doc=$work/code2prompt.md
+        tool=$code2prompt doc=$work/code2prompt.md heading='^`.*`:$'
         cmd=("$code2prompt" "$corpus" -q --encoding cl100k -O "$doc")
         ;;
     repomix)
         # The same work as `cfc --tokens`: the same encoding, no scan for secrets.
-        tool=$repomix doc=$work/repomix.xml
+        tool=$repomix doc=$work/repomix.xml heading='^<file path="'
+        # shellcheck disable=SC2206  # split at blanks, as documented
         cmd=("$repomix" "$corpus" --quiet --no-security-check
-            --token-count-encoding cl100k_base -o "$doc")
+            --token-count-encoding cl100k_base -o "$doc" $repomix_extra)
         ;;
     repomix-default)
         # As it is installed: tokens in o200k_base and a scan for secrets.
-        tool=$repomix doc=$work/repomix-default.xml
-        cmd=("$repomix" "$corpus" --quiet -o "$doc")
+        tool=$repomix doc=$work/repomix-default.xml heading='^<file path="'
+        # shellcheck disable=SC2206
+        cmd=("$repomix" "$corpus" --quiet -o "$doc" $repomix_extra)
         ;;
     *)
         echo "unknown variant: $1" >&2
@@ -133,17 +173,27 @@ first_line() {
         echo "corpus commit: $(git -C "$corpus" rev-parse HEAD) ($(git -C "$corpus" log -1 --format=%cI))"
     fi
     echo "cfc: $(first_line "$cfc" --version)"
-    echo "hyperfine: $(first_line "$hyperfine" --version)"
+    if git -C "$repo" rev-parse HEAD >/dev/null 2>&1; then
+        echo "cfc repository: $(git -C "$repo" rev-parse HEAD)"
+    fi
+    for other in rustc node "$hyperfine"; do
+        if command -v "$other" >/dev/null 2>&1; then
+            echo "$(basename "$other"): $(first_line "$other" --version)"
+        fi
+    done
     for other in "$yek" "$code2prompt" "$repomix"; do
         if command -v "$other" >/dev/null 2>&1; then
             echo "$(basename "$other"): $(first_line "$other" --version)"
         fi
     done
-    echo "runs: $runs, warmup: $warmup, REPOMIX_TOKEN_CACHE=$REPOMIX_TOKEN_CACHE"
+    echo "runs: $runs, warmup: $warmup, REPOMIX_TOKEN_CACHE=$REPOMIX_TOKEN_CACHE, REPOMIX_EXTRA=$repomix_extra"
     echo "system: $(uname -srm)"
     if [ "$(uname -s)" = Darwin ]; then
         echo "os: $(sw_vers -productName) $(sw_vers -productVersion)"
         echo "cpu: $(sysctl -n machdep.cpu.brand_string), $(sysctl -n hw.ncpu) cores"
+        if sysctl -n hw.perflevel1.physicalcpu >/dev/null 2>&1; then
+            echo "cores: $(sysctl -n hw.perflevel0.physicalcpu) performance, $(sysctl -n hw.perflevel1.physicalcpu) efficiency"
+        fi
         echo "memory: $(($(sysctl -n hw.memsize) / 1073741824)) GiB"
     else
         echo "cpu: $(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed 's/^ *//'), $(getconf _NPROCESSORS_ONLN) cores"
@@ -151,9 +201,9 @@ first_line() {
     fi
 } | tee "$out/$name-env.txt" >&2
 
-# One row of the table from a result of hyperfine: 2.x keeps a summary per metric,
-# 1.x the figures of the wall clock at the top of a result.
-row='
+# The figures of a result of hyperfine as cells of the table: 2.x keeps a summary
+# per metric, 1.x the figures of the wall clock at the top of a result.
+cells='
 def s: . * 1000 | round / 1000 | tostring;
 .results[0]
 | (if .summary then
@@ -163,15 +213,14 @@ def s: . * 1000 | round / 1000 | tostring;
    else
       { median, stddev, min, max, memory: ((.memory_usage_byte // []) | max) }
    end) as $r
-| "| `\($variant)` | \($r.median | s) | \($r.stddev // 0 | s) | \($r.min | s) – \($r.max | s) | "
+| "\($r.median | s) | \($r.stddev // 0 | s) | \($r.min | s) – \($r.max | s) | "
   + (if $r.memory then ($r.memory / 1048576 | round | tostring) else "-" end)
-  + " | \($bytes) | \($tokens) |"
 '
 
 table=$out/$name.md
 {
-    echo "| Variant | Median (s) | ± σ (s) | Range (s) | Peak memory (MiB) | Document (bytes) | Tokens (cl100k_base) |"
-    echo "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"
+    echo "| Variant | Median (s) | ± σ (s) | Range (s) | Peak memory (MiB) | Files | Document (bytes) | Tokens (cl100k_base) |"
+    echo "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
 } >"$table"
 
 for v in $variants; do
@@ -183,19 +232,40 @@ for v in $variants; do
     echo "== $v: ${cmd[*]}" >&2
     # A run that is not measured: it shows whether the tool gets through the
     # corpus at all.
-    if ! "${cmd[@]}" >/dev/null 2>"$work/stderr"; then
-        echo "== $v: failed on this corpus:" >&2
-        tail -n 5 "$work/stderr" >&2
-        echo "| \`$v\` | failed | | | | | |" >>"$table"
+    rm -f "$out/$name-$v.stderr"
+    status=0
+    SECONDS=0
+    "${cmd[@]}" >/dev/null 2>"$work/stderr" || status=$?
+    if [ "$status" -ne 0 ]; then
+        {
+            echo "command: ${cmd[*]}"
+            echo "exit code: $status, after $SECONDS s"
+            echo "standard error:"
+            cat "$work/stderr"
+        } >"$out/$name-$v.stderr"
+        echo "== $v: failed on this corpus (exit code $status, after $SECONDS s), see $name-$v.stderr" >&2
+        echo "| \`$v\` | failed (exit code $status, after $SECONDS s) | | | | | | |" >>"$table"
         continue
     fi
-    "$hyperfine" -N --warmup "$warmup" --runs "$runs" \
-        --export-json "$out/$name-$v.json" -n "$v" "$(printf '%q ' "${cmd[@]}")" >&2
-    bytes=$(wc -c <"$doc" | tr -d ' ')
-    # The same counter for every document; one that is not UTF-8 has no count.
-    tokens=$("$cfc" tokens "$doc" 2>/dev/null || echo "-")
-    jq -r --arg variant "$v" --arg bytes "$bytes" --arg tokens "$tokens" "$row" \
-        "$out/$name-$v.json" >>"$table"
+    if [ "$runs" != 0 ]; then
+        "$hyperfine" -N --warmup "$warmup" --runs "$runs" \
+            --export-json "$out/$name-$v.json" -n "$v" "$(printf '%q ' "${cmd[@]}")" >&2
+        measured=$(jq -r "$cells" "$out/$name-$v.json")
+    else
+        measured="- | - | - | -"
+    fi
+    files=- bytes=- tokens=-
+    if [ -f "$doc" ]; then
+        if [ -n "$heading" ]; then
+            files=$(LC_ALL=C grep -a -c -- "$heading" "$doc" || true)
+        else
+            files=$("$cfc" plan "$corpus" --json --max-file-size 1G | jq .counts.selected)
+        fi
+        bytes=$(wc -c <"$doc" | tr -d ' ')
+        # The same counter for every document; one that is not UTF-8 has no count.
+        tokens=$("$cfc" tokens "$doc" 2>/dev/null || echo "-")
+    fi
+    echo "| \`$v\` | $measured | $files | $bytes | $tokens |" >>"$table"
     rm -rf "$doc"
 done
 

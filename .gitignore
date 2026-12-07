@@ -31,6 +31,8 @@ pnpm-debug.log
 cfc_output/
 output.txt
 cfc_output*.txt
+# Results of scripts/bench.sh (they hold the paths of the machine)
+/bench-results/
 # General log files
 *.log
 
