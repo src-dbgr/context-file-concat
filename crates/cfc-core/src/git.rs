@@ -268,11 +268,15 @@ fn may_be_a_revision(revision: &str) -> bool {
 ///   rules only the `.gitignore` files decide which new files are listed.
 /// - **No filter is run.** The filters the repository configures are asked for
 ///   (`git config`, which runs nothing) and each is switched off by name
-///   ([`without_filters`]): that is what keeps them from running, with every
+///   ([`overriding`]): that is what keeps them from running, with every
 ///   git. A git that can be told so (2.40 and newer) also reads the attributes
 ///   of files, which assign the filters, from the empty tree instead of the
 ///   working tree (`--attr-source`). A file that a filter would have changed is
 ///   compared as it is.
+/// - **No transport the repository allows.** Every transport is refused by every
+///   run; a repository can allow one of its own (`protocol.<name>.allow`), which
+///   would outrank the refusal of all. Those are asked for with the filters and
+///   refused by name as well.
 /// - Git has to be 2.32 or newer: the first that reads no configuration of the
 ///   user when it is told so.
 ///
@@ -335,9 +339,10 @@ struct Git {
     root: PathBuf,
     /// `Some` for a run that keeps to its project.
     confinement: Option<Confinement>,
-    /// The settings that switch off the filters of the repository, for a run that
-    /// keeps to its project.
-    without_filters: Vec<String>,
+    /// The settings that switch off the filters of the repository and refuse the
+    /// transports it allows, for a run that keeps to its project
+    /// ([`overriding`]).
+    overrides: Vec<String>,
     /// The tree git reads the attributes of files from, for a run that keeps to
     /// its project and a git that can be told: the empty one.
     attributes_from: Option<&'static str>,
@@ -367,7 +372,7 @@ impl Git {
         let mut git = Self {
             root: query.root.to_path_buf(),
             confinement,
-            without_filters: Vec::new(),
+            overrides: Vec::new(),
             attributes_from: None,
             version: None,
         };
@@ -383,15 +388,21 @@ impl Git {
                 )));
             }
             let configured = git.run(
-                &words(&["config", "-z", "--name-only", "--get-regexp", r"^filter\."]),
+                &words(&[
+                    "config",
+                    "-z",
+                    "--name-only",
+                    "--get-regexp",
+                    NAMES_PROGRAMS,
+                ]),
                 query.cancel,
                 everything,
             )?;
-            git.without_filters = match configured.status.code() {
-                Some(0) => without_filters(&configured.answer).map_err(|name| {
+            git.overrides = match configured.status.code() {
+                Some(0) => overriding(&configured.answer).map_err(|name| {
                     git.failure(format!(
-                        "The repository configures a filter that cannot be switched off by \
-                         its name: {name}"
+                        "The repository configures a filter or a transport that cannot be \
+                         switched off by its name: {name}"
                     ))
                 })?,
                 // Nothing matches: there is none.
@@ -436,7 +447,9 @@ impl Git {
             command.args(["-c", setting]);
         };
         set("core.quotePath=false");
-        set("core.fsmonitor=false");
+        // No program that watches the files. Empty, not `false`: to a git before
+        // 2.36 the value is the program, and `false` is one.
+        set("core.fsmonitor=");
         // And it does not write the index, see `parse_listing`.
         set("diff.autoRefreshIndex=false");
         // A directory of the project that looks like a repository is none.
@@ -449,7 +462,7 @@ impl Git {
         if let Some(confinement) = &self.confinement {
             set(&format!("core.excludesFile={NO_FILE}"));
             set(&format!("core.attributesFile={NO_FILE}"));
-            for setting in &self.without_filters {
+            for setting in &self.overrides {
                 set(setting);
             }
             if let Some(tree) = self.attributes_from {
@@ -860,40 +873,60 @@ fn version_of(written: &str) -> Option<(u32, u32)> {
     Some((numbers.next()??, numbers.next()??))
 }
 
-/// The settings that switch off the filters whose settings `configured` names
-/// (what `git config -z --name-only --get-regexp '^filter\.'` writes:
-/// `filter.<name>.<setting>`, each followed by a NUL byte): for every filter, no
-/// program to clean a file with, none to convert it back, no process that does
-/// both, and no demand that there be one.
+/// What the configuration of a repository is asked for, by a run that keeps to its
+/// project: the names of its settings about filters and about transports.
+const NAMES_PROGRAMS: &str = r"^(filter|protocol)\.";
+
+/// The settings that take back what the settings `configured` names would let git
+/// run (what `git config -z --name-only --get-regexp` writes for
+/// [`NAMES_PROGRAMS`]: names, each followed by a NUL byte):
 ///
-/// A setting is handed to git as `name=value`, so a filter whose name holds a `=`
-/// or what is no text cannot be named this way: it is returned as the error, and
-/// its repository is one git is not asked about.
-fn without_filters(configured: &[u8]) -> Result<Vec<String>, String> {
-    let mut filters: Vec<&str> = Vec::new();
+/// - For every filter (`filter.<name>.<setting>`): no program to clean a file
+///   with, none to convert it back, no process that does both, and no demand
+///   that there be one.
+/// - For every transport the repository says something about
+///   (`protocol.<name>.allow`): that it is not allowed. A transport is a program
+///   (`git-remote-<name>`, whatever is found under that name), and the ones
+///   git knows by itself ([`TRANSPORTS`]) are not all there can be. A transport
+///   nobody says anything about is not allowed either (`protocol.allow`, which a
+///   setting for one transport outranks: hence these).
+///
+/// A setting is handed to git as `name=value`, so a filter or a transport whose
+/// name holds a `=` or what is no text cannot be named this way: it is returned
+/// as the error, and its repository is one git is not asked about.
+fn overriding(configured: &[u8]) -> Result<Vec<String>, String> {
+    let (mut filters, mut transports): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
     for setting in names(configured) {
-        let name = std::str::from_utf8(setting)
-            .ok()
-            .and_then(|setting| setting.strip_prefix("filter."))
-            .and_then(|setting| setting.rsplit_once('.'))
-            .map(|(name, _)| name)
-            .filter(|name| !name.contains('=') && !name.chars().any(char::is_control))
-            .ok_or_else(|| String::from_utf8_lossy(setting).into_owned())?;
-        if !filters.contains(&name) {
-            filters.push(name);
+        let unnamable = || String::from_utf8_lossy(setting).into_owned();
+        let setting = std::str::from_utf8(setting).map_err(|_| unnamable())?;
+        let (about, rest) = match setting.split_once('.') {
+            Some(("filter", rest)) => (&mut filters, rest),
+            Some(("protocol", rest)) => (&mut transports, rest),
+            _ => continue,
+        };
+        // `protocol.allow` is about no transport in particular.
+        let Some((name, _)) = rest.rsplit_once('.') else {
+            continue;
+        };
+        if name.contains('=') || name.chars().any(char::is_control) {
+            return Err(unnamable());
+        }
+        if !about.contains(&name) {
+            about.push(name);
         }
     }
-    Ok(filters
+    let filters = filters.iter().flat_map(|name| {
+        [
+            format!("filter.{name}.clean="),
+            format!("filter.{name}.smudge="),
+            format!("filter.{name}.process="),
+            format!("filter.{name}.required=false"),
+        ]
+    });
+    let transports = transports
         .iter()
-        .flat_map(|name| {
-            [
-                format!("filter.{name}.clean="),
-                format!("filter.{name}.smudge="),
-                format!("filter.{name}.process="),
-                format!("filter.{name}.required=false"),
-            ]
-        })
-        .collect())
+        .map(|name| format!("protocol.{name}.allow=never"));
+    Ok(filters.chain(transports).collect())
 }
 
 /// A file of the listing of what differs from a commit.
