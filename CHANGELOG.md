@@ -5,6 +5,11 @@
 ### Fixed
 
 - **A file name with a line feed no longer breaks the plain format or the list of `cfc plan`.** 0.7.0 escaped control characters in the names of the directory tree; the path that heads the block of a file in the plain format, and the lines `cfc plan` writes (the files on standard output, `left out (...)` on standard error), still wrote a path with a line feed in it on two lines, the second of which read like a path of its own. Both now write the path by the rule of the tree (`sub/new\nline.txt` for a name with a line feed; `\r`, `\t`, `\u{1b}`, the Unicode line and paragraph separators), so a file is one heading line and one line of a plan. The rule is one function of the core, now public (`cfc_core::on_one_line`), which the tree, the plain format and `cfc` share. Paths without such characters are unchanged, byte for byte; Markdown and XML were safe already and are unchanged; the JSON (`path`, `relative_path`, `display_path`) keeps the paths as they are.
+- **Two differences from git in the ignore files above `ROOT` are gone.** Both concern a `ROOT` below the root of its repository, whose ignore files above it are read since 0.7.0:
+  - A pattern above `ROOT` that takes something back (`!keep.log` in `repo/.gitignore`) now also takes back what the global gitignore of the user hides, as it does for git, where the global file is the last to decide. `cfc repo/backend` left such a file out while `cfc repo` and git listed it. The global gitignore is still read once per scan: by the scan itself where there are rules above the project, by its walk otherwise.
+  - The exclude file of a repository whose `.git` is a file is read: for a linked worktree (`git worktree add`) the `info/exclude` of the repository it belongs to (its common directory), for a submodule the `info/exclude` of its own directory. Only a `.git` directory was looked into before, so `cfc worktree/backend` embedded what `info/exclude` hides. `ignored_from_above` names such a file by its own path.
+
+  Tests hold both against `git ls-files --others --exclude-standard` in repositories git has made (where git is installed). Unchanged: a run that keeps to its project (the MCP server) reads neither the exclude file nor the global gitignore.
 
 ## [0.7.0] - 2026-12-06
 
