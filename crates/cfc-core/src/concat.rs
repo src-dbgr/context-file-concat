@@ -1324,7 +1324,28 @@ impl<'a> Concat<'a> {
                     .as_ref()
                     .is_some_and(|named| named.files.contains(path))
             });
-            let fit = budget::fit(&layout, budget, &selected_files, &order, &cancellation)?;
+            // The files the scan has listed as text: it has read what decides
+            // that, so their blocks hold their content, and their sizes tell
+            // which of them cannot fit without their being read.
+            let known_text: Vec<bool> = {
+                let text: HashSet<&Path> = items
+                    .iter()
+                    .filter(|item| !item.is_directory && !item.is_binary)
+                    .map(|item| item.path.as_path())
+                    .collect();
+                selected_files
+                    .iter()
+                    .map(|path| text.contains(path.as_path()))
+                    .collect()
+            };
+            let fit = budget::fit(
+                &layout,
+                budget,
+                &selected_files,
+                &known_text,
+                &order,
+                &cancellation,
+            )?;
             drop(generated_at);
 
             for &index in &fit.over_budget {
