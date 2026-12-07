@@ -112,35 +112,54 @@ pub(crate) fn items_of_selection(root: &Path, selected: &[PathBuf]) -> Vec<FileI
     items
 }
 
-/// The name of an entry as a tree shows it: on one line, whatever the name holds.
+/// `text` on one line, whatever it holds: the one rule by which a name or a path
+/// is written where a line stands for an entry (an entry of the tree, the line of
+/// a file in the plain format, a line of `cfc plan`).
 ///
-/// A tree is a layout of lines, one entry per line, and a file name may hold a
-/// line end or any other control character (every byte but `/` and NUL is allowed
-/// in one). Written as it is, such a name breaks its line in two, the second of
-/// which looks like an entry that is not there; an escape sequence in a name does
-/// to a terminal whatever it says. So a control character is shown the way Rust
-/// writes it in a string, and so are the two characters Unicode has for the end of
-/// a line: a line feed as `\n`, a carriage return as `\r`, a tab as `\t`, any
-/// other by its number (`\u{1b}`, `\u{2028}`). Every other character is shown as
-/// it is, a backslash included: the tree is for a reader, and a name is taken from
-/// the paths of the files (the report of a run, the JSON of the tools), not from
-/// the tree.
+/// A file name may hold a line end or any other control character (every byte but
+/// `/` and NUL is allowed in one). Written as it is, such a name breaks its line
+/// in two, the second of which looks like an entry that is not there; an escape
+/// sequence in a name does to a terminal whatever it says. So a control character
+/// is shown the way Rust writes it in a string, and so are the two characters
+/// Unicode has for the end of a line: a line feed as `\n`, a carriage return as
+/// `\r`, a tab as `\t`, any other by its number (`\u{1b}`, `\u{2028}`). Every
+/// other character is shown as it is, a backslash included: the line is for a
+/// reader, and whoever needs the path itself takes it from the report of a run
+/// (the JSON of the tools), which is untouched by this.
 ///
-/// What is not valid Unicode in a name is replaced (U+FFFD), as everywhere a path
-/// is shown.
-pub(crate) fn shown_name(name: &OsStr) -> Cow<'_, str> {
-    let name = name.to_string_lossy();
-    if is_plain(name.as_bytes()) || !name.chars().any(breaks_a_line) {
-        return name;
+/// A text without such a character is returned as it is, borrowed.
+///
+/// ```
+/// assert_eq!(cfc_core::on_one_line("src/main.rs"), "src/main.rs");
+/// assert_eq!(cfc_core::on_one_line("sub/new\nline.txt"), "sub/new\\nline.txt");
+/// ```
+pub fn on_one_line(text: &str) -> Cow<'_, str> {
+    if is_plain(text.as_bytes()) || !text.chars().any(breaks_a_line) {
+        return Cow::Borrowed(text);
     }
-    let mut shown = String::with_capacity(name.len() + 8);
-    for character in name.chars() {
+    let mut shown = String::with_capacity(text.len() + 8);
+    for character in text.chars() {
         match breaks_a_line(character) {
             true => push_escaped(&mut shown, character),
             false => shown.push(character),
         }
     }
     Cow::Owned(shown)
+}
+
+/// The name of an entry as a tree shows it: on one line, whatever the name holds
+/// ([`on_one_line`]).
+///
+/// What is not valid Unicode in a name is replaced (U+FFFD), as everywhere a path
+/// is shown.
+pub(crate) fn shown_name(name: &OsStr) -> Cow<'_, str> {
+    match name.to_string_lossy() {
+        Cow::Borrowed(name) => on_one_line(name),
+        Cow::Owned(name) => match on_one_line(&name) {
+            Cow::Owned(shown) => Cow::Owned(shown),
+            Cow::Borrowed(_) => Cow::Owned(name),
+        },
+    }
 }
 
 /// How many bytes [`shown_name`] makes of `name`, for whoever wants to know how

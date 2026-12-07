@@ -1147,6 +1147,75 @@ fn a_document_beyond_its_limit_ends_with_3_and_leaves_the_file_alone() {
     cfc(arguments).succeeded();
 }
 
+/// A file name may hold a line end. The list of a plan is one line per file all
+/// the same, on standard output and in what standard error says is left out, and
+/// so is the line that heads the block of the file in the plain format: the path
+/// is written as the tree writes a name. The JSON has the path as it is.
+#[cfg(unix)]
+#[test]
+fn a_name_with_a_line_end_is_one_line_of_a_plan_and_of_the_plain_format() {
+    let (_dir, root) = project();
+    fs::write(root.join("src/new\nline.rs"), "fn new() {}\n").unwrap();
+    fs::write(root.join("bro\rken\u{1b}[2J.png"), [0x89, b'P', 0, 1]).unwrap();
+
+    let run = cfc(["plan".as_ref(), root.as_os_str()]);
+    run.succeeded();
+    let listed: Vec<&str> = run.stdout().lines().collect();
+    assert_eq!(
+        listed,
+        [
+            "project/.gitignore",
+            "project/docs/guide.md",
+            "project/notes.txt",
+            "project/src/lib.rs",
+            "project/src/main.rs",
+            "project/src/new\\nline.rs"
+        ]
+    );
+    assert!(
+        run.stderr
+            .contains("cfc: left out (binary): project/bro\\rken\\u{1b}[2J.png\n"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.stderr.contains(['\r', '\u{1b}']), "{}", run.stderr);
+
+    // The paths as they are: for a program.
+    let planned = cfc(["plan".as_ref(), root.as_os_str(), "--json".as_ref()]).json();
+    let shown: Vec<&str> = planned["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|file| file["display_path"].as_str())
+        .collect();
+    assert!(shown.contains(&"project/src/new\nline.rs"), "{shown:?}");
+    assert!(
+        shown.contains(&"project/bro\rken\u{1b}[2J.png"),
+        "{shown:?}"
+    );
+
+    // The document: one line heads the block, and no line is a path that is not
+    // there.
+    let run = cfc([
+        root.as_os_str(),
+        "--no-tree".as_ref(),
+        "--no-header".as_ref(),
+        "--ext".as_ref(),
+        "rs".as_ref(),
+    ]);
+    run.succeeded();
+    let document = run.stdout();
+    assert!(
+        document.contains("\nproject/src/new\\nline.rs\n===FILE-START===\nfn new() {}\n"),
+        "{document}"
+    );
+    assert_eq!(document.matches("===FILE-START===").count(), 3);
+    assert_eq!(
+        document.lines().filter(|line| *line == "line.rs").count(),
+        0
+    );
+}
+
 /// A name that is not valid Unicode cannot be written into JSON as it is: the
 /// result is JSON all the same, with the path that is shown and without the exact
 /// one.
