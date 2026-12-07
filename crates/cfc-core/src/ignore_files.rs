@@ -44,7 +44,8 @@
 //! file of a linked worktree or a submodule is read once, here. That of a `.git`
 //! directory is read by the walk, and a second time here in two cases: the one of
 //! the repository that begins at the project (to tell whether it takes anything
-//! back), and all of them where the global gitignore is read here. A scan asks
+//! back), and all of them where the global gitignore or another exclude file
+//! that decides after them is read here. A scan asks
 //! each directory it enters for a `.git` entry, one look beside the one the walk
 //! takes for `.git/info/exclude`. That look is the price of finding a worktree
 //! or a submodule inside the project: one `stat` per directory, in every scan
@@ -287,11 +288,18 @@ impl IgnoreFiles {
     /// `true` if the exclude file of a repository with such a `.git` entry
     /// decides here. The one of a linked worktree or a submodule always does:
     /// the walk does not find it. The one in a `.git` directory is the walk's,
-    /// which has it in its chain before the global gitignore; it decides here as
-    /// well where the global gitignore is read here, which it may take back from.
+    /// which has it in its chain before the global gitignore. It decides here as
+    /// well wherever something that is read here decides after it, which it may
+    /// take back from (the nearest repository first): the global gitignore, the
+    /// exclude file of the repository above the project, or an exclude file
+    /// that was found on the way (that of a submodule around it). A scan with
+    /// none of these, as most are, reads no exclude file of a `.git` directory.
     /// Both say the same about an entry, so asking twice changes nothing.
     fn reads_exclude_file_of(&self, entry: vcs::GitEntry) -> bool {
-        entry == vcs::GitEntry::File || self.global.is_some()
+        entry == vcs::GitEntry::File
+            || self.global.is_some()
+            || !self.above.exclude.is_empty()
+            || self.excludes.any.load(Ordering::Acquire)
     }
 
     /// The ignore files above the project that have hidden entries so far, by
@@ -1465,6 +1473,50 @@ mod tests {
             ]
         );
         assert_eq!(scan(&repo), of_the_project);
+    }
+
+    /// The exclude file of the nearest repository decides first, also where the
+    /// walk reads the global gitignore: a repository inside the project takes
+    /// back (`!`) what the exclude file of the repository above the project
+    /// hides, or that of a submodule around it, for what lies in it.
+    #[test]
+    fn the_exclude_file_of_the_nearest_repository_decides_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let backend = repo.join("backend");
+        write(&repo, ".git/HEAD", "ref: refs/heads/main\n");
+        write(&repo, ".git/info/exclude", "local.txt\n");
+        write(&backend, "nested/.git/info/exclude", "!local.txt\n");
+        // A submodule inside the project, and a repository inside that.
+        write(&repo, ".git/modules/module/info/exclude", "private.txt\n");
+        write(
+            &backend,
+            "module/.git",
+            "gitdir: ../../.git/modules/module\n",
+        );
+        write(&backend, "module/inner/.git/info/exclude", "!private.txt\n");
+
+        let files = IgnoreFiles::beside_the_walk(&backend, None);
+        assert!(!files.reads_global());
+        for directory in ["nested", "module", "module/inner"] {
+            assert!(!files.ignore(&backend.join(directory), true));
+            files.enter(&backend.join(directory));
+        }
+        let hidden = |below: &str| files.ignore(&backend.join(below), false);
+        assert!(hidden("local.txt"));
+        assert!(!hidden("nested/local.txt"));
+        assert!(hidden("module/local.txt"));
+        assert!(hidden("module/private.txt"));
+        assert!(!hidden("module/inner/private.txt"));
+        assert!(!hidden("private.txt"));
+
+        // A scan with no exclude rule of its own leaves the exclude files of
+        // `.git` directories to the walk.
+        let alone = dir.path().join("alone");
+        write(&alone, "nested/.git/info/exclude", "local.txt\n");
+        let files = IgnoreFiles::beside_the_walk(&alone, None);
+        files.enter(&alone.join("nested"));
+        assert!(!files.excludes.any.load(Ordering::Acquire));
     }
 
     /// The global gitignore is read here only where something that is read here
