@@ -630,19 +630,33 @@ async fn indexing_complete_counts_the_items_visible_after_the_repeated_search() 
 
 /// The search that follows the deep scan belongs to the file list. Cancelling the
 /// scan while it runs must not leave the matches of the smaller, shallow list.
+///
+/// And the status fits the list. The cancel finds a scan that has its list together
+/// (it comes between `apply_deep_scan_result` and `complete_scan`, held there by the
+/// gate of the searcher): the list is complete, so the scan ends as complete, not as
+/// cancelled, with the number of items that are visible under the matches of
+/// before. The snapshot in which the search delivers has the number that goes with
+/// its matches.
 #[tokio::test]
 async fn search_after_deep_scan_survives_the_cancellation_of_the_scan() {
+    // Arrange: the query matched one file of the shallow list.
     let mut harness = TestHarness::new();
     let root = harness.root_path.clone();
-    let deep_match = root.join("src").join("deep.txt");
-    let deep = vec![dir_item(&root.join("src"), 1), file_item(&deep_match, 2)];
+    let src = root.join("src");
+    let top_match = root.join("top.txt");
+    let deep_match = src.join("deep.txt");
+    let shallow = vec![dir_item(&src, 1), file_item(&top_match, 1)];
+    let mut deep = shallow.clone();
+    deep.push(file_item(&deep_match, 2));
+    deep.push(file_item(&src.join("other.txt"), 2));
     let mut scanner = MockScanner::new();
-    scanner.set_results(vec![], deep);
+    scanner.set_results(shallow, deep);
     let (searcher, search_started, release_search) =
-        GatedFileSearcher::new(HashSet::from([deep_match.clone()]));
+        GatedFileSearcher::new(HashSet::from([top_match.clone(), deep_match.clone()]));
     let token = {
         let mut state = harness.state.lock();
         state.content_search_query = "needle".to_string();
+        state.set_content_search_results(HashSet::from([top_match.clone()]));
         state.begin_scan()
     };
     let scan = tokio::spawn(proactive_scan_task(
@@ -655,18 +669,48 @@ async fn search_after_deep_scan_survives_the_cancellation_of_the_scan() {
     ));
     harness.state.lock().attach_scan_task(&token, scan);
     search_started.await.unwrap();
-
-    // Act: the user cancels, then the search delivers.
-    harness.state.lock().cancel_current_scan();
     let _ = harness.drain_events();
-    release_search.send(()).unwrap();
-    let ui_state = harness.wait_for_state(|s| s.visible_files_count == 2).await;
 
-    // Assert
+    // Act: the user cancels.
+    crate::app::commands::cancel_scan(harness.proxy.clone(), harness.state.clone());
+
+    // Assert: the complete list, and a status that says so.
+    let after_cancel = harness.last_state_update().unwrap();
+    assert!(!after_cancel.is_scanning);
+    assert!(after_cancel.is_fully_scanned);
+    assert_eq!(after_cancel.visible_files_count, 1);
+    assert_eq!(
+        after_cancel.status_message,
+        "Indexing complete. Found 1 visible items."
+    );
+    assert_eq!(
+        harness.state.lock().status,
+        StatusNotice::IndexingComplete { visible_items: 1 }
+    );
+
+    // Act: the search delivers. Everything sent so far has been looked at, so the
+    // next state update is the one of the search.
+    release_search.send(()).unwrap();
+    let ui_state = harness.wait_for_state(|_| true).await;
+
+    // Assert: `src`, `top.txt` and `deep.txt` are visible, and that is what is said.
     assert!(!ui_state.is_scanning);
+    assert!(ui_state.is_fully_scanned);
+    assert_eq!(ui_state.visible_files_count, 3);
+    assert_eq!(
+        ui_state.status_message,
+        "Indexing complete. Found 3 visible items."
+    );
+    harness.assert_no_events("The search sends one state update");
     let state = harness.state.lock();
-    assert_eq!(*state.content_search_results(), HashSet::from([deep_match]));
-    assert_eq!(state.status, StatusNotice::ScanCancelled);
+    assert_eq!(
+        *state.content_search_results(),
+        HashSet::from([top_match, deep_match])
+    );
+    assert_eq!(
+        state.status,
+        StatusNotice::IndexingComplete { visible_items: 3 }
+    );
 }
 
 struct FailingSearcher;

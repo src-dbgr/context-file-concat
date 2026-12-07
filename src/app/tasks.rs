@@ -850,6 +850,12 @@ fn scan_progress_reporter<P: EventProxy>(
 /// scan is cancelled while waiting here, the search still runs to its end and its
 /// matches are applied. Awaited inline, it would be dropped half-way and leave the
 /// matches of the previous, smaller file list in place.
+///
+/// Such a cancellation ends the scan as complete, because its list is, and notes the
+/// number of items that are visible at that moment; the search brings that number up
+/// to date when it ends (see [`AppState::cancel_current_scan`]).
+///
+/// [`AppState::cancel_current_scan`]: super::state::AppState::cancel_current_scan
 async fn repeat_content_search_to_the_end<P: EventProxy, F: FileSearcher + 'static>(
     proxy: &P,
     state: &SharedState,
@@ -1525,6 +1531,7 @@ async fn run_content_search<P: EventProxy, S: FileSearcher>(
         if is_blank(&state_guard.content_search_query) {
             state_guard.clear_content_search();
             filtering::apply_filter_texts(&mut state_guard);
+            state_guard.recount_after_content_search();
             send_snapshot(&proxy, &state_guard);
             return;
         }
@@ -1561,6 +1568,7 @@ async fn run_content_search<P: EventProxy, S: FileSearcher>(
                     "The content search failed: {reason}"
                 )));
                 filtering::apply_filters(state_guard);
+                state_guard.recount_after_content_search();
                 send_snapshot(&proxy, state_guard);
             }
             return;
@@ -1574,6 +1582,7 @@ async fn run_content_search<P: EventProxy, S: FileSearcher>(
         |s, prepared| staged::commit_content_matches(s, &token, prepared),
         |s| {
             auto_expand_for_matches(s);
+            s.recount_after_content_search();
             send_snapshot(&proxy, s);
         },
     );
