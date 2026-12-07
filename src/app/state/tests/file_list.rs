@@ -32,6 +32,26 @@ fn state_after_shallow_phase() -> (AppState, ScanToken) {
     (state, token)
 }
 
+/// A state in which the walk of a scan of `/p` has ended: `/p/a` and `/p/a/x.txt`
+/// are listed, the list is complete, and the scan has not been finished.
+fn state_after_walk() -> (AppState, ScanToken) {
+    let (mut state, token) = state_after_shallow_phase();
+    state.merge_scanned_items(
+        &token,
+        vec![scanned_dir("/p/a"), scanned_file("/p/a/x.txt")],
+    );
+    state.record_scan_progress(
+        &token,
+        ScanProgress {
+            files_scanned: 3,
+            large_files_skipped: 1,
+            current_scanning_path: "/p/a".to_string(),
+        },
+    );
+    assert!(state.complete_scanned_file_list(&token, HashSet::new()));
+    (state, token)
+}
+
 /// The first half of a merge: the walk's items that are not listed yet are
 /// handed back, the others are confirmed, and the list is left alone.
 #[test]
@@ -58,6 +78,123 @@ fn test_confirming_scanned_items_tells_the_new_ones_without_listing_them() {
     assert!(state
         .confirm_scanned_items(&token, vec![scanned_file("/p/late.txt")])
         .is_none());
+}
+
+/// A scan whose walk has ended has its list together; it still counts as running
+/// while the content search is repeated. A cancellation in that time finds nothing
+/// of the scan to cut short: the scan ends as complete, and that is what is noted.
+#[test]
+fn test_a_cancel_after_the_walk_ends_the_scan_as_complete() {
+    let (mut state, token) = state_after_walk();
+    state.set_filtered_file_list(vec![scanned_dir("/p/a"), scanned_file("/p/a/x.txt")]);
+    assert!(
+        state.is_scanning(),
+        "precondition: the scan is not finished"
+    );
+
+    state.cancel_current_scan();
+
+    assert!(!state.is_scanning());
+    assert!(token.is_cancelled());
+    assert!(state.is_fully_scanned);
+    assert_eq!(listed_paths(&state), ["/p/a", "/p/a/x.txt"]);
+    assert_eq!(
+        state.status,
+        StatusNotice::IndexingComplete { visible_items: 2 }
+    );
+    // The counters are the result of the scan, as after any scan that completed.
+    assert_eq!(state.scan_progress.files_scanned, 3);
+    assert_eq!(state.scan_progress.large_files_skipped, 1);
+    assert!(state.scan_progress.current_scanning_path.is_empty());
+
+    // No content query, no search to wait for: the number stands.
+    state.set_filtered_file_list(Vec::new());
+    state.recount_after_content_search();
+    assert_eq!(
+        state.status,
+        StatusNotice::IndexingComplete { visible_items: 2 }
+    );
+}
+
+/// With a content query the number of visible items is only known once the search
+/// has been repeated on the complete list. A scan that a cancellation ends as
+/// complete before that notes the number as it is, and the search that ends next
+/// brings it up to date, once.
+#[test]
+fn test_the_search_brings_the_number_of_a_scan_ended_by_a_cancel_up_to_date() {
+    let (mut state, _token) = state_after_walk();
+    state.content_search_query = "needle".to_string();
+    state.set_filtered_file_list(vec![scanned_dir("/p/a"), scanned_file("/p/a/x.txt")]);
+    state.cancel_current_scan();
+    assert_eq!(
+        state.status,
+        StatusNotice::IndexingComplete { visible_items: 2 }
+    );
+
+    state.set_filtered_file_list(vec![scanned_file("/p/a/x.txt")]);
+    state.recount_after_content_search();
+    assert_eq!(
+        state.status,
+        StatusNotice::IndexingComplete { visible_items: 1 }
+    );
+
+    // What is filtered later is not the business of that scan.
+    state.set_filtered_file_list(Vec::new());
+    state.recount_after_content_search();
+    assert_eq!(
+        state.status,
+        StatusNotice::IndexingComplete { visible_items: 1 }
+    );
+}
+
+/// The number of a scan that a cancellation ended as complete is only brought up to
+/// date for as long as the notice is the one of that scan.
+#[test]
+fn test_the_recount_after_a_search_leaves_other_notices_alone() {
+    let ended_by_cancel = || {
+        let (mut state, _token) = state_after_walk();
+        state.content_search_query = "needle".to_string();
+        state.cancel_current_scan();
+        assert_eq!(
+            state.status,
+            StatusNotice::IndexingComplete { visible_items: 0 }
+        );
+        state.set_filtered_file_list(vec![scanned_dir("/p/a")]);
+        state
+    };
+
+    // A scan that was not ended by a cancellation: its number is the final one.
+    let (mut state, token) = state_after_walk();
+    state.content_search_query = "needle".to_string();
+    assert!(state.finish_scan(&token));
+    state.status = StatusNotice::IndexingComplete { visible_items: 7 };
+    state.recount_after_content_search();
+    assert_eq!(
+        state.status,
+        StatusNotice::IndexingComplete { visible_items: 7 }
+    );
+
+    // Another scan has begun, and ends on its own terms.
+    let mut state = ended_by_cancel();
+    let rescan = state.begin_scan();
+    assert!(state.finish_scan(&rescan));
+    state.status = StatusNotice::IndexingComplete { visible_items: 7 };
+    state.recount_after_content_search();
+    assert_eq!(
+        state.status,
+        StatusNotice::IndexingComplete { visible_items: 7 }
+    );
+
+    let mut state = ended_by_cancel();
+    state.status = StatusNotice::GenerationCancelled;
+    state.recount_after_content_search();
+    assert_eq!(state.status, StatusNotice::GenerationCancelled);
+
+    let mut state = ended_by_cancel();
+    state.reset_directory_state();
+    state.set_filtered_file_list(vec![scanned_dir("/p/a")]);
+    state.recount_after_content_search();
+    assert_eq!(state.status, StatusNotice::Ready);
 }
 
 /// Every way of changing the file list gives it a new revision, and a filtered
