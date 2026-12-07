@@ -7,7 +7,9 @@
    * those from before the host has processed the edit (see `HostDraft`).
    * The edit is handed to `oncommit` when the field is left or Enter is
    * pressed (the `change` event); the caller sends it as an intent command
-   * and returns the name of that command (what `post()` returns).
+   * and returns the name of that command (what `post()` returns). A caller
+   * that does not send the text because it is not a value (`false`) leaves
+   * it in the field, to be corrected.
    */
   import { untrack } from "svelte";
   import { HostDraft } from "$lib/modules/hostDraft";
@@ -18,13 +20,33 @@
     id: string;
     /** The value the host reports. */
     value: string;
-    /** Sends the edit; returns what `post()` returned for its command. */
-    oncommit: (value: string) => CommandId | null;
+    /**
+     * Sends the edit; returns what `post()` returned for its command, or
+     * `false` if the text was not sent and is to stay as it is.
+     */
+    oncommit: (value: string) => CommandId | null | false;
+    /** Called when the user changes the text. */
+    onedit?: () => void;
+    placeholder?: string;
+    /** The text is not a value (`aria-invalid`). */
+    invalid?: boolean;
+    /** The id of what describes the field (`aria-describedby`). */
+    describedby?: string;
   };
-  let { id, value, oncommit }: Props = $props();
+  let {
+    id,
+    value,
+    oncommit,
+    onedit,
+    placeholder,
+    invalid = false,
+    describedby,
+  }: Props = $props();
 
   const draft = new HostDraft();
   let text = $state(untrack(() => value));
+  /** The text was refused by `oncommit` and stays until it is edited. */
+  let refused = false;
 
   // Runs for every snapshot of the host: shows the host's value unless the
   // draft holds it back.
@@ -37,13 +59,22 @@
   });
 
   function commit() {
-    draft.sent(oncommit(text));
+    const sent = oncommit(text);
+    refused = sent === false;
+    // A refused text is still being edited: no snapshot replaces it.
+    if (sent !== false) draft.sent(sent);
+  }
+
+  function onInput() {
+    refused = false;
+    draft.edit();
+    onedit?.();
   }
 
   // Left without a `change` event: the text is what it was when the field was
   // entered, so there is nothing to send and the host's value applies again.
   function onBlur() {
-    if (!draft.isEditing) return;
+    if (!draft.isEditing || refused) return;
     draft.reset();
     text = value;
   }
@@ -53,7 +84,10 @@
   type="text"
   {id}
   bind:value={text}
-  oninput={() => draft.edit()}
+  {placeholder}
+  aria-invalid={invalid ? "true" : undefined}
+  aria-describedby={describedby}
+  oninput={onInput}
   onchange={commit}
   onblur={onBlur}
 />

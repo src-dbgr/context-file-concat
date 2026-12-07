@@ -1,5 +1,6 @@
 //! Defines the central, mutable state of the application.
 
+use crate::app::changed_files::{ChangedFilesAnswer, ChangedFilesSettings};
 use crate::app::filtering::FilterInputs;
 use crate::app::selection::{DirectorySelection, Rejected, SelectedFiles, SelectionCountsCache};
 use crate::app::tracked::Tracked;
@@ -230,6 +231,21 @@ impl ContentSearchToken {
 #[derive(Debug, Clone)]
 pub struct PreviewToken(RunTicket);
 
+/// Identifies one question for the changed files of the loaded directory.
+///
+/// Handed out by [`AppState::begin_changed_files_query`]. A question supersedes the
+/// one before it, so of several under way only the one asked last brings its answer
+/// into the state, whatever the order in which git answers.
+#[derive(Debug, Clone)]
+pub struct ChangedFilesToken(RunTicket);
+
+impl ChangedFilesToken {
+    /// The cancellation token of this question, to be handed to whoever asks git.
+    pub fn cancellation(&self) -> CancellationToken {
+        self.0.cancellation()
+    }
+}
+
 /// The most recent noteworthy outcome, shown to the user while nothing is in progress.
 ///
 /// This is *what happened*, as data. How it is worded is decided by the view model.
@@ -253,6 +269,27 @@ pub enum StatusNotice {
     },
     /// The generation of the output was cancelled.
     GenerationCancelled,
+    /// Git has told which files have changed.
+    ChangedFiles {
+        /// The number of changed files, the ones that are gone included.
+        changed: usize,
+        /// How many of them are gone.
+        deleted: usize,
+    },
+    /// The changed files could not be told.
+    ChangedFilesFailed {
+        /// Why, in the words of the core.
+        reason: String,
+    },
+    /// A document was generated within a budget of tokens.
+    GeneratedWithinBudget {
+        /// The budget.
+        budget: u64,
+        /// The number of selected files that have a block in the document.
+        embedded: usize,
+        /// The number of selected files that did not fit.
+        over_budget: usize,
+    },
 }
 
 /// The progress of a scan that has not reported anything (yet).
@@ -543,6 +580,17 @@ pub struct AppState {
     content_search: RunSlot,
     /// The file preview that is currently being read, if any.
     preview: RunSlot,
+    /// "Only changed files": what the user asks for.
+    changed_files: ChangedFilesSettings,
+    /// The question for the changed files that git is being asked, if any.
+    changed_files_query: RunSlot,
+    /// What git answered last, see [`AppState::changed_files_filter`].
+    changed_files_answer: Option<Arc<ChangedFilesAnswer>>,
+    /// Why the last question for the changed files has no answer.
+    changed_files_error: Option<String>,
+    /// The changed files that were selected on behalf of an answer, see
+    /// [`AppState::select_changed_files`].
+    changed_files_offered: HashSet<PathBuf>,
     /// Persists the configuration, see [`AppState::config_snapshot`].
     config_store: ConfigStore,
     /// Incremented whenever `filtered_file_list` changes. Derived data (the tree index)
@@ -609,6 +657,11 @@ impl AppState {
             generated_document: None,
             content_search: RunSlot::default(),
             preview: RunSlot::default(),
+            changed_files: ChangedFilesSettings::default(),
+            changed_files_query: RunSlot::default(),
+            changed_files_answer: None,
+            changed_files_error: None,
+            changed_files_offered: HashSet::new(),
             config_store,
             filtered_revision: 0,
             tree_index_cache: TreeIndexCache::default(),
@@ -1079,11 +1132,153 @@ impl AppState {
             .then(|| Arc::clone(&self.content_search_results))
     }
 
-    /// `true` if at least one of the three filters is set (not [blank](is_blank)).
+    /// `true` if at least one of the three filters is set (not [blank](is_blank)),
+    /// or the tree is narrowed down to the changed files.
     pub fn has_active_filter(&self) -> bool {
+        self.has_filter_text() || self.changed_files.enabled
+    }
+
+    fn has_filter_text(&self) -> bool {
         !is_blank(&self.search_query)
             || !is_blank(&self.extension_filter)
             || !is_blank(&self.content_search_query)
+    }
+
+    /// "Only changed files" as the user has set it.
+    pub fn changed_files_settings(&self) -> &ChangedFilesSettings {
+        &self.changed_files
+    }
+
+    /// Replaces the settings of "only changed files" and returns the ones before.
+    /// Nothing is asked by this, see `changed_files::apply_settings`.
+    ///
+    /// With the switch off, or another revision to tell the changes from, the
+    /// files that were selected for the user are forgotten: the next answer
+    /// selects what it names ([`AppState::select_changed_files`]). And with the
+    /// switch off and no filter text left the filter session is over, as it is when
+    /// the last filter text goes ([`AppState::set_filter_texts`]).
+    pub fn set_changed_files_settings(
+        &mut self,
+        settings: ChangedFilesSettings,
+    ) -> ChangedFilesSettings {
+        if !settings.enabled || settings.since != self.changed_files.since {
+            self.changed_files_offered.clear();
+        }
+        let previous = std::mem::replace(&mut self.changed_files, settings);
+        if !self.has_active_filter() {
+            self.collapsed_under_filter.clear();
+        }
+        previous
+    }
+
+    /// Starts a question for the changed files and returns the token identifying
+    /// it. A question that is still open is superseded: its work is cancelled and
+    /// its answer will not be taken. What went wrong with the question before is
+    /// forgotten; its answer stays until this one has its own.
+    pub fn begin_changed_files_query(&mut self) -> ChangedFilesToken {
+        self.changed_files_error = None;
+        ChangedFilesToken(self.changed_files_query.begin())
+    }
+
+    /// Stores the handle of the task that asks on behalf of `token`. The task of
+    /// a question that is no longer the current one is aborted instead.
+    pub fn attach_changed_files_task(&mut self, token: &ChangedFilesToken, handle: JoinHandle<()>) {
+        self.changed_files_query.attach_task(&token.0, handle);
+    }
+
+    /// `true` while git is being asked for the changed files.
+    pub fn is_asking_for_changed_files(&self) -> bool {
+        self.changed_files_query.is_active()
+    }
+
+    /// Ends the question identified by `token` with its outcome: the answer of
+    /// git, or why there is none. A failure drops the answer before it: the list
+    /// is then shown without the filter, with the reason beside it.
+    ///
+    /// Does nothing and returns `false` for a stale token. The filtered list is
+    /// not touched; the caller applies the filters.
+    pub fn finish_changed_files_query(
+        &mut self,
+        token: &ChangedFilesToken,
+        outcome: Result<Arc<ChangedFilesAnswer>, String>,
+    ) -> bool {
+        if !self.changed_files_query.finish(&token.0) {
+            return false;
+        }
+        match outcome {
+            Ok(answer) => {
+                self.changed_files_answer = Some(answer);
+                self.changed_files_error = None;
+            }
+            Err(reason) => {
+                self.changed_files_answer = None;
+                self.changed_files_error = Some(reason);
+            }
+        }
+        true
+    }
+
+    /// Gives up what is known about the changed files and a question that is
+    /// still open, so that it cannot bring an answer back. The settings stay. The
+    /// filtered list is not touched; the caller applies the filters.
+    pub fn clear_changed_files(&mut self) {
+        self.changed_files_query.cancel();
+        self.changed_files_answer = None;
+        self.changed_files_error = None;
+        self.changed_files_offered.clear();
+    }
+
+    /// What git answered last, if the question had an answer.
+    pub fn changed_files_answer(&self) -> Option<&Arc<ChangedFilesAnswer>> {
+        self.changed_files_answer.as_ref()
+    }
+
+    /// Why the last question for the changed files has no answer, if it has none.
+    pub fn changed_files_error(&self) -> Option<&str> {
+        self.changed_files_error.as_deref()
+    }
+
+    /// The files the tree is narrowed down to while it is that of the changed
+    /// files, or `None` if there is no such filter to apply: the switch is off,
+    /// git has not answered yet, or it has failed. In the latter cases the list
+    /// stays as it is, instead of being empty: neither "still asking" nor "git
+    /// failed" may look like "nothing has changed".
+    ///
+    /// A handle that can be kept after the lock on the state has been released and
+    /// compared with a later one: the same allocation is the same answer.
+    pub(crate) fn changed_files_filter(&self) -> Option<Arc<HashSet<PathBuf>>> {
+        self.changed_files
+            .enabled
+            .then_some(self.changed_files_answer.as_ref())
+            .flatten()
+            .map(|answer| Arc::clone(answer.present()))
+    }
+
+    /// Makes the selection follow the answer about the changed files: what is
+    /// selected and has not changed is deselected (a document of the changed files
+    /// would not hold it), and the changed files of the tree that have not been
+    /// selected on behalf of an answer before are selected.
+    ///
+    /// "Not before" is what keeps a file the user has deselected from coming back
+    /// with every answer (git is asked again when a scan completes), while a file
+    /// that has changed since, or that the scan has only listed since, is
+    /// selected. To be called after the filters have been applied to the answer.
+    pub fn select_changed_files(&mut self) {
+        let Some(changed) = self.changed_files_filter() else {
+            return;
+        };
+        self.selected_files.retain(|path| changed.contains(path));
+        self.changed_files_offered
+            .retain(|path| changed.contains(path));
+        let new: Vec<PathBuf> = self
+            .filtered_file_list
+            .iter()
+            .filter(|item| !item.is_directory && changed.contains(&item.path))
+            .filter(|item| !self.changed_files_offered.contains(&item.path))
+            .map(|item| item.path.clone())
+            .collect();
+        self.changed_files_offered.extend(new.iter().cloned());
+        self.selected_files.extend(new);
     }
 
     /// Stores the filter texts as the user entered them. Returns `true` if the content
@@ -1716,6 +1911,8 @@ impl AppState {
         self.extension_filter.clear();
         self.content_search_query.clear();
         self.clear_content_search();
+        self.changed_files = ChangedFilesSettings::default();
+        self.clear_changed_files();
         self.clear_preview();
         self.active_ignore_patterns.clear();
         self.is_fully_scanned = false;

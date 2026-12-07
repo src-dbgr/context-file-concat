@@ -1,0 +1,188 @@
+<script lang="ts">
+  /**
+   * "Only changed files": the tree and the generated document are those of
+   * the files git tells as changed, in the working tree or since a revision.
+   *
+   * The host owns all of it (`changed_files` of the snapshot): the settings,
+   * whether git is being asked, its answer in numbers and, if there is none,
+   * the reason. Every edit is one intent (`setChangedFiles`) that names the
+   * settings as they are to be; the host asks git when they ask another
+   * question, never per keystroke: the revision is sent when its field is
+   * left or Enter is pressed.
+   */
+  import { appState } from "$lib/stores/app";
+  import { post } from "$lib/services/backend";
+  import HostTextInput from "$lib/components/HostTextInput.svelte";
+  import Spinner from "$lib/components/Spinner.svelte";
+  import { t } from "$lib/i18n";
+
+  const changed = $derived($appState.changed_files);
+  const hasDirectory = $derived(Boolean($appState.current_path));
+  const summary = $derived(changed.summary);
+
+  /** The kinds a row can show, in the order they are counted. */
+  const KINDS = ["modified", "added", "renamed", "untracked", "deleted"] as const;
+
+  const counted = $derived(
+    summary ? KINDS.filter((kind) => summary[kind] > 0) : []
+  );
+  const total = $derived(
+    summary ? KINDS.reduce((sum, kind) => sum + summary[kind], 0) : 0
+  );
+  const deletedNotNamed = $derived(
+    summary ? summary.deleted - summary.deleted_files.length : 0
+  );
+
+  function send(settings: {
+    enabled?: boolean;
+    since?: string;
+    includeDiff?: boolean;
+  }) {
+    return post("setChangedFiles", {
+      enabled: settings.enabled ?? changed.enabled,
+      since: settings.since ?? changed.since,
+      includeDiff: settings.includeDiff ?? changed.include_diff,
+    });
+  }
+
+  const checked = (e: Event) => (e.currentTarget as HTMLInputElement).checked;
+</script>
+
+<div class="changed-files" aria-busy={changed.is_pending}>
+  <label class="changed-toggle">
+    <input
+      type="checkbox"
+      id="changed-only"
+      checked={changed.enabled}
+      disabled={!hasDirectory}
+      onchange={(e) => send({ enabled: checked(e) })}
+    />
+    {$t("sidebar.changed.only")}
+    {#if changed.is_pending}
+      <Spinner size={14} ariaLabel={$t("sidebar.changed.asking")} />
+    {/if}
+  </label>
+
+  {#if changed.enabled}
+    <div class="changed-options">
+      <label for="changed-since">{$t("sidebar.changed.since")}</label>
+      <HostTextInput
+        id="changed-since"
+        value={changed.since}
+        placeholder={$t("sidebar.changed.sincePlaceholder")}
+        invalid={Boolean(changed.error)}
+        describedby={changed.error ? "changed-error" : undefined}
+        oncommit={(text) => send({ since: text.trim() })}
+      />
+    </div>
+    <label class="changed-diff">
+      <input
+        type="checkbox"
+        id="changed-diff"
+        checked={changed.include_diff}
+        onchange={(e) => send({ includeDiff: checked(e) })}
+      />
+      {$t("sidebar.changed.includeDiff")}
+    </label>
+
+    {#if changed.error}
+      <p id="changed-error" class="changed-error" role="alert">
+        <strong>{$t("sidebar.changed.unavailable")}</strong>
+        {changed.error}
+      </p>
+    {:else if summary}
+      <p id="changed-summary" class="changed-summary" role="status">
+        {#if total === 0}
+          {$t("sidebar.changed.none")}
+        {:else}
+          {$t("sidebar.changed.total", { count: total })}
+          {counted
+            .map((kind) => `${summary[kind]} ${$t(`change.${kind}`)}`)
+            .join(", ")}
+        {/if}
+      </p>
+      {#if summary.deleted > 0}
+        <details class="changed-deleted">
+          <summary>
+            {$t("sidebar.changed.deleted", { count: summary.deleted })}
+          </summary>
+          <ul id="changed-deleted-list">
+            {#each summary.deleted_files as path (path)}
+              <li title={path}>{path}</li>
+            {/each}
+            {#if deletedNotNamed > 0}
+              <li class="more">
+                {$t("common.andMore", { count: deletedNotNamed })}
+              </li>
+            {/if}
+          </ul>
+        </details>
+      {/if}
+    {/if}
+  {/if}
+</div>
+
+<style>
+  .changed-files {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    margin-top: var(--space-4);
+    padding-top: var(--space-4);
+    border-top: 1px solid var(--color-border);
+  }
+  .changed-toggle,
+  .changed-diff {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+  }
+  .changed-options {
+    display: flex;
+    align-items: center;
+    gap: var(--space-4);
+  }
+  .changed-options :global(input[type="text"]) {
+    flex: 1;
+    min-width: 0;
+  }
+  .changed-error,
+  .changed-summary {
+    margin: 0;
+    font-size: var(--text-size-sm);
+    overflow-wrap: anywhere;
+  }
+  .changed-error {
+    color: var(--color-error-text);
+  }
+  .changed-error strong {
+    display: block;
+  }
+  .changed-summary {
+    color: var(--color-muted);
+  }
+  .changed-deleted {
+    font-size: var(--text-size-sm);
+  }
+  .changed-deleted summary {
+    cursor: pointer;
+  }
+  .changed-deleted ul {
+    margin: var(--space-2) 0 0;
+    padding-left: var(--space-7);
+    max-height: 8em;
+    overflow-y: auto;
+  }
+  .changed-deleted li {
+    font-family: var(--font-mono);
+    text-decoration: line-through;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .changed-deleted li.more {
+    font-family: inherit;
+    text-decoration: none;
+    color: var(--color-muted);
+  }
+</style>

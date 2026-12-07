@@ -548,6 +548,7 @@ mod tests {
         let expected = AppConfig {
             case_sensitive_search: true,
             max_file_size_mb: 7,
+            token_budget: Some(7_000),
             output_filename: "kept.txt".to_string(),
             ..Default::default()
         };
@@ -661,6 +662,7 @@ mod tests {
             use_relative_paths: false,
             remove_empty_directories: true,
             max_file_size_mb: 7,
+            token_budget: Some(7_000),
         };
         let complete = serde_json::to_value(&stored).unwrap();
         let defaults = serde_json::to_value(AppConfig::default()).unwrap();
@@ -768,6 +770,7 @@ mod tests {
             output_filename: "shared.txt".to_string(),
             case_sensitive_search: true,
             max_file_size_mb: 7,
+            token_budget: Some(7_000),
             ..Default::default()
         }
     }

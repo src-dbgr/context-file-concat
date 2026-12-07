@@ -22,6 +22,23 @@
   const deleteKey = $derived(isMac() ? $t("key.deleteMac") : $t("key.delete"));
   const indentWidth = () => level * 21;
 
+  // What became of the file, while the tree is that of the changed files: a
+  // letter on the row, spelled out for the pointer and for a screen reader.
+  const CHANGE_LETTERS = {
+    added: "A",
+    modified: "M",
+    deleted: "D",
+    renamed: "R",
+    untracked: "U",
+  } as const;
+  const changeText = $derived(
+    node.change
+      ? node.change.renamed_from
+        ? $t("change.renamedFrom", { path: node.change.renamed_from })
+        : $t(`change.${node.change.kind}`)
+      : ""
+  );
+
   // Auswahl-Zustände (nur für Directory relevant)
   const isDirPartial = $derived(
     node.is_directory && node.selection_state === "partial"
@@ -144,7 +161,7 @@
     data-path={node.path}
     data-index={index}
     role="treeitem"
-    aria-label={node.name}
+    aria-label={changeText ? `${node.name}, ${changeText}` : node.name}
     aria-level={level + 1}
     aria-selected={node.is_previewed ? "true" : "false"}
     tabindex={focused ? 0 : -1}
@@ -212,6 +229,14 @@
         >
       </button>
     </div>
+    {#if node.change}
+      <span
+        class="change-badge change-{node.change.kind}"
+        data-change={node.change.kind}
+        title={changeText}
+        aria-hidden="true">{CHANGE_LETTERS[node.change.kind]}</span
+      >
+    {/if}
     <span class="file-size">{formatFileSize(node.size)}</span>
   </div>
 {/if}

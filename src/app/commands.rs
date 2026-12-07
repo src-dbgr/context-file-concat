@@ -7,6 +7,7 @@
 //! These handlers are responsible for interacting with the `AppState` and the `core`
 //! logic, and for sending `UserEvent`s back to the UI.
 
+use super::changed_files::{self, ChangedFilesSettings, GitChangeLister};
 use super::events::{IgnorePathRefusal, OutputSizeNotice, SaveResult, UserEvent};
 use super::filtering;
 use super::helpers::with_state_and_notify;
@@ -126,6 +127,9 @@ pub(crate) enum ConfigOption {
     OutputFilename(String),
     /// `None` (or an empty path) means that no output directory is preset.
     OutputDirectory(Option<PathBuf>),
+    /// The most tokens a generated document may hold. `None` (or 0, which no
+    /// document fits) means that there is no budget.
+    TokenBudget(Option<u64>),
 }
 
 impl ConfigOption {
@@ -139,6 +143,7 @@ impl ConfigOption {
             Self::OutputDirectory(value) => {
                 config.output_directory = value.filter(|dir| !dir.as_os_str().is_empty());
             }
+            Self::TokenBudget(value) => config.token_budget = value.filter(|budget| *budget > 0),
         }
     }
 }
@@ -846,6 +851,54 @@ pub fn deselect_all<P: EventProxy>(proxy: P, state: SharedState) {
     });
 }
 
+/// Payload of [`set_changed_files`]: "only changed files" as the user has set it.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ChangedFilesPayload {
+    /// Whether the tree and the document are those of the changed files.
+    pub enabled: bool,
+    /// The revision the changes are told from (a branch, a tag, a commit); blank
+    /// for the last commit.
+    pub since: String,
+    /// Whether a generated document shows the diff of the changed files.
+    pub include_diff: bool,
+}
+
+/// Sets "only changed files": the tree is narrowed down to the files git tells as
+/// changed (in the working tree, or since the revision that is named), the
+/// selection follows them, and a document that is generated lists the changes and,
+/// on request, shows the diff.
+///
+/// The command stores the settings and answers at once; git is asked in the
+/// background if the settings ask another question than the ones before (see
+/// [`changed_files::apply_settings`]), and a second snapshot brings its answer, or
+/// the reason why there is none: the directory lies in no repository, git is not
+/// installed, the revision names no commit. That is a state the UI shows beside
+/// the switch, not a failure of the command.
+///
+/// Git is run for the loaded directory, which is one the user has opened; the
+/// command names no path. The revision is text of the user: the core hands it to
+/// git as an argument of its own (never as an option, never through a shell).
+///
+/// Without a loaded directory nothing is stored, and the command is answered with
+/// the unchanged state.
+pub(crate) fn set_changed_files<P: EventProxy>(
+    ChangedFilesPayload {
+        enabled,
+        since,
+        include_diff,
+    }: ChangedFilesPayload,
+    proxy: P,
+    state: SharedState,
+) {
+    let settings = ChangedFilesSettings {
+        enabled,
+        since: since.trim().to_string(),
+        include_diff,
+    };
+    changed_files::apply_settings(settings, proxy, state, GitChangeLister);
+}
+
 /// Whether `filename` is a timestamped name an earlier generation assigned
 /// (`cfc_output_<timestamp>.txt`). Any other name is kept as it is: a name the user
 /// has set, and also the static name of a fresh configuration (`cfc_output.txt`, see
@@ -868,18 +921,32 @@ fn is_timestamped_output_filename(filename: &str) -> bool {
 ///   filename is not touched. The UI is told with [`OutputSizeNotice::TooLarge`].
 /// - An output above [`tasks::LARGE_OUTPUT_SIZE`] is generated, and announced with
 ///   [`OutputSizeNotice::Large`].
+///
+/// A generation of the changed files, or within a budget of tokens, is a run of the
+/// facade of the core ([`tasks::FacadeRun`]). With a budget the size of the
+/// selection says nothing about the size of the document, which holds what fits:
+/// the selection is not judged then, and the core refuses a document beyond
+/// [`tasks::MAX_OUTPUT_SIZE`] as for every generation.
 pub fn generate_preview<P: EventProxy>(proxy: P, state: SharedState) {
     let mut state_guard = state.lock();
 
-    let plan = tasks::GenerationPlan::of(&state_guard);
-    if plan.estimated_size > tasks::MAX_OUTPUT_SIZE {
+    let generation = match tasks::FacadeRun::of(&state_guard) {
+        Some(run) => Generation::ThroughTheFacade(run),
+        None => Generation::OfTheSelection(tasks::GenerationPlan::of(&state_guard)),
+    };
+    let estimated_size = match &generation {
+        Generation::ThroughTheFacade(run) if run.token_budget.is_some() => 0,
+        Generation::ThroughTheFacade(run) => run.estimated_size,
+        Generation::OfTheSelection(plan) => plan.estimated_size,
+    };
+    if estimated_size > tasks::MAX_OUTPUT_SIZE {
         tracing::warn!(
             "Refusing to generate an output of about {} bytes (limit: {}).",
-            plan.estimated_size,
+            estimated_size,
             tasks::MAX_OUTPUT_SIZE
         );
         proxy.send_event(UserEvent::OutputSize(OutputSizeNotice::TooLarge {
-            estimated_bytes: plan.estimated_size,
+            estimated_bytes: estimated_size,
             limit_bytes: tasks::MAX_OUTPUT_SIZE,
         }));
         send_snapshot(&proxy, &state_guard);
@@ -907,33 +974,56 @@ pub fn generate_preview<P: EventProxy>(proxy: P, state: SharedState) {
 
     // Send an immediate state update to the UI to show the 'generating' state.
     send_snapshot(&proxy, &state_guard);
-    if plan.estimated_size > tasks::LARGE_OUTPUT_SIZE {
+    if estimated_size > tasks::LARGE_OUTPUT_SIZE {
         proxy.send_event(UserEvent::OutputSize(OutputSizeNotice::Large {
-            estimated_bytes: plan.estimated_size,
+            estimated_bytes: estimated_size,
             limit_bytes: tasks::LARGE_OUTPUT_SIZE,
         }));
     }
 
-    let real_generator = tasks::RealContentGenerator {
-        cancellation: token.cancellation(),
-        max_file_size: state_guard.config().max_file_size_bytes(),
-        max_output_size: tasks::MAX_OUTPUT_SIZE,
-        expected_output_size: plan.estimated_size,
-    };
     let real_tokenizer = tasks::RealTokenizer {
         cancellation: token.cancellation(),
     };
 
     // Spawn the actual generation logic as a separate, managed task.
-    let handle = tokio::spawn(tasks::generation_task(
-        proxy.clone(),
-        state.clone(),
-        real_generator,
-        real_tokenizer,
-        token.clone(),
-        plan,
-    ));
+    let handle = match generation {
+        Generation::ThroughTheFacade(run) => tokio::spawn(tasks::facade_generation_task(
+            proxy.clone(),
+            state.clone(),
+            tasks::RealDocumentRunner {
+                cancellation: token.cancellation(),
+                max_output_size: tasks::MAX_OUTPUT_SIZE,
+            },
+            real_tokenizer,
+            token.clone(),
+            run,
+        )),
+        Generation::OfTheSelection(plan) => {
+            let real_generator = tasks::RealContentGenerator {
+                cancellation: token.cancellation(),
+                max_file_size: state_guard.config().max_file_size_bytes(),
+                max_output_size: tasks::MAX_OUTPUT_SIZE,
+                expected_output_size: plan.estimated_size,
+            };
+            tokio::spawn(tasks::generation_task(
+                proxy.clone(),
+                state.clone(),
+                real_generator,
+                real_tokenizer,
+                token.clone(),
+                plan,
+            ))
+        }
+    };
     state_guard.attach_generation_task(&token, handle);
+}
+
+/// The two ways a generation goes, see [`generate_preview`].
+enum Generation {
+    /// The selection as it is, from the building blocks of the core.
+    OfTheSelection(tasks::GenerationPlan),
+    /// The changed files, or what fits a budget of tokens: a run of the facade.
+    ThroughTheFacade(tasks::FacadeRun),
 }
 
 /// Cancels the ongoing file content generation task.

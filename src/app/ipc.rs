@@ -30,8 +30,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::commands::{
-    ConfigOption, IgnorePatternPayload, LocateRowPayload, SaveFilePayload, SetExpansionPayload,
-    SetViewportPayload, UpdateFiltersPayload,
+    ChangedFilesPayload, ConfigOption, IgnorePatternPayload, LocateRowPayload, SaveFilePayload,
+    SetExpansionPayload, SetViewportPayload, UpdateFiltersPayload,
 };
 use super::correlation::CommandId;
 
@@ -69,6 +69,7 @@ pub(crate) enum Command {
     ClearPreviewState,
     GeneratePreview,
     CancelGeneration,
+    SetChangedFiles(ChangedFilesPayload),
     SaveFile(SaveFilePayload),
     PickOutputDirectory,
     AddIgnorePattern(IgnorePatternPayload),
@@ -320,6 +321,27 @@ mod tests {
             json!({ "seq": 7, "command": "loadFilePreview", "payload": { "path": "/a" } }),
             json!({ "seq": 7, "command": "expandCollapseAll", "payload": "yes" }),
             json!({ "seq": 7, "command": "setExpansion", "payload": { "path": "/a" } }),
+            json!({ "seq": 7, "command": "setChangedFiles", "payload": { "enabled": true } }),
+            json!({
+                "seq": 7,
+                "command": "setChangedFiles",
+                "payload": { "enabled": "yes", "since": "", "includeDiff": false },
+            }),
+            json!({
+                "seq": 7,
+                "command": "setChangedFiles",
+                "payload": { "enabled": true, "since": "", "includeDiff": false, "path": "/" },
+            }),
+            json!({
+                "seq": 7,
+                "command": "setConfigOption",
+                "payload": { "option": "token_budget", "value": -1 },
+            }),
+            json!({
+                "seq": 7,
+                "command": "setConfigOption",
+                "payload": { "option": "token_budget", "value": "100k" },
+            }),
             json!({ "seq": 7, "command": "setViewport", "payload": { "start": 5 } }),
             json!({ "seq": 7, "command": "setViewport", "payload": { "start": 5, "count": 0 } }),
             json!({ "seq": 7, "command": "setViewport", "payload": { "start": -1, "count": 5 } }),
@@ -404,7 +426,7 @@ mod tests {
     #[test]
     fn the_names_of_the_commands_are_taken_from_the_enum() {
         let names = Command::wire_names();
-        assert_eq!(names.len(), 28);
+        assert_eq!(names.len(), 29);
         assert!(names.contains(&"initialize"));
         assert!(names.contains(&"toggleDirectorySelection"));
         assert!(!names.contains(&"updateConfig"));

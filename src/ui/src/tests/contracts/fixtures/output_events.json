@@ -58,12 +58,47 @@
     [
       "# CFC Output\n\nsrc/a.rs\n===FILE-START===\nlet s = \"ä\";\n---FILE-END-----\n\n",
       21,
-      7
+      7,
+      null
     ],
     [
       "",
       0,
-      8
+      8,
+      null
+    ],
+    [
+      "# CFC Output\n\nsrc/a.rs\n===FILE-START===\nfn a() {}\n---FILE-END-----\n\n",
+      18,
+      9,
+      {
+        "embedded_files": 1,
+        "over_budget": [
+          {
+            "path": "project/src/large.rs",
+            "size": 4096
+          },
+          {
+            "path": "project/src/gone.rs",
+            "size": null
+          }
+        ],
+        "over_budget_bytes": 4096,
+        "over_budget_files": 2,
+        "token_budget": 20
+      }
+    ],
+    [
+      "all of it\n",
+      3,
+      10,
+      {
+        "embedded_files": 4,
+        "over_budget": [],
+        "over_budget_bytes": 0,
+        "over_budget_files": 0,
+        "token_budget": 100000
+      }
     ]
   ]
 }

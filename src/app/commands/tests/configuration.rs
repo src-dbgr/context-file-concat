@@ -696,6 +696,29 @@ async fn test_set_config_option_stores_output_options() {
     }
 }
 
+/// The budget of tokens is a number of tokens or none; a budget of 0, which no
+/// document fits, is none.
+#[tokio::test]
+async fn test_set_config_option_sets_and_clears_the_token_budget() {
+    let (mut harness, store) = TestHarness::with_config_file();
+    harness.set_initial_files(&["src"]);
+
+    set_option(&harness, ConfigOption::TokenBudget(Some(100_000))).await;
+    let ui_state = harness.last_state_update().unwrap();
+    assert_eq!(ui_state.config.token_budget, Some(100_000));
+    let stored = config_on_disk(&store, |config| config.token_budget.is_some()).await;
+    assert_eq!(stored.token_budget, Some(100_000));
+
+    for cleared in [Some(0), None] {
+        set_option(&harness, ConfigOption::TokenBudget(Some(5))).await;
+        set_option(&harness, ConfigOption::TokenBudget(cleared)).await;
+        let ui_state = harness.last_state_update().unwrap();
+        assert_eq!(ui_state.config.token_budget, None);
+    }
+    // The option is one of the configuration: the list is not touched by it.
+    assert_eq!(harness.state.lock().full_file_list().len(), 1);
+}
+
 /// The reason for the intent commands: every edit is applied to the configuration
 /// of the host. With whole-config payloads the second of two quick edits was based
 /// on the copy the UI had before the first one and silently reverted it.

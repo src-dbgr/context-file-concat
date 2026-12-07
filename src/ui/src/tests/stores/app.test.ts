@@ -41,6 +41,15 @@ function baseState(): AppState {
       remove_empty_directories: false,
       output_directory: "",
       output_filename: "output.txt",
+      token_budget: null,
+    },
+    changed_files: {
+      enabled: false,
+      since: "",
+      include_diff: false,
+      is_pending: false,
+      error: null,
+      summary: null,
     },
   };
 }

@@ -26,6 +26,8 @@ pub struct UiConfig {
     #[serde(serialize_with = "super::lossy_path::serialize_option")]
     pub output_directory: Option<PathBuf>,
     pub output_filename: String,
+    /// The most tokens a generated document may hold; `None` for no budget.
+    pub token_budget: Option<u64>,
 }
 
 impl From<&AppConfig> for UiConfig {
@@ -41,6 +43,7 @@ impl From<&AppConfig> for UiConfig {
             use_relative_paths: config.use_relative_paths,
             output_directory: config.output_directory.clone(),
             output_filename: config.output_filename.clone(),
+            token_budget: config.token_budget,
         }
     }
 }
@@ -62,6 +65,7 @@ mod tests {
             use_relative_paths: true,
             remove_empty_directories: true,
             max_file_size_mb: 42,
+            token_budget: Some(64_000),
         }
     }
 
@@ -100,6 +104,7 @@ mod tests {
                 "output_directory",
                 "output_filename",
                 "remove_empty_directories",
+                "token_budget",
                 "use_relative_paths",
             ]
         );

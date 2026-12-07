@@ -43,6 +43,9 @@ pub(crate) struct FilterInputs {
     /// The matches of the content filter, `None` if there is none to apply
     /// ([`AppState::content_filter_matches`]).
     content_matches: Option<Arc<HashSet<PathBuf>>>,
+    /// The changed files the list is narrowed down to, `None` if it is not
+    /// ([`AppState::changed_files_filter`]).
+    changed_files: Option<Arc<HashSet<PathBuf>>>,
     /// The setting. Empty directories are removed from a complete list only.
     remove_empty_directories: bool,
     is_fully_scanned: bool,
@@ -70,6 +73,7 @@ impl FilterInputs {
             extension_filter: state.extension_filter.clone(),
             case_sensitive: state.config().case_sensitive_search,
             content_matches: state.shared_content_filter_matches(),
+            changed_files: state.changed_files_filter(),
             remove_empty_directories,
             is_fully_scanned: state.is_fully_scanned,
             loaded_dirs: if remove_empty_directories && state.is_fully_scanned {
@@ -85,7 +89,7 @@ impl FilterInputs {
     ///
     /// The matches of the content filter are the same if they are the same set (the
     /// same allocation: the state gets another one whenever they are replaced), not
-    /// if they are equal.
+    /// if they are equal. The same goes for the changed files.
     ///
     /// Every input is compared, none is left to a revision of the lists, because
     /// none of them is tied to one. The path changes with a re-scan that is started
@@ -108,6 +112,7 @@ impl FilterInputs {
     /// it in place (`Command::ForgetLoadedDirectory`).
     pub(crate) fn is_current(&self, state: &AppState) -> bool {
         self.same_content_matches(state.shared_content_filter_matches().as_ref())
+            && same_set(&self.changed_files, state.changed_files_filter().as_ref())
             && self.root_path == Path::new(&state.current_path)
             && self.search_query == state.search_query
             && self.extension_filter == state.extension_filter
@@ -121,11 +126,7 @@ impl FilterInputs {
     }
 
     fn same_content_matches(&self, theirs: Option<&Arc<HashSet<PathBuf>>>) -> bool {
-        match (&self.content_matches, theirs) {
-            (None, None) => true,
-            (Some(mine), Some(theirs)) => Arc::ptr_eq(mine, theirs),
-            _ => false,
-        }
+        same_set(&self.content_matches, theirs)
     }
 
     /// `true` if these inputs make of any list what `other` make of it.
@@ -136,6 +137,7 @@ impl FilterInputs {
     /// (the answer is `false`): that would take the list.
     pub(crate) fn filters_like(&self, other: &FilterInputs) -> bool {
         self.same_content_matches(other.content_matches.as_ref())
+            && same_set(&self.changed_files, other.changed_files.as_ref())
             && self.root_path == other.root_path
             && self.search_query == other.search_query
             && self.extension_filter == other.extension_filter
@@ -195,6 +197,7 @@ impl FilterInputs {
     pub(crate) fn lets_everything_through(&self) -> bool {
         !self.removes_empty_directories()
             && self.content_matches.is_none()
+            && self.changed_files.is_none()
             && !self.name_matcher().is_active()
     }
 
@@ -219,8 +222,19 @@ impl FilterInputs {
             self.removes_empty_directories(),
             &self.name_matcher(),
             self.content_matches.as_deref(),
+            self.changed_files.as_deref(),
             &unloaded_dirs,
         ))
+    }
+}
+
+/// `true` if both are no set, or the same one: the same allocation, not an equal
+/// set. Whoever replaces a set of the state gives the state another one.
+fn same_set(mine: &Option<Arc<HashSet<PathBuf>>>, theirs: Option<&Arc<HashSet<PathBuf>>>) -> bool {
+    match (mine, theirs) {
+        (None, None) => true,
+        (Some(mine), Some(theirs)) => Arc::ptr_eq(mine, theirs),
+        _ => false,
     }
 }
 
@@ -252,7 +266,8 @@ pub const AUTO_EXPAND_LIMIT: usize = 500;
 
 /// Expands the parent directories of files that match the current search criteria.
 ///
-/// The directories above the files that match the search, extension or content filter
+/// The directories above the files that match the search, extension or content filter,
+/// and above the changed files while the tree is narrowed down to them,
 /// are expanded, so that the matches are visible in the file tree: the first
 /// [`AUTO_EXPAND_LIMIT`] of them in the order of the tree. A directory the user
 /// collapsed while a filter was active stays collapsed, see
@@ -271,11 +286,19 @@ fn directories_of_matches(state: &AppState, limit: usize) -> Vec<PathBuf> {
     let index = state.file_tree();
     let name_matcher = state.file_name_matcher();
     let content_matches = state.content_search_results();
-    if !name_matcher.is_active() && content_matches.is_empty() {
+    let changed_files = state.changed_files_filter();
+    let has_changed_files = changed_files
+        .as_ref()
+        .is_some_and(|files| !files.is_empty());
+    if !name_matcher.is_active() && content_matches.is_empty() && !has_changed_files {
         return Vec::new();
     }
     let is_match = |item: &FileItem| {
-        name_matcher.matches_any(&item.path) || content_matches.contains(&item.path)
+        name_matcher.matches_any(&item.path)
+            || content_matches.contains(&item.path)
+            || changed_files
+                .as_ref()
+                .is_some_and(|files| files.contains(&item.path))
     };
 
     // The directories of the tree, each before the directories inside it.
@@ -338,13 +361,17 @@ fn get_required_ancestors(file_paths: &HashSet<PathBuf>, root_path: &Path) -> Ha
 /// matched as typed, without trimming.
 ///
 /// `content_matches` are the matches of the content filter, `None` if there is none
-/// to apply (see [`AppState::content_filter_matches`]).
+/// to apply (see [`AppState::content_filter_matches`]). `changed_files` are the files
+/// the list is narrowed down to while it is that of the changed files, `None` if it
+/// is not (see [`AppState::changed_files_filter`]): a filter by path like the
+/// matches of the content filter, with the directories that lead to the files.
 fn apply_filters_on_data(
     full_file_list: &[FileItem],
     root_path: &Path,
     remove_empty_directories: bool,
     name_matcher: &FileNameMatcher,
     content_matches: Option<&HashSet<PathBuf>>,
+    changed_files: Option<&HashSet<PathBuf>>,
     dirs_to_preserve: &HashSet<PathBuf>,
 ) -> Vec<FileItem> {
     // Step 1: Create the base list. If "remove empty" is on, prune the full list first.
@@ -368,6 +395,20 @@ fn apply_filters_on_data(
         working_list.retain(|item| {
             content_matches.contains(&item.path) || required_dirs.contains(&item.path)
         });
+    }
+
+    // Step 2b: Keep the changed files only, if the tree is that of the changed files.
+    if let Some(changed_files) = changed_files {
+        let kept: HashSet<PathBuf> = working_list
+            .iter()
+            .filter(|item| !item.is_directory && changed_files.contains(&item.path))
+            .map(|item| item.path.clone())
+            .collect();
+        if kept.is_empty() {
+            return Vec::new();
+        }
+        let required_dirs = get_required_ancestors(&kept, root_path);
+        working_list.retain(|item| kept.contains(&item.path) || required_dirs.contains(&item.path));
     }
 
     // Step 3: Apply filename/extension search if active.

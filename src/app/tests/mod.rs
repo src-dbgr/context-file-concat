@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::app::correlation::{CommandId, CommandSeq, SessionId};
-use crate::app::events::{OutputSizeNotice, SaveResult};
+use crate::app::events::{GenerationSummary, OutputSizeNotice, OverBudgetFile, SaveResult};
 use crate::app::snapshot::{send_snapshot, Snapshot};
 use crate::app::state::{AppState, GeneratedDocument, StatusNotice};
 use crate::app::test_support::{
