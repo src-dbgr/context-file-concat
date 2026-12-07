@@ -40,13 +40,12 @@ for target in "${targets[@]}"; do
     fi
 done
 
-version=$(cargo metadata --no-deps --format-version 1 |
-    jq -r '.packages[] | select(.name == "cfc-cli") | .version')
+version=$(scripts/crate-version.sh cfc-cli)
 
 for target in "${targets[@]}"; do
     for left in "cfc-$version-$target" "cfc-$version-$target.tar.gz" "cfc-$version-$target.zip"; do
         if [ -e "$left" ]; then
-            echo "$left is in the way: this packs an archive of that name, remove it first" >&2
+            echo "$left is in the way: this packs an archive of that name. It may be left from a run of this script that was killed (or from packing a release by hand): remove it and run this again." >&2
             exit 1
         fi
     done
@@ -105,6 +104,9 @@ fi
 formula=$work/cfc.rb
 scripts/homebrew-formula.sh "$version" "$work/SHA256SUMS" >"$formula"
 grep -q '^class Cfc < Formula$' "$formula" || fail "the formula does not begin a class Cfc"
+# What .github/workflows/package-managers.yml asks a tap with before it writes to it.
+[ "$(scripts/homebrew-formula.sh --version-of "$formula")" = "$version" ] ||
+    fail "scripts/homebrew-formula.sh --version-of does not read the version of the formula it wrote"
 if command -v ruby >/dev/null; then
     ruby -c "$formula" >/dev/null
 fi

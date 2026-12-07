@@ -6,6 +6,11 @@
 # the glibc Homebrew brings along).
 #
 #   scripts/homebrew-formula.sh <version> <SHA256SUMS>
+#   scripts/homebrew-formula.sh --version-of <formula>
+#
+# The second form prints the version a formula written by this script is of (and
+# nothing for a file that names none): the workflow asks the tap with it, so as
+# not to put an older version over a newer one.
 #
 # <SHA256SUMS> is the file of that name of the release (the checksums of its
 # downloads, as `sha256sum` writes them). Nothing is fetched: the formula is made of
@@ -19,7 +24,17 @@ set -euo pipefail
 
 if [ $# -ne 2 ]; then
     echo "usage: $0 <version> <SHA256SUMS>" >&2
+    echo "       $0 --version-of <formula>" >&2
     exit 2
+fi
+if [ "$1" = --version-of ]; then
+    if [ ! -r "$2" ]; then
+        echo "$2 cannot be read" >&2
+        exit 1
+    fi
+    # The line `version "..."` of the formula below.
+    sed -n 's/^  version "\(.*\)"$/\1/p' "$2"
+    exit 0
 fi
 version=$1
 sums=$2
