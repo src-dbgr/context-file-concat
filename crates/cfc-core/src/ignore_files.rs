@@ -10,11 +10,15 @@
 //!   `backend`. The walk does not read them (it would not stop at the repository,
 //!   see [`Above`]).
 //! - **The exclude files** (`info/exclude`) of the repositories that begin at the
-//!   project or inside it. Where a repository keeps that file is for one place to
-//!   know ([`vcs::exclude_file`]): the walk finds it only in a `.git` directory,
-//!   not for a linked worktree or a submodule, whose `.git` is a file. So the
-//!   walk is told to read none, and a scan of a repository and a scan of a
-//!   directory of it go by the same file.
+//!   project or inside it, where the walk does not find them. Where a repository
+//!   keeps that file is for one place to know ([`vcs::exclude_file`]): the walk
+//!   finds it only in a `.git` directory, not for a linked worktree or a
+//!   submodule, whose `.git` is a file. Those are read here, so that a scan of a
+//!   repository and a scan of a directory of it go by the same file. The walk
+//!   goes on reading the ones in a `.git` directory, in its own chain, where it
+//!   takes back what the global gitignore hides; where the global file is read
+//!   here (next point), those are read here as well, for the same reason. An
+//!   exclude file both have read says the same to both.
 //! - **The global gitignore of the user, where something this reads can take back
 //!   what it hides.** It is the last to decide. The walk would drop what it hides
 //!   before a file above the project or an exclude file, which decide before it,
@@ -36,9 +40,17 @@
 //!
 //! # What is read, and how often
 //!
-//! The global gitignore is read once per scan, here or by the walk. An exclude
-//! file is read once, here. A scan asks each directory it enters for a `.git`
-//! entry (one look, in place of the one the walk took for `.git/info/exclude`).
+//! The global gitignore is read once per scan, here or by the walk. The exclude
+//! file of a linked worktree or a submodule is read once, here. That of a `.git`
+//! directory is read by the walk, and a second time here in two cases: the one of
+//! the repository that begins at the project (to tell whether it takes anything
+//! back), and all of them where the global gitignore is read here. A scan asks
+//! each directory it enters for a `.git` entry, one look beside the one the walk
+//! takes for `.git/info/exclude`. That look is the price of finding a worktree
+//! or a submodule inside the project: one `stat` per directory, in every scan
+//! that respects ignore files and does not keep to its project. Measured on a
+//! tree of 15,500 directories and 94,000 files it is about 25 ms of 1.25 s,
+//! around 2 %, at the edge of what the measurement can tell from noise.
 //!
 //! The `.ignore` and `.gitignore` files of a directory of the project are another
 //! matter. The walk reads them, and what it passes on is an entry they do not
@@ -125,7 +137,8 @@ struct Rules {
 }
 
 /// The exclude files (`info/exclude`) of the repositories that begin at a project
-/// or inside it: those that have a rule, each with the directory its repository
+/// or inside it and that are read here: those that have a rule, each with the
+/// directory its repository
 /// begins at, as the scan names it. A directory comes after the ones above it
 /// (the walk is top-down), so the nearest repository of an entry is the last one
 /// that lies above it.
@@ -168,13 +181,16 @@ impl Excludes {
     }
 }
 
-/// The rules of the exclude file of the repository that begins at `repository`;
-/// none if none begins there, or if it has no such file. One look at the `.git`
-/// entry of a directory that is no repository.
-fn exclude_rules(repository: &Path) -> Gitignore {
-    vcs::exclude_file(repository)
-        .filter(|file| file.is_file())
-        .map_or_else(Gitignore::empty, |file| rules_of_file(repository, &file))
+/// The rules of the exclude file of the repository that begins at `repository`,
+/// and what its `.git` entry is; `None` if none begins there, if it has no such
+/// file, or if the file is one `wanted` does not ask for (it is not read then).
+/// One look at the `.git` entry of a directory that is no repository.
+fn exclude_rules(
+    repository: &Path,
+    wanted: impl FnOnce(vcs::GitEntry) -> bool,
+) -> Option<(Gitignore, vcs::GitEntry)> {
+    let (file, entry) = vcs::located_exclude_file(repository)?;
+    (wanted(entry) && file.is_file()).then(|| (rules_of_file(repository, &file), entry))
 }
 
 impl IgnoreFiles {
@@ -190,13 +206,20 @@ impl IgnoreFiles {
     /// case, and the file of the user is not looked at.
     pub(crate) fn beside_the_walk(root: &Path, global: Option<Gitignore>) -> Self {
         let above = Above::of_repository(root);
-        let excludes = Excludes::default();
-        let of_the_root = exclude_rules(root);
+        let of_the_root = exclude_rules(root, |_| true);
         // Only a pattern that takes back needs the global file after it.
-        let takes_back = above.takes_back() || of_the_root.num_whitelists() > 0;
-        excludes.add(root, of_the_root);
+        let takes_back = above.takes_back()
+            || of_the_root
+                .as_ref()
+                .is_some_and(|(rules, _)| rules.num_whitelists() > 0);
         let global = global.or_else(|| takes_back.then(|| Gitignore::global().0));
-        Self::new(root, Inside::TheWalk, above, excludes, global)
+        let files = Self::new(root, Inside::TheWalk, above, Excludes::default(), global);
+        if let Some((rules, entry)) = of_the_root {
+            if files.reads_exclude_file_of(entry) {
+                files.excludes.add(root, rules);
+            }
+        }
+        files
     }
 
     /// For a scan that keeps to `project`, the project at `root`: the ignore files
@@ -252,9 +275,23 @@ impl IgnoreFiles {
     /// Nothing is asked for a scan that keeps to its project: it reads nothing
     /// of `.git`.
     pub(crate) fn enter(&self, directory: &Path) {
-        if matches!(self.inside, Inside::TheWalk) {
-            self.excludes.add(directory, exclude_rules(directory));
+        if !matches!(self.inside, Inside::TheWalk) {
+            return;
         }
+        let read_here = |entry| self.reads_exclude_file_of(entry);
+        if let Some((rules, _)) = exclude_rules(directory, read_here) {
+            self.excludes.add(directory, rules);
+        }
+    }
+
+    /// `true` if the exclude file of a repository with such a `.git` entry
+    /// decides here. The one of a linked worktree or a submodule always does:
+    /// the walk does not find it. The one in a `.git` directory is the walk's,
+    /// which has it in its chain before the global gitignore; it decides here as
+    /// well where the global gitignore is read here, which it may take back from.
+    /// Both say the same about an entry, so asking twice changes nothing.
+    fn reads_exclude_file_of(&self, entry: vcs::GitEntry) -> bool {
+        entry == vcs::GitEntry::File || self.global.is_some()
     }
 
     /// The ignore files above the project that have hidden entries so far, by
@@ -441,11 +478,13 @@ fn rules_of_file(directory: &Path, file: &Path) -> Gitignore {
 ///   where the file is read here it is asked the same way, so that a scan does
 ///   not depend on who reads it. Patterns that are not anchored (`*.log`,
 ///   `.DS_Store`, `build/`), which is what such a file holds, apply as for git.
-/// - The exclude file of a repository *inside* the project that takes back (`!`)
-///   what the global gitignore hides does not take it back, unless the global
-///   file is read here ([`IgnoreFiles::reads_global`]): such a repository is
-///   found on the way, when the walk has been told who reads the global file.
-///   The exclude file of the repository the project lies in, or begins at, does.
+/// - The exclude file of a linked worktree or a submodule *inside* the project
+///   (a `.git` file, found on the way) that takes back (`!`) what the global
+///   gitignore hides does not take it back, unless the global file is read here
+///   ([`IgnoreFiles::reads_global`]): the walk, which reads the global file
+///   otherwise, does not know that exclude file. Every other exclude file does:
+///   the one of the repository the project lies in or begins at, and the one in
+///   the `.git` directory of a repository inside the project.
 /// - For git a repository inside a repository (a submodule) is a world of its
 ///   own. A scan goes on into it with the rules of the directories above it, as
 ///   its walk does.

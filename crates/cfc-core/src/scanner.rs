@@ -337,8 +337,9 @@ pub struct DirectoryScanner {
     /// Where a scan that keeps to its project may read the ignore files of the
     /// directories above the project.
     parent_ignore_files_within: Option<Boundary>,
-    /// A global gitignore in the place of the one of the user; none outside of
-    /// tests, which must not depend on the machine they run on.
+    /// A global gitignore in the place of the one of the user, for tests, which
+    /// must not depend on the machine they run on. No other build has the field.
+    #[cfg(test)]
     global_gitignore: Option<ignore::gitignore::Gitignore>,
     /// Files larger than this many bytes are not listed.
     max_file_size: u64,
@@ -924,6 +925,7 @@ impl DirectoryScanner {
             respect_ignore_files: true,
             keep_to_project: false,
             parent_ignore_files_within: None,
+            #[cfg(test)]
             global_gitignore: None,
             max_file_size: DEFAULT_MAX_FILE_SIZE,
             progress_throttle: PROGRESS_UPDATE_THROTTLE,
@@ -1018,6 +1020,18 @@ impl DirectoryScanner {
     pub fn with_parent_ignore_files_within(mut self, readable: Boundary) -> Self {
         self.parent_ignore_files_within = Some(readable);
         self
+    }
+
+    /// The global gitignore a test gave this scanner; none in every other build.
+    fn given_global_gitignore(&self) -> Option<ignore::gitignore::Gitignore> {
+        #[cfg(test)]
+        {
+            self.global_gitignore.clone()
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
     }
 
     /// A scanner that takes `global` for the global gitignore of the user, whose
@@ -1146,7 +1160,7 @@ impl DirectoryScanner {
             (_, false) => None,
             (None, true) => Some(IgnoreFiles::beside_the_walk(
                 request.project_root(),
-                self.global_gitignore.clone(),
+                self.given_global_gitignore(),
             )),
             (Some(project), true) => Some(IgnoreFiles::of_project(
                 request.project_root(),
@@ -1176,9 +1190,11 @@ impl DirectoryScanner {
                         .is_some_and(|files| files.reads_global()),
             )
             .git_ignore(read_by_the_walk)
-            // Where a repository keeps its exclude file is known in one place,
-            // and not to the walk ([`IgnoreFiles::enter`]).
-            .git_exclude(false)
+            // The exclude file in a `.git` directory, in the chain of the walk
+            // before the global gitignore. Those the walk does not find (a
+            // linked worktree, a submodule) are read here
+            // ([`IgnoreFiles::enter`]).
+            .git_exclude(read_by_the_walk)
             .require_git(false) // CRITICAL: Don't require a .git repo to exist.
             .follow_links(false);
 

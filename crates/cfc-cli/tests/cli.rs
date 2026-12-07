@@ -398,6 +398,133 @@ fn a_repository_is_scanned_the_way_git_sees_it() {
     assert_eq!(embedded(&backend, &named), [".env"]);
 }
 
+/// A command that runs in a home directory of the test, for `cfc` and for git
+/// alike: the global gitignore and the configuration of git are those of `home`,
+/// and nothing of the machine or of the process that runs the tests has a say.
+fn at_home(home: &Path, program: &str) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("GIT_CONFIG_SYSTEM")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE");
+    command
+}
+
+/// What git prints when it runs at `home` in `directory`; `None` without git.
+fn git_at_home(home: &Path, directory: &Path, arguments: &[&str]) -> Option<String> {
+    let output = at_home(home, "git")
+        .current_dir(directory)
+        .args(arguments)
+        .output()
+        .ok()?;
+    assert!(
+        output.status.success(),
+        "git {arguments:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Some(String::from_utf8(output.stdout).unwrap())
+}
+
+/// The files git neither tracks nor ignores in `directory`, below it, sorted.
+fn untracked_at_home(home: &Path, directory: &Path) -> Option<Vec<String>> {
+    let listed = git_at_home(
+        home,
+        directory,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )?;
+    let mut names: Vec<String> = listed
+        .split('\0')
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect();
+    names.sort();
+    Some(names)
+}
+
+/// The files of the document a plan of `root` names, for a `cfc` at `home`.
+fn planned_at_home(home: &Path, root: &Path) -> Vec<String> {
+    let output = at_home(home, env!("CARGO_BIN_EXE_cfc"))
+        .arg("plan")
+        .arg(root)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    files_where(root, &result, |file| file["in_document"] == true)
+}
+
+/// A repository inside `ROOT` has its exclude file between the ignore files and
+/// the global gitignore, as every repository: a pattern in it takes back (`!`)
+/// what the global gitignore hides. Nothing above `ROOT` takes anything back
+/// here, so the walk of the run reads the global file, as nearly every run does.
+#[test]
+fn the_exclude_file_of_a_repository_inside_the_root_takes_back_from_the_global_gitignore() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let project = dir.path().join("project");
+    let nested = project.join("tools").join("nested");
+    fs::create_dir_all(home.join(".config/git")).unwrap();
+    fs::create_dir_all(nested.join("src")).unwrap();
+    fs::write(home.join(".config/git/ignore"), "*.secret\n").unwrap();
+    // A repository git has made, or, without git, what makes a directory one.
+    let has_git = git_at_home(&home, &nested, &["init", "--quiet"]).is_some();
+    fs::create_dir_all(nested.join(".git/info")).unwrap();
+    fs::write(
+        nested.join(".git/info/exclude"),
+        "!kept.secret\nlocal.txt\n",
+    )
+    .unwrap();
+    for file in [
+        "kept.secret",
+        "other.secret",
+        "local.txt",
+        "src/kept.secret",
+        "src/other.secret",
+        "src/lib.rs",
+    ] {
+        fs::write(nested.join(file), "content\n").unwrap();
+    }
+    fs::write(project.join("kept.secret"), "content\n").unwrap();
+    fs::write(project.join("notes.txt"), "content\n").unwrap();
+
+    let of_the_repository = planned_at_home(&home, &nested);
+    assert_eq!(
+        of_the_repository,
+        ["kept.secret", "src/kept.secret", "src/lib.rs"]
+    );
+    // From above it, the same files of it; the exclude file is no rule beside
+    // its repository.
+    assert_eq!(
+        planned_at_home(&home, &project),
+        [
+            "notes.txt",
+            "tools/nested/kept.secret",
+            "tools/nested/src/kept.secret",
+            "tools/nested/src/lib.rs"
+        ]
+    );
+    assert_eq!(
+        planned_at_home(&home, &nested.join("src")),
+        ["kept.secret", "lib.rs"]
+    );
+
+    if !has_git {
+        eprintln!("no git: the comparison with it is left out");
+        return;
+    }
+    assert_eq!(Some(of_the_repository), untracked_at_home(&home, &nested));
+}
+
 /// The global gitignore of the user is the last ignore file to decide, for git
 /// and for a run: a pattern of the repository takes back (`!`) what it hides,
 /// also where the pattern is in a file above `ROOT`. Where there is a git to
@@ -426,52 +553,12 @@ fn a_pattern_above_the_root_takes_back_what_the_global_gitignore_hides() {
     ] {
         fs::write(backend.join(file), "content\n").unwrap();
     }
-    let at_home = |program: &str| {
-        let mut command = Command::new(program);
-        command
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env_remove("GIT_CONFIG_GLOBAL")
-            .env_remove("GIT_CONFIG_SYSTEM")
-            .env_remove("GIT_CONFIG_COUNT")
-            .env_remove("GIT_CONFIG_PARAMETERS")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_COMMON_DIR")
-            .env_remove("GIT_INDEX_FILE");
-        command
-    };
-    let git = |directory: &Path, arguments: &[&str]| {
-        let output = at_home("git")
-            .current_dir(directory)
-            .args(arguments)
-            .output()
-            .ok()?;
-        assert!(
-            output.status.success(),
-            "git {arguments:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Some(String::from_utf8(output.stdout).unwrap())
-    };
     // A repository git has made, or, without git, what makes a directory one.
-    let has_git = git(&repo, &["init", "--quiet"]).is_some();
+    let has_git = git_at_home(&home, &repo, &["init", "--quiet"]).is_some();
     if !has_git {
         fs::create_dir_all(repo.join(".git")).unwrap();
     }
-    let planned = |root: &Path| {
-        let output = at_home(env!("CARGO_BIN_EXE_cfc"))
-            .arg("plan")
-            .arg(root)
-            .arg("--json")
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-        files_where(root, &result, |file| file["in_document"] == true)
-    };
+    let planned = |root: &Path| planned_at_home(&home, root);
 
     let of_the_directory = planned(&backend);
     assert_eq!(
@@ -499,14 +586,7 @@ fn a_pattern_above_the_root_takes_back_what_the_global_gitignore_hides() {
         (&backend, of_the_directory),
         (&backend.join("src"), vec!["kept.secret".to_string()]),
     ] {
-        let listed = git(
-            directory,
-            &["ls-files", "--others", "--exclude-standard", "-z"],
-        )
-        .unwrap();
-        let mut as_git_sees_it: Vec<&str> =
-            listed.split('\0').filter(|name| !name.is_empty()).collect();
-        as_git_sees_it.sort_unstable();
+        let as_git_sees_it = untracked_at_home(&home, directory).unwrap();
         assert_eq!(of_the_run, as_git_sees_it);
     }
 }
