@@ -1198,9 +1198,11 @@ impl<'a> Concat<'a> {
                         }
                         reason => left_out_of_it.push((
                             file.path.clone(),
+                            // A line of its own, whatever the path holds. (The
+                            // parts of the diff name their files as git does.)
                             format!(
                                 "# no diff for {}: left out ({})\n",
-                                file.display_path,
+                                crate::on_one_line(&file.display_path),
                                 reason.as_ref().map_or("not embedded", SkipReason::name)
                             ),
                         )),

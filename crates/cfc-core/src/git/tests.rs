@@ -1745,3 +1745,56 @@ fn git_finds_no_hook_of_the_repository() {
     repository.git(&["add", "--", "a.txt"]);
     assert!(root.join(".git/hook-ran").exists(), "the hook is none");
 }
+
+/// What a document says about the changes in lines of its own is on those lines,
+/// whatever a name holds; in the diff a name is written as git writes it.
+#[cfg(unix)]
+#[test]
+fn a_name_with_a_line_end_is_one_line_of_the_list_and_of_what_the_diff_leaves_out() {
+    let Some((_dir, repository)) = repository() else {
+        return;
+    };
+    let root = repository.root();
+    repository.write("new\nline.txt", "one\n");
+    repository.write("large\nfile.txt", "x".repeat(4096) + "\n");
+    repository.write("old\u{1b}[2J.txt", "1\n2\n3\n4\n5\n6\n7\n8\n");
+    repository.commit_all("first");
+    repository.write("new\nline.txt", "two\n");
+    repository.write("large\nfile.txt", "y".repeat(4096) + "\n");
+    repository.git(&["mv", "old\u{1b}[2J.txt", "moved\there.txt"]);
+
+    let output = concat(root)
+        .changed(in_working_tree().with_diff(true))
+        .max_file_size(1024)
+        .tree(false)
+        .run()
+        .unwrap();
+    let document = &output.document;
+    assert!(
+        document.contains(
+            "# CHANGES\n=====================\n\
+             modified  project/large\\nfile.txt\n\
+             renamed   project/moved\\there.txt (from project/old\\u{1b}[2J.txt)\n\
+             modified  project/new\\nline.txt\n\
+             =====================\n\n"
+        ),
+        "{document}"
+    );
+    assert!(
+        document.contains("# no diff for project/large\\nfile.txt: left out (too_large)\n"),
+        "{document}"
+    );
+    // The diff is git's, with the quoting of git.
+    assert!(
+        document.contains("diff --git \"a/new\\nline.txt\" \"b/new\\nline.txt\"\n"),
+        "{document}"
+    );
+    assert!(document.contains("-one\n+two\n"));
+    assert!(!document.contains('\u{1b}'));
+    // The report names the files as they are.
+    assert!(output
+        .report
+        .files
+        .iter()
+        .any(|file| file.path == root.join("new\nline.txt")));
+}
