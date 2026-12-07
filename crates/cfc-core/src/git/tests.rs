@@ -198,11 +198,12 @@ fn the_parts_of_a_diff_are_kept_for_the_files_that_are_wanted() {
 }
 
 #[test]
-fn the_filters_of_a_repository_are_switched_off_by_their_names() {
+fn the_filters_and_the_transports_of_a_repository_are_switched_off_by_their_names() {
     let configured =
-        b"filter.lfs.clean\0filter.lfs.smudge\0filter.lfs.required\0filter.My Filter.process\0";
+        b"filter.lfs.clean\0protocol.foo.allow\0filter.lfs.smudge\0filter.lfs.required\0\
+        protocol.allow\0filter.My Filter.process\0protocol.Bar.Baz.allow\0protocol.foo.allow\0";
     assert_eq!(
-        without_filters(configured).unwrap(),
+        overriding(configured).unwrap(),
         [
             "filter.lfs.clean=",
             "filter.lfs.smudge=",
@@ -212,16 +213,23 @@ fn the_filters_of_a_repository_are_switched_off_by_their_names() {
             "filter.My Filter.smudge=",
             "filter.My Filter.process=",
             "filter.My Filter.required=false",
+            "protocol.foo.allow=never",
+            "protocol.Bar.Baz.allow=never",
         ]
     );
-    assert_eq!(without_filters(b"").unwrap(), Vec::<String>::new());
+    assert_eq!(overriding(b"").unwrap(), Vec::<String>::new());
+    assert_eq!(
+        overriding(b"protocol.allow\0").unwrap(),
+        Vec::<String>::new()
+    );
     // A name a setting cannot be written with.
     assert_eq!(
-        without_filters(b"filter.a=b.clean\0").unwrap_err(),
+        overriding(b"filter.a=b.clean\0").unwrap_err(),
         "filter.a=b.clean"
     );
-    assert!(without_filters(b"filter.a\nb.clean\0").is_err());
-    assert!(without_filters(b"filter.\xff.clean\0").is_err());
+    assert!(overriding(b"filter.a\nb.clean\0").is_err());
+    assert!(overriding(b"filter.\xff.clean\0").is_err());
+    assert!(overriding(b"protocol.a=b.allow\0").is_err());
 }
 
 #[test]
@@ -1705,7 +1713,7 @@ fn git_is_told_what_it_must_not_do() {
     assert!(Path::new(hooks).is_file(), "{hooks}");
     for setting in [
         "diff.autoRefreshIndex=false",
-        "core.fsmonitor=false",
+        "core.fsmonitor=",
         "protocol.allow=never",
         "protocol.ext.allow=never",
         "protocol.fd.allow=never",
@@ -1846,4 +1854,41 @@ fn a_name_with_a_line_end_is_one_line_of_the_list_and_of_what_the_diff_leaves_ou
         .files
         .iter()
         .any(|file| file.path == root.join("new\nline.txt")));
+}
+
+/// A repository can name a program that watches its files, which git asks before
+/// it looks at them. None is asked, by any run.
+#[cfg(unix)]
+#[test]
+fn no_program_that_watches_the_files_is_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some((dir, repository)) = repository() else {
+        return;
+    };
+    let root = repository.root();
+    repository.write("a.txt", "one\n");
+    repository.commit_all("first");
+    if too_old_to_keep_to_a_project(root) {
+        return;
+    }
+    repository.write("a.txt", "two\n");
+    let marker = dir.path().join("monitor-ran");
+    let monitor = dir.path().join("monitor");
+    fs::write(
+        &monitor,
+        format!("#!/bin/sh\necho ran > {}\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&monitor, fs::Permissions::from_mode(0o755)).unwrap();
+    repository.git(&["config", "core.fsmonitor", monitor.to_str().unwrap()]);
+    let _ = fs::remove_file(&marker);
+    for keep_to_project in [false, true] {
+        let output = concat(root)
+            .keep_to_project(keep_to_project)
+            .changed(in_working_tree().with_diff(true))
+            .run()
+            .unwrap();
+        assert_eq!(told(root, &output.report), ["modified a.txt"]);
+        assert!(!marker.exists(), "the program was run");
+    }
 }

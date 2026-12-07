@@ -48,12 +48,24 @@ struct Ended {
     unread: Vec<Value>,
 }
 
+thread_local! {
+    /// The `PATH` the next server a test starts on this thread is started with,
+    /// if it is to be another than that of the tests.
+    static PATH_OF_THE_NEXT_SERVER: std::cell::RefCell<Option<std::ffi::OsString>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl Client {
     /// Starts the server with `arguments`, without the handshake.
     fn spawn(arguments: &[&std::ffi::OsStr]) -> Self {
         // What the git the server asks reads of a home directory is the same on
         // every machine: nothing.
-        let mut child = cfc_test_support::repository::at_no_home(env!("CARGO_BIN_EXE_cfc-mcp"))
+        let mut command = cfc_test_support::repository::at_no_home(env!("CARGO_BIN_EXE_cfc-mcp"));
+        // And, for a test that says so, with more programs to be found.
+        if let Some(path) = PATH_OF_THE_NEXT_SERVER.with(|path| path.borrow_mut().take()) {
+            command.env("PATH", path);
+        }
+        let mut child = command
             .args(arguments)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1889,4 +1901,68 @@ fn git_is_asked_only_where_the_server_reads_and_only_if_it_may() {
     assert!(!fixture.project().join(".git/hook-ran").exists());
     let called = client.call("plan", json!({"root": "project"}));
     assert!(called.succeeded().1["files"].as_array().unwrap().len() > 3);
+}
+
+/// A repository can say that what it lacks is to be fetched, name a transport of
+/// its own for that and allow it; a transport is a program (`git-remote-<name>`,
+/// wherever one of that name is found). The server lets git start none.
+#[cfg(unix)]
+#[test]
+fn no_transport_of_a_repository_is_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let Some(repository) = changed(&fixture) else {
+        return;
+    };
+    if git_is_too_old(&fixture) {
+        return;
+    }
+    let project = fixture.project();
+    // A program for the transport `foo`, where programs are found.
+    let programs = fixture.base.join("programs");
+    let marker = fixture.base.join("transport-ran");
+    fs::create_dir(&programs).unwrap();
+    let helper = programs.join("git-remote-foo");
+    fs::write(
+        &helper,
+        format!("#!/bin/sh\necho ran > {}\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+    // What the changed file is to be compared with is gone, and to be fetched.
+    let blob = repository.git(&["rev-parse", "HEAD:notes.txt"]);
+    let blob = blob.trim();
+    for (setting, value) in [
+        ("core.repositoryformatversion", "1"),
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.url", "foo::anywhere"),
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.partialclonefilter", "blob:none"),
+        ("protocol.foo.allow", "always"),
+    ] {
+        repository.git(&["config", setting, value]);
+    }
+    fs::remove_file(
+        project
+            .join(".git/objects")
+            .join(&blob[..2])
+            .join(&blob[2..]),
+    )
+    .unwrap();
+
+    let mut path = programs.clone().into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    PATH_OF_THE_NEXT_SERVER.with(|next| *next.borrow_mut() = Some(path));
+    let (mut client, _) = Client::start_with(&[&fixture.served()], &["--git"]);
+    for arguments in [
+        json!({"root": "project", "changed": true}),
+        json!({"root": "project", "changed": true, "diff": true}),
+    ] {
+        // Whatever git makes of the missing object: it does not go and get it.
+        for tool in ["plan", "concat"] {
+            let _ = client.call(tool, arguments.clone());
+        }
+        assert!(!marker.exists(), "a transport was run");
+    }
 }
