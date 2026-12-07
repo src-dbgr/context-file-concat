@@ -222,8 +222,7 @@ jobs:
             echo "::error::Could not ask microsoft/winget-pkgs for $WINGET_PACKAGE $VERSION: $answer"
             exit 1
           fi
-          open=$(gh pr list --repo microsoft/winget-pkgs --state open \
-            --search "$WINGET_PACKAGE $VERSION in:title" --json url --jq '.[].url')
+          open=$(scripts/winget-open-pull-requests.sh "$WINGET_PACKAGE" "$VERSION")
           if [ -n "$open" ]; then
             echo "::notice title=No pull request to winget::A pull request for $WINGET_PACKAGE $VERSION is open already: $(tr '\n' ' ' <<<"$open")"
             exit 0
@@ -251,12 +250,11 @@ jobs:
       # brought up to date is no reason to stop: the pull request is made of the
       # state of winget-pkgs, and if the fork is in the way after all, handing in
       # fails and says so.
-      #
-      # komac ends well also when it found no manifest it could read in the
-      # directory ("No valid packages to submit"), so its word is not taken for it:
-      # this fails unless what it wrote names the pull request.
+      # `shell: bash` for `pipefail`: a failure of komac must not end as the
+      # success of the `tee` behind it.
       - name: Open the pull request
         if: steps.winget.outputs.submit == 'true'
+        shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
           KOMAC_FORK_OWNER: ${{ github.repository_owner }}
@@ -265,7 +263,30 @@ jobs:
             echo "::warning title=winget::komac could not bring the fork of winget-pkgs up to date (see its message above); handing the manifest in all the same."
           fi
           komac submit "$RUNNER_TEMP/winget" --yes 2>&1 | tee "$RUNNER_TEMP/komac.log"
-          if ! grep -q 'github\.com/microsoft/winget-pkgs/pull/' "$RUNNER_TEMP/komac.log"; then
-            echo "::error::komac ended without naming a pull request at microsoft/winget-pkgs (see its output above)."
-            exit 1
-          fi
+
+      # komac ends well also when it found no manifest it could read in the
+      # directory ("No valid packages to submit"), so its word is not taken for it.
+      # The pull request has to be there: asked for the way it was asked before
+      # (scripts/winget-open-pull-requests.sh), and a few times, because a pull
+      # request is not found by a search the moment it is opened. What komac wrote
+      # is shown beside it: it names the pull request as microsoft/winget-pkgs#<n>
+      # (the address only where its output is a terminal).
+      - name: Check that the pull request is there
+        if: steps.winget.outputs.submit == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          named=$(grep -o -E 'microsoft/winget-pkgs(#|/pull/)[0-9]+' "$RUNNER_TEMP/komac.log" | head -n 1 || true)
+          echo "komac named: ${named:-no pull request}"
+          for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            open=$(scripts/winget-open-pull-requests.sh "$WINGET_PACKAGE" "$VERSION")
+            if [ -n "$open" ]; then
+              echo "::notice title=Pull request to winget::$(tr '\n' ' ' <<<"$open")"
+              exit 0
+            fi
+            echo "No open pull request for $WINGET_PACKAGE $VERSION found yet (attempt $attempt of 12)."
+            sleep 15
+          done
+          echo "::error::No pull request for $WINGET_PACKAGE $VERSION is open at microsoft/winget-pkgs after komac ended (komac named: ${named:-none}; see its output above)."
+          exit 1
