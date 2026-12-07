@@ -63,7 +63,8 @@ use std::str::FromStr;
 /// line per entry. A name is on one line whatever it holds: a control character in
 /// it (a file name may hold a line end, or an escape sequence) is shown escaped, the
 /// way Rust writes it in a string (`new\nline.txt`, `\u{1b}`), and so are the
-/// two characters Unicode has for the end of a line.
+/// two characters Unicode has for the end of a line and the ones that change the
+/// direction of the text (`\u{202e}`): the rule of [`on_one_line`](crate::on_one_line).
 ///
 /// # Xml
 ///

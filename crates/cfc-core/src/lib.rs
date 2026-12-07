@@ -188,6 +188,7 @@ mod format;
 mod header;
 mod ignore_files;
 mod ignore_rules;
+mod one_line;
 mod read_ahead;
 mod scanner;
 mod search;
@@ -237,9 +238,10 @@ pub use format::{Format, UnknownFormat};
 pub use header::Header;
 pub use ignore_files::HiddenFromAbove;
 pub use ignore_rules::IgnoreRules;
+pub use one_line::on_one_line;
 pub use scanner::{DirectoryScanner, ScanListing, ScanProgress, ScanRequest, ScanSummary};
 pub use search::{
     is_blank, select_files, ContentSearch, ContentSearchRequest, FileNameMatcher, SearchEngine,
 };
-pub use tree_generator::{on_one_line, TreeGenerator, TreeScope, UnknownTreeScope};
+pub use tree_generator::{TreeGenerator, TreeScope, UnknownTreeScope};
 pub use vcs::lies_in_vcs_metadata;

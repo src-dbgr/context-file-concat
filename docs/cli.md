@@ -113,7 +113,7 @@ project/
 
 `--tree-ignore` hides from either tree; `--prune-empty-dirs` has nothing to prune in the tree of a selection; `--no-tree` leaves the tree out and cannot be combined with `--tree`.
 
-An entry is one line of the tree, in every format, whatever its name holds: a control character in a name (a file name may hold a line feed, or an escape sequence for a terminal) is shown escaped (`new\nline.txt`, `\r`, `\t`, `\u{1b}`), and so are the Unicode line and paragraph separators. The tree is for a reader; the name of a file as it is comes from `files[].path` and `relative_path` of the JSON. (The path that heads the block of a file is one line in every format as well: the plain format shows a control character in it the way the tree does (`sub/new\nline.txt`), Markdown shows a line break as a space, XML as a character reference. `display_path` in the JSON is the path as it is, unescaped.)
+An entry is one line of the tree, in every format, whatever its name holds: a control character in a name (a file name may hold a line feed, or an escape sequence for a terminal) is shown escaped (`new\nline.txt`, `\r`, `\t`, `\u{1b}`), and so are the Unicode line and paragraph separators and the characters that change the direction of the text (`\u{202e}`, which shows `exe.png` as `gnp.exe`). The tree is for a reader; the name of a file as it is comes from `files[].path` and `relative_path` of the JSON. (The path that heads the block of a file is one line in every format as well: the plain format shows a control character in it the way the tree does (`sub/new\nline.txt`), Markdown shows a line break as a space, XML as a character reference. `display_path` in the JSON is the path as it is, unescaped.)
 
 #### What a run of named files costs
 
@@ -132,7 +132,7 @@ cfc plan . --ext rs               # the files of the document, one per line
 cfc plan . --json | jq .estimated_bytes
 ```
 
-Without `--json` the files the document would have a block for go to standard output, one per line, as the document would name them (the `display_path` of the JSON, so with `\` on Windows: [Path separators](#path-separators)); what is left out and why, and the summary with the estimated size, go to standard error. A file is one line also where its name holds a line feed or another control character: the path is written as the tree writes a name (`sub/new\nline.txt`, see [The directory tree](#the-directory-tree)), so the number of lines is the number of files. A tool that needs the paths as they are takes them from `--json`.
+Without `--json` the files the document would have a block for go to standard output, one per line, as the document would name them (the `display_path` of the JSON, so with `\` on Windows: [Path separators](#path-separators)); what is left out and why, and the summary with the estimated size, go to standard error. A file is one line also where its name holds a line feed or another control character: the path is written as the tree writes a name (`sub/new\nline.txt`, see [The directory tree](#the-directory-tree)), so the number of lines is the number of files. Such a line cannot be turned back into the path: the escaping is for a reader, a backslash is written as it is, and so `a\nb` is what a name with a line feed and a name with a backslash and an `n` both look like. The text output is for a person and for pipes over ordinary names; a tool takes the paths from `--json`, which has them as they are.
 
 The estimate is made from the sizes of the files and is slightly on the high side (a few bytes per file) for files that have not changed since. Whether a file can be read shows when it is read: a plan lists a selected file as embedded, the run reports what became of it.
 
@@ -162,7 +162,7 @@ The text is counted while it is read, on several threads, and never held as a wh
 | any, `--progress` | as without it                                   | one JSON object per line and nothing else ([Progress](#progress)) |
 | a failure        | nothing more (with `--json`: the error object)   | `cfc: <message>` (with `--json`: nothing; with `--progress`: an `error` event) |
 
-Standard output never carries anything but the result, so it can be piped; the texts on standard error are for people and may change. A command line that cannot be parsed is answered with the usage on standard error, or, if `--json` is among its arguments, with an error object on standard output like every other failure.
+Standard output never carries anything but the result, so it can be piped; the texts on standard error are for people and may change. Each of them is one line: a control character in a path that a summary, a warning or a failure names is shown escaped, as in the tree (`Cannot read new\nline.txt`), so that a file name cannot write lines of its own or speak to the terminal. The JSON (`--json`, the events of `--progress`) carries the texts as they are. A command line that cannot be parsed is answered with the usage on standard error, or, if `--json` is among its arguments, with an error object on standard output like every other failure.
 
 Standard error has one audience at a time: a person (lines that begin with `cfc:`; `-q` leaves out all of them but a failure and the notice of an interrupt), a tool that follows the run (`--progress`: events only), or nobody (`--json` without `--progress`).
 
