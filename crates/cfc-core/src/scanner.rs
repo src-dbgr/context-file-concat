@@ -337,6 +337,9 @@ pub struct DirectoryScanner {
     /// Where a scan that keeps to its project may read the ignore files of the
     /// directories above the project.
     parent_ignore_files_within: Option<Boundary>,
+    /// A global gitignore in the place of the one of the user; none outside of
+    /// tests, which must not depend on the machine they run on.
+    global_gitignore: Option<ignore::gitignore::Gitignore>,
     /// Files larger than this many bytes are not listed.
     max_file_size: u64,
     /// The minimum time between two progress reports.
@@ -921,6 +924,7 @@ impl DirectoryScanner {
             respect_ignore_files: true,
             keep_to_project: false,
             parent_ignore_files_within: None,
+            global_gitignore: None,
             max_file_size: DEFAULT_MAX_FILE_SIZE,
             progress_throttle: PROGRESS_UPDATE_THROTTLE,
             batch_limits: BATCH_LIMITS,
@@ -1013,6 +1017,15 @@ impl DirectoryScanner {
     /// decide; those above the edge do not, whatever git would make of them.
     pub fn with_parent_ignore_files_within(mut self, readable: Boundary) -> Self {
         self.parent_ignore_files_within = Some(readable);
+        self
+    }
+
+    /// A scanner that takes `global` for the global gitignore of the user, whose
+    /// file it does not look at: what a test lists is then the same on every
+    /// machine.
+    #[cfg(test)]
+    pub(crate) fn with_global_gitignore(mut self, global: ignore::gitignore::Gitignore) -> Self {
+        self.global_gitignore = Some(global);
         self
     }
 
@@ -1123,14 +1136,18 @@ impl DirectoryScanner {
         let project = self
             .keep_to_project
             .then(|| Project::at(request.project_root()));
-        // The walk reads the ignore files of the project itself, wherever they are
-        // and whatever they are; those above the project are read here. A scan
+        // The walk reads the `.ignore` and `.gitignore` files of the project
+        // itself, wherever they are and whatever they are; those above the
+        // project and the exclude files of the repositories are read here. A scan
         // that keeps to its project reads all of them here, the ones it may read.
         // Either way they are applied in the filter below ([`IgnoreFiles`]).
         let read_by_the_walk = self.respect_ignore_files && project.is_none();
         let ignore_files = match (&project, self.respect_ignore_files) {
             (_, false) => None,
-            (None, true) => IgnoreFiles::above_the_walk(request.project_root()),
+            (None, true) => Some(IgnoreFiles::beside_the_walk(
+                request.project_root(),
+                self.global_gitignore.clone(),
+            )),
             (Some(project), true) => Some(IgnoreFiles::of_project(
                 request.project_root(),
                 project.clone(),
@@ -1149,12 +1166,19 @@ impl DirectoryScanner {
             // at the repository ([`IgnoreFiles`]).
             .parents(false)
             .ignore(read_by_the_walk)
-            // The global gitignore decides last. Where there are rules above the
-            // project, they are asked before it, so the one who has them reads
-            // it ([`IgnoreFiles::above_the_walk`]): once, either way.
-            .git_global(read_by_the_walk && ignore_files.is_none())
+            // The global gitignore decides last. Where a file that is read here
+            // can take back what it hides, it is read here as well
+            // ([`IgnoreFiles::reads_global`]): once, either way.
+            .git_global(
+                read_by_the_walk
+                    && !ignore_files
+                        .as_ref()
+                        .is_some_and(|files| files.reads_global()),
+            )
             .git_ignore(read_by_the_walk)
-            .git_exclude(read_by_the_walk)
+            // Where a repository keeps its exclude file is known in one place,
+            // and not to the walk ([`IgnoreFiles::enter`]).
+            .git_exclude(false)
             .require_git(false) // CRITICAL: Don't require a .git repo to exist.
             .follow_links(false);
 
@@ -1175,6 +1199,7 @@ impl DirectoryScanner {
         // The walker keeps its filter for as long as it lives, so the filter gets a
         // request of its own.
         let route = request.clone();
+        let max_depth = request.max_depth_from_project_root();
         walker_builder.filter_entry(move |entry| {
             // Stay on the route to the start directory. Entries beside it are not
             // part of this scan, so they must not activate a pattern either.
@@ -1195,7 +1220,16 @@ impl DirectoryScanner {
             }
             // Last, so that a pattern that names such an entry is reported as
             // active, as it was before the scan knew the names itself.
-            !vcs::is_metadata(entry.file_name())
+            if vcs::is_metadata(entry.file_name()) {
+                return false;
+            }
+            // A directory the walk goes on into may be where a repository begins.
+            if is_dir && max_depth.is_none_or(|max| entry.depth() < max) {
+                if let Some(files) = &ignore_files {
+                    files.enter(entry.path());
+                }
+            }
+            true
         });
 
         let walker = walker_builder.build();

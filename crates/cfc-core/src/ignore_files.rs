@@ -1,7 +1,7 @@
 //! The ignore files a scan reads itself, beside its walk: [`IgnoreFiles`].
 //!
-//! The walk of a scan (the `ignore` crate) reads the ignore files of the
-//! directories it visits. That leaves two things for the scan to read:
+//! The walk of a scan (the `ignore` crate) reads the `.ignore` and `.gitignore`
+//! files of the directories it visits. That leaves this for the scan to read:
 //!
 //! - **The ignore files above the project.** Git applies the `.gitignore` files of
 //!   every directory from the root of the repository down, so a project that is a
@@ -9,22 +9,47 @@
 //!   `.gitignore` of the repository hides `backend/.env` also for a scan of
 //!   `backend`. The walk does not read them (it would not stop at the repository,
 //!   see [`Above`]).
+//! - **The exclude files** (`info/exclude`) of the repositories that begin at the
+//!   project or inside it. Where a repository keeps that file is for one place to
+//!   know ([`vcs::exclude_file`]): the walk finds it only in a `.git` directory,
+//!   not for a linked worktree or a submodule, whose `.git` is a file. So the
+//!   walk is told to read none, and a scan of a repository and a scan of a
+//!   directory of it go by the same file.
+//! - **The global gitignore of the user, where something this reads can take back
+//!   what it hides.** It is the last to decide. The walk would drop what it hides
+//!   before a file above the project or an exclude file, which decide before it,
+//!   could take it back (`!`). So where one of those has such a pattern, the
+//!   global file is read here and the walk is told not to read it; everywhere
+//!   else the walk reads it, and an entry it hides costs nothing here.
 //! - **Every ignore file, for a scan that keeps to its project**
 //!   ([`confinement`](crate::confinement)). The walk opens an ignore file by its
 //!   path, whatever it is and wherever it leads. Such a scan tells the walk to
-//!   read none, and reads the ones it may read here.
+//!   read none, and reads the ones it may read here: the `.ignore` and
+//!   `.gitignore` files, no exclude file and no global gitignore.
 //!
-//! The rules and the way they add up are those of the walk: a file decides about
-//! what lies below its directory, the file of a deeper directory before the one of
-//! a directory above it, `.ignore` before `.gitignore`, both before
-//! `.git/info/exclude`, that before the global gitignore of the user, and a
+//! The rules and the way they add up are those of the walk, and of git: a file
+//! decides about what lies below its directory, the file of a deeper directory
+//! before the one of a directory above it, `.ignore` before `.gitignore`, both
+//! before `info/exclude`, that before the global gitignore of the user, and a
 //! pattern that takes back (`!`) before what it takes back. A test holds the two
 //! against each other, and others hold a scan against git.
 //!
-//! The global gitignore is the last to decide, so a scan that has rules above its
-//! project reads it here and tells its walk not to: the walk would drop what the
-//! global file hides before a file above the project, which decides before it,
-//! could take it back.
+//! # What is read, and how often
+//!
+//! The global gitignore is read once per scan, here or by the walk. An exclude
+//! file is read once, here. A scan asks each directory it enters for a `.git`
+//! entry (one look, in place of the one the walk took for `.git/info/exclude`).
+//!
+//! The `.ignore` and `.gitignore` files of a directory of the project are another
+//! matter. The walk reads them, and what it passes on is an entry they do not
+//! hide; it does not say whether they said nothing or took the entry back. Where
+//! a file that is read here hides an entry (a file above the project, an exclude
+//! file, the global gitignore if it is read here), that has to be known: a
+//! pattern inside the project decides before those. So the files of that
+//! directory, and of the directories between it and the project root, are read
+//! **a second time**, here, once per directory and only for directories that
+//! hold such an entry. A scan nothing of this hides anything in reads no ignore
+//! file of the project twice.
 
 use crate::boundary::{Boundary, Place};
 use crate::confinement::{regular_file_within, Project};
@@ -33,6 +58,7 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::Match;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The ignore files a scan of the project at `root` reads itself.
@@ -46,10 +72,13 @@ pub(crate) struct IgnoreFiles {
     /// Who reads the ignore files inside the project.
     inside: Inside,
     above: Above,
-    /// The global gitignore of the user, if this reads it and not the walk: the
-    /// last to decide. It is asked about a path as the scan names it, as the walk
-    /// asks it.
-    global: Gitignore,
+    /// The exclude files of the repositories that begin at the project or inside
+    /// it.
+    excludes: Excludes,
+    /// The global gitignore of the user, if this reads it and not the walk
+    /// ([`IgnoreFiles::reads_global`]): the last to decide. It is asked about a
+    /// path as the scan names it, as the walk asks it.
+    global: Option<Gitignore>,
     directories: Mutex<HashMap<PathBuf, Arc<Rules>>>,
     /// How many entries each ignore file above the project has hidden so far.
     hidden_from_above: Mutex<BTreeMap<PathBuf, usize>>,
@@ -92,29 +121,82 @@ enum Inside {
 struct Rules {
     ignore: Gitignore,
     gitignore: Gitignore,
-    /// `info/exclude` of the repository that begins at the directory, if one does
-    /// (a repository inside the project) and the walk reads such files.
-    exclude: Gitignore,
     above: Option<Arc<Rules>>,
 }
 
-impl IgnoreFiles {
-    /// For a scan whose walk reads the ignore files of the project: the files
-    /// above the project, up to the root of its repository ([`Above::of_repository`]).
-    /// `None` if there is no rule above the project, so that nothing is to be
-    /// asked.
-    ///
-    /// Where there is one, the global gitignore of the user is read here, once,
-    /// and the walk must not read it ([`IgnoreFiles::global`]).
-    pub(crate) fn above_the_walk(root: &Path) -> Option<Self> {
-        Self::above_the_walk_with(root, || Gitignore::global().0)
+/// The exclude files (`info/exclude`) of the repositories that begin at a project
+/// or inside it: those that have a rule, each with the directory its repository
+/// begins at, as the scan names it. A directory comes after the ones above it
+/// (the walk is top-down), so the nearest repository of an entry is the last one
+/// that lies above it.
+#[derive(Debug, Default)]
+struct Excludes {
+    /// `true` once there is one: most scans have none, and ask nothing.
+    any: AtomicBool,
+    repositories: Mutex<Vec<(PathBuf, Gitignore)>>,
+}
+
+impl Excludes {
+    /// Notes the rules of the exclude file of the repository at `repository`, if
+    /// there are any.
+    fn add(&self, repository: &Path, rules: Gitignore) {
+        if rules.is_empty() {
+            return;
+        }
+        self.repositories
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((repository.to_path_buf(), rules));
+        self.any.store(true, Ordering::Release);
     }
 
-    /// [`above_the_walk`](Self::above_the_walk) with the global gitignore that
-    /// `global` reads; it is read only if there is a rule above the project.
-    fn above_the_walk_with(root: &Path, global: impl FnOnce() -> Gitignore) -> Option<Self> {
+    /// What the exclude files say about the entry at `path`: the file of the
+    /// nearest repository that says anything decides.
+    fn matched(&self, path: &Path, is_dir: bool) -> Match<()> {
+        if !self.any.load(Ordering::Acquire) {
+            return Match::None;
+        }
+        self.repositories
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .rev()
+            .filter(|(repository, _)| path.starts_with(repository))
+            .map(|(_, rules)| rules.matched(path, is_dir).map(|_| ()))
+            .find(|decided| !decided.is_none())
+            .unwrap_or(Match::None)
+    }
+}
+
+/// The rules of the exclude file of the repository that begins at `repository`;
+/// none if none begins there, or if it has no such file. One look at the `.git`
+/// entry of a directory that is no repository.
+fn exclude_rules(repository: &Path) -> Gitignore {
+    vcs::exclude_file(repository)
+        .filter(|file| file.is_file())
+        .map_or_else(Gitignore::empty, |file| rules_of_file(repository, &file))
+}
+
+impl IgnoreFiles {
+    /// For a scan whose walk reads the `.ignore` and `.gitignore` files of the
+    /// project: the files above the project, up to the root of its repository
+    /// ([`Above::of_repository`]), the exclude file of a repository that begins
+    /// at the project (those of repositories inside it are found on the way,
+    /// [`enter`](Self::enter)), and the global gitignore if one of these can take
+    /// back what it hides ([`reads_global`](Self::reads_global)).
+    ///
+    /// `global` is the global gitignore of a caller that has one of its own (a
+    /// test, which must not depend on the machine): it is then read here in any
+    /// case, and the file of the user is not looked at.
+    pub(crate) fn beside_the_walk(root: &Path, global: Option<Gitignore>) -> Self {
         let above = Above::of_repository(root);
-        (!above.is_empty()).then(|| Self::new(root, Inside::TheWalk, above, global()))
+        let excludes = Excludes::default();
+        let of_the_root = exclude_rules(root);
+        // Only a pattern that takes back needs the global file after it.
+        let takes_back = above.takes_back() || of_the_root.num_whitelists() > 0;
+        excludes.add(root, of_the_root);
+        let global = global.or_else(|| takes_back.then(|| Gitignore::global().0));
+        Self::new(root, Inside::TheWalk, above, excludes, global)
     }
 
     /// For a scan that keeps to `project`, the project at `root`: the ignore files
@@ -127,18 +209,51 @@ impl IgnoreFiles {
     ) -> Self {
         let above =
             readable_above.map_or_else(Above::none, |boundary| Above::within(root, boundary));
-        // Such a scan reads nothing of the user's.
-        Self::new(root, Inside::TheScan(project), above, Gitignore::empty())
+        // Such a scan reads nothing of the user's, and nothing of `.git`.
+        Self::new(
+            root,
+            Inside::TheScan(project),
+            above,
+            Excludes::default(),
+            None,
+        )
     }
 
-    fn new(root: &Path, inside: Inside, above: Above, global: Gitignore) -> Self {
+    fn new(
+        root: &Path,
+        inside: Inside,
+        above: Above,
+        excludes: Excludes,
+        global: Option<Gitignore>,
+    ) -> Self {
         Self {
             root: root.to_path_buf(),
             inside,
             above,
+            excludes,
             global,
             directories: Mutex::new(HashMap::new()),
             hidden_from_above: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// `true` if the global gitignore of the user is read here, so that the walk
+    /// must not read it: something that decides before it and is read here (a
+    /// file above the project, the exclude file of its repository) has a pattern
+    /// that takes back, or the scan was given a global gitignore of its own.
+    /// Otherwise the walk reads it, as the last of its own chain.
+    pub(crate) fn reads_global(&self) -> bool {
+        self.global.is_some()
+    }
+
+    /// The scan enters `directory`, a directory of the project it lists. If a
+    /// repository begins there, its exclude file decides about what lies below.
+    ///
+    /// Nothing is asked for a scan that keeps to its project: it reads nothing
+    /// of `.git`.
+    pub(crate) fn enter(&self, directory: &Path) {
+        if matches!(self.inside, Inside::TheWalk) {
+            self.excludes.add(directory, exclude_rules(directory));
         }
     }
 
@@ -163,6 +278,16 @@ impl IgnoreFiles {
     /// `true` if the ignore files hide the entry at `path`, a path below the root.
     /// The walk is top-down, so the directories above the entry are not hidden.
     pub(crate) fn ignore(&self, path: &Path, is_dir: bool) -> bool {
+        let beside_the_walk = matches!(self.inside, Inside::TheWalk);
+        // Most scans beside a walk have nothing to ask: no rule above the
+        // project, no exclude file with a rule, the global gitignore with the walk.
+        if beside_the_walk
+            && self.above.is_empty()
+            && !self.excludes.any.load(Ordering::Acquire)
+            && self.global.is_none()
+        {
+            return false;
+        }
         let Some(directory) = path
             .parent()
             .filter(|parent| parent.starts_with(&self.root))
@@ -170,15 +295,21 @@ impl IgnoreFiles {
             return false;
         };
         let above = self.above.matched(&self.root, path, is_dir);
+        let by_exclude = self.excludes.matched(path, is_dir);
         // No rule of the project: none of its files is named for it.
-        let by_global = self.global.matched(path, is_dir).map(|_| None);
+        let by_global = self
+            .global
+            .as_ref()
+            .map_or(Match::None, |global| global.matched(path, is_dir))
+            .map(|_| None);
         // What the walk has passed on is hidden only by a file it has not read.
-        if matches!(self.inside, Inside::TheWalk) && !above.hides() && !by_global.is_ignore() {
+        // Only then is it asked what the files it has read said (they are read
+        // again for that): one of them may take the entry back.
+        if beside_the_walk && !above.hides() && !by_exclude.is_ignore() && !by_global.is_ignore() {
             return false;
         }
         let rules = self.rules_of(directory);
-        let (mut by_ignore, mut by_gitignore, mut by_exclude) =
-            (Match::None, Match::None, Match::None);
+        let (mut by_ignore, mut by_gitignore) = (Match::None, Match::None);
         let mut level = Some(&rules);
         while let Some(rules) = level {
             if by_ignore.is_none() {
@@ -187,14 +318,11 @@ impl IgnoreFiles {
             if by_gitignore.is_none() {
                 by_gitignore = rules.gitignore.matched(path, is_dir).map(|_| ());
             }
-            if by_exclude.is_none() {
-                by_exclude = rules.exclude.matched(path, is_dir).map(|_| ());
-            }
             level = rules.above.as_ref();
         }
         // The first that says anything decides, in the order git and the walk
-        // have: the ignore files of the directories, the exclude file of the
-        // repository, the global gitignore. If that is a file above the project
+        // have: the ignore files of the directories, the exclude files of the
+        // repositories, the global gitignore. If that is a file above the project
         // and it hides the entry, the file is noted: its rule is one nobody sees
         // who looks at the project.
         let inside = |decided: Match<()>| decided.map(|()| None);
@@ -245,27 +373,10 @@ impl IgnoreFiles {
         let rules = Arc::new(Rules {
             ignore: self.read(directory, ".ignore"),
             gitignore: self.read(directory, ".gitignore"),
-            exclude: self.read_exclude(directory),
             above,
         });
         directories.insert(directory.to_path_buf(), Arc::clone(&rules));
         rules
-    }
-
-    /// The rules of the exclude file of the repository that begins at `directory`,
-    /// a directory of the project; none if none begins there, or if the scan
-    /// keeps to its project (it reads no such file).
-    ///
-    /// The walk has applied them to what it passed on. They are read here to
-    /// tell whether one of them takes back what the global gitignore hides, which
-    /// decides after them.
-    fn read_exclude(&self, directory: &Path) -> Gitignore {
-        if !matches!(self.inside, Inside::TheWalk) {
-            return Gitignore::empty();
-        }
-        vcs::exclude_file(directory)
-            .filter(|file| file.is_file())
-            .map_or_else(Gitignore::empty, |file| rules_of_file(directory, &file))
     }
 
     /// The rules of the ignore file `name` of `directory`, a directory of the
@@ -273,7 +384,9 @@ impl IgnoreFiles {
     fn read(&self, directory: &Path, name: &str) -> Gitignore {
         let path = directory.join(name);
         let file = match &self.inside {
-            Inside::TheWalk => path.exists().then_some(path),
+            // As the walk reads it: by its path. A file that is not there has no
+            // rules, which reading it tells as well as asking first.
+            Inside::TheWalk => Some(path),
             Inside::TheScan(project) => regular_file_within(project.boundary(), &path),
         };
         file.map_or_else(Gitignore::empty, |file| rules_of_file(directory, &file))
@@ -314,18 +427,30 @@ fn rules_of_file(directory: &Path, file: &Path) -> Gitignore {
 /// `info/exclude` of the common directory of a linked worktree and of the
 /// directory of a submodule.
 ///
-/// Known differences from git, all of them in what is rare:
+/// # Known differences from git
+///
+/// All of them in what is rare:
 ///
 /// - What the environment and the configuration of git say about ignore files is
 ///   not asked beyond the global gitignore (`core.excludesFile` of the user, or
 ///   its default place): no `GIT_DIR`, no `GIT_COMMON_DIR`, no
 ///   `core.excludesFile` of the configuration of the repository.
-/// - A scan that keeps to its project reads neither the exclude file nor the
+/// - A pattern of the global gitignore that is anchored (`/build`) does not
+///   apply. Git reads it from the root of the repository; the walk asks the
+///   global file about the path as the scan names it, from no directory, and
+///   where the file is read here it is asked the same way, so that a scan does
+///   not depend on who reads it. Patterns that are not anchored (`*.log`,
+///   `.DS_Store`, `build/`), which is what such a file holds, apply as for git.
+/// - The exclude file of a repository *inside* the project that takes back (`!`)
+///   what the global gitignore hides does not take it back, unless the global
+///   file is read here ([`IgnoreFiles::reads_global`]): such a repository is
+///   found on the way, when the walk has been told who reads the global file.
+///   The exclude file of the repository the project lies in, or begins at, does.
+/// - For git a repository inside a repository (a submodule) is a world of its
+///   own. A scan goes on into it with the rules of the directories above it, as
+///   its walk does.
+/// - A scan that keeps to its project reads neither an exclude file nor the
 ///   global gitignore ([`Above::within`]), on purpose.
-/// - Inside the project the walk decides, with the rules of the `ignore` crate:
-///   a project that is itself the root of a submodule does not get the
-///   `info/exclude` of that submodule (the crate reads the file of a linked
-///   worktree, and that of a `.git` directory).
 #[derive(Debug)]
 struct Above {
     /// The project as the file system resolves it: the rules above it are asked
@@ -470,7 +595,8 @@ impl Above {
     ///
     /// The files are read as the walk reads those of the project: by their paths.
     /// The global gitignore of the user is no rule of a repository: whoever has
-    /// these rules reads it beside them ([`IgnoreFiles::above_the_walk`]).
+    /// these rules reads it beside them, where one of them can take back what it
+    /// hides ([`IgnoreFiles::beside_the_walk`]).
     fn of_repository(root: &Path) -> Self {
         let Ok(resolved_root) = root.canonicalize() else {
             return Self::none();
@@ -594,6 +720,16 @@ impl Above {
         }
     }
 
+    /// `true` if one of the files above the project has a pattern that takes back
+    /// (`!`): only then can what a file that decides after them hides (the global
+    /// gitignore) be listed all the same.
+    fn takes_back(&self) -> bool {
+        self.exclude.num_whitelists() > 0
+            || self.levels.iter().any(|level| {
+                level.ignore.num_whitelists() > 0 || level.gitignore.num_whitelists() > 0
+            })
+    }
+
     /// `true` if there is no rule above the project.
     fn is_empty(&self) -> bool {
         self.levels.is_empty() && self.exclude.is_empty()
@@ -678,8 +814,19 @@ mod tests {
         names
     }
 
+    /// A scanner whose global gitignore is an empty one, not that of whoever
+    /// runs the tests.
     fn scanner() -> DirectoryScanner {
-        DirectoryScanner::new(HashSet::new())
+        DirectoryScanner::new(HashSet::new()).with_global_gitignore(Gitignore::empty())
+    }
+
+    /// A global gitignore with these patterns.
+    fn global_gitignore(patterns: &[&str]) -> Gitignore {
+        let mut builder = GitignoreBuilder::new("");
+        for pattern in patterns {
+            builder.add_line(None, pattern).unwrap();
+        }
+        builder.build().unwrap()
     }
 
     /// The files a scan of `root` lists, below `root`, with `/`, sorted.
@@ -707,9 +854,10 @@ mod tests {
     /// What `git` prints when it is run in `directory` with `arguments`; `None`
     /// where there is no git to run, which leaves a comparison with it out.
     ///
-    /// Nothing of the process that runs the tests names a repository to it, and
-    /// nothing of the machine signs a commit or asks for a name.
-    fn git(directory: &Path, arguments: &[&str]) -> Option<String> {
+    /// Nothing of the machine or of the process that runs the tests has a say:
+    /// git finds its configuration and its global gitignore in `home`, an empty
+    /// directory of the test, and no variable names a repository or a setting.
+    fn git(home: &Path, directory: &Path, arguments: &[&str]) -> Option<String> {
         let output = std::process::Command::new("git")
             .current_dir(directory)
             .args([
@@ -723,6 +871,14 @@ mod tests {
                 "core.hooksPath=",
             ])
             .args(arguments)
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("GIT_CONFIG_SYSTEM")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS")
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_COMMON_DIR")
@@ -739,8 +895,9 @@ mod tests {
 
     /// The files of `directory` that git neither tracks nor ignores, below it,
     /// sorted: what a scan of it is to list. `None` without git.
-    fn untracked_as_git_sees_them(directory: &Path) -> Option<Vec<String>> {
+    fn untracked_as_git_sees_them(home: &Path, directory: &Path) -> Option<Vec<String>> {
         let listed = git(
+            home,
             directory,
             &["ls-files", "--others", "--exclude-standard", "-z"],
         )?;
@@ -1199,15 +1356,14 @@ mod tests {
         // A repository inside the project, with an exclude file of its own.
         write(&backend, "nested/.git/HEAD", "ref: refs/heads/main\n");
         write(&backend, "nested/.git/info/exclude", "!by-nested.secret\n");
-        let global = || {
-            let mut builder = GitignoreBuilder::new("");
-            builder.add_line(None, "*.secret").unwrap();
-            builder.add_line(None, "generated/").unwrap();
-            builder.build().unwrap()
-        };
+        let global = || global_gitignore(&["*.secret", "generated/"]);
 
-        let files = IgnoreFiles::above_the_walk_with(&backend, global).unwrap();
+        let files = IgnoreFiles::beside_the_walk(&backend, Some(global()));
+        assert!(files.reads_global());
         let hidden = |below: &str, is_dir: bool| files.ignore(&backend.join(below), is_dir);
+        // As the scan does when it goes on into a directory.
+        assert!(!hidden("nested", true));
+        files.enter(&backend.join("nested"));
         for taken_back in [
             "by-repository.secret",
             "src/by-repository.secret",
@@ -1218,7 +1374,13 @@ mod tests {
         ] {
             assert!(!hidden(taken_back, false), "{taken_back}");
         }
-        for stays_hidden in ["other.secret", "src/other.secret", "nested/other.secret"] {
+        for stays_hidden in [
+            "other.secret",
+            "src/other.secret",
+            "nested/other.secret",
+            // The exclude file of a repository is no rule beside it.
+            "by-nested.secret",
+        ] {
             assert!(hidden(stays_hidden, false), "{stays_hidden}");
         }
         assert!(hidden("generated", true));
@@ -1230,19 +1392,92 @@ mod tests {
         assert_eq!(from_above[0].entries, 1);
         assert!(from_above[0].ignore_file.ends_with("repo/.gitignore"));
 
-        // Without a rule above the project nothing is read here, the global file
-        // included: the walk reads it.
+        // The same for a scan, of the directory and of the repository.
+        for file in [
+            "by-repository.secret",
+            "by-project.secret",
+            "by-exclude.secret",
+            "other.secret",
+            "nested/by-nested.secret",
+            "nested/other.secret",
+            "generated/code.rs",
+            "main.rs",
+        ] {
+            write(&backend, file, "content\n");
+        }
+        let scan = |root: &Path| {
+            listed(
+                &DirectoryScanner::new(HashSet::new()).with_global_gitignore(global()),
+                root,
+                &backend,
+            )
+        };
+        let of_the_project = scan(&backend);
+        assert_eq!(
+            of_the_project,
+            [
+                ".gitignore",
+                "by-exclude.secret",
+                "by-project.secret",
+                "by-repository.secret",
+                "main.rs",
+                "nested",
+                "nested/by-nested.secret",
+            ]
+        );
+        assert_eq!(scan(&repo), of_the_project);
+    }
+
+    /// The global gitignore is read here only where something that is read here
+    /// can take back what it hides; everywhere else the walk reads it, and an
+    /// entry it hides is never asked about here.
+    #[test]
+    fn the_global_gitignore_is_read_here_only_where_a_pattern_can_take_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let repository = |name: &str, gitignore: &str, exclude: &str| {
+            let repo = dir.path().join(name);
+            write(&repo, ".git/HEAD", "ref: refs/heads/main\n");
+            write(&repo, ".git/info/exclude", exclude);
+            write(&repo, ".gitignore", gitignore);
+            fs::create_dir_all(repo.join("backend")).unwrap();
+            repo
+        };
+        let reads_global = |root: &Path| IgnoreFiles::beside_the_walk(root, None).reads_global();
+
+        // Rules that only hide: the walk reads the global file, as for a project
+        // without any rule above it.
+        let hiding = repository("hiding", "*.log\n.env\n", "# a comment\nlocal.txt\n");
+        assert!(!reads_global(&hiding));
+        assert!(!reads_global(&hiding.join("backend")));
         let alone = dir.path().join("alone");
         fs::create_dir_all(&alone).unwrap();
-        let unread = || -> Gitignore { panic!("the walk reads the global gitignore") };
-        assert!(IgnoreFiles::above_the_walk_with(&alone, unread).is_none());
-        assert!(IgnoreFiles::above_the_walk_with(&repo, unread).is_none());
+        assert!(!reads_global(&alone));
+
+        // A pattern that takes back, in an ignore file above the project or in
+        // the exclude file of its repository: read here. For the root of the
+        // repository its `.gitignore` is the walk's, its exclude file is not.
+        let by_gitignore = repository("by-gitignore", "*.log\n!kept.log\n", "");
+        assert!(reads_global(&by_gitignore.join("backend")));
+        assert!(!reads_global(&by_gitignore));
+        let by_exclude = repository("by-exclude", "*.log\n", "!kept.log\n");
+        assert!(reads_global(&by_exclude.join("backend")));
+        assert!(reads_global(&by_exclude));
+    }
+
+    /// The files a scan that keeps to its project lists below `root`, with the
+    /// ignore files inside `readable` at its disposal.
+    fn listed_files_kept_within(readable: &Path, root: &Path) -> Vec<String> {
+        listed(&kept_within(readable), root, root)
+            .into_iter()
+            .filter(|name| root.join(name).is_file())
+            .collect()
     }
 
     /// A linked worktree and a submodule have a file where a repository has its
     /// `.git` directory, and their exclude file is where that file leads: the
     /// common directory of the repository of a worktree, the directory of a
-    /// submodule. The file is named by its own path.
+    /// submodule. It decides for a scan of the working tree, of a directory of
+    /// it and of a directory above it alike, and is named by its own path.
     #[test]
     fn the_exclude_file_of_a_worktree_and_of_a_submodule_is_read() {
         let dir = tempfile::tempdir().unwrap();
@@ -1250,17 +1485,27 @@ mod tests {
         let main = base.join("main");
         let files = ["kept.txt", "private.txt", "src/private.txt", "src/lib.rs"];
 
-        // A linked worktree, as `git worktree add` lays it out.
+        // A linked worktree, as `git worktree add` lays it out, and one that
+        // names its directory from where it lies.
         let linked = base.join("linked");
-        let its_git_dir = main.join(".git/worktrees/linked");
+        let relative = base.join("relative");
         write(&main, ".git/HEAD", "ref: refs/heads/main\n");
         write(&main, ".git/info/exclude", "private.txt\n");
-        write(&its_git_dir, "commondir", "../..\n");
-        write(&its_git_dir, "info/exclude", "kept.txt\n");
+        for name in ["linked", "relative"] {
+            let its_git_dir = main.join(".git/worktrees").join(name);
+            write(&its_git_dir, "commondir", "../..\n");
+            // Not the file of a worktree: its rules are those of the repository.
+            write(&its_git_dir, "info/exclude", "kept.txt\n");
+        }
         write(
             &linked,
             ".git",
-            &format!("gitdir: {}\n", its_git_dir.display()),
+            &format!("gitdir: {}\n", main.join(".git/worktrees/linked").display()),
+        );
+        write(
+            &relative,
+            ".git",
+            "gitdir: ../main/.git/worktrees/relative\n",
         );
         // A submodule: a directory of its own, named from where it lies.
         let module = main.join("vendor/module");
@@ -1269,14 +1514,18 @@ mod tests {
 
         for (repository, exclude) in [
             (&linked, main.join(".git/info/exclude")),
+            (&relative, main.join(".git/info/exclude")),
             (&module, main.join(".git/modules/module/info/exclude")),
         ] {
             let app = repository.join("app");
             for file in files {
                 write(&app, file, "content\n");
             }
+            // A directory of the working tree, a directory of that, and the
+            // working tree itself.
             assert_eq!(listed_files(&app), ["kept.txt", "src/lib.rs"]);
             assert_eq!(listed_files(&app.join("src")), ["lib.rs"]);
+            assert_eq!(listed_files(repository), ["app/kept.txt", "app/src/lib.rs"]);
 
             let listing = scanner()
                 .scan(
@@ -1290,31 +1539,118 @@ mod tests {
             assert_eq!(from_above[0].ignore_file, usual_form(&exclude));
             // `private.txt`, and `src/private.txt`.
             assert_eq!(from_above[0].entries, 2);
+
+            // A scan that keeps to its project reads nothing of `.git`: neither
+            // the file nor what it leads to, wherever it may read ignore files.
+            for readable in [&app, repository, &base] {
+                assert_eq!(
+                    listed_files_kept_within(readable, &app),
+                    sorted(&files),
+                    "{}",
+                    readable.display()
+                );
+            }
+        }
+
+        // A scan of the repository goes on into the submodule, and lists there
+        // what a scan of the submodule lists: by the exclude file of the
+        // submodule, for what lies in it and for nothing beside it.
+        write(&main, "private.txt", "content\n");
+        write(&main, ".git/info/exclude", "");
+        let of_the_repository = listed_files(&main);
+        assert_eq!(
+            of_the_repository,
+            [
+                "private.txt",
+                "vendor/module/app/kept.txt",
+                "vendor/module/app/src/lib.rs"
+            ]
+        );
+    }
+
+    /// A repository inside the project whose `.git` is a directory has its
+    /// exclude file as before, for a scan of it and of a directory above it.
+    #[test]
+    fn the_exclude_file_of_a_repository_inside_the_project_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let nested = project.join("tools/nested");
+        write(&nested, ".git/HEAD", "ref: refs/heads/main\n");
+        write(&nested, ".git/info/exclude", "private.txt\n!kept.log\n");
+        write(&project, ".gitignore", "*.log\n");
+        for file in ["kept.txt", "private.txt", "kept.log", "src/private.txt"] {
+            write(&nested, file, "content\n");
+        }
+        write(&project, "private.txt", "content\n");
+
+        assert_eq!(listed_files(&nested), ["kept.log", "kept.txt"]);
+        // From above, the `.gitignore` of the project decides before the exclude
+        // file of the repository inside it, as for the walk.
+        assert_eq!(
+            listed_files(&project),
+            [".gitignore", "private.txt", "tools/nested/kept.txt"]
+        );
+    }
+
+    /// A `.git` file that leads nowhere, or says nothing, names no repository
+    /// with rules: the scan lists what is there, of the working tree and of a
+    /// directory of it.
+    #[test]
+    fn a_git_file_that_leads_nowhere_hides_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, content) in [
+            ("gone", "gitdir: ../no/such/directory\n"),
+            ("gone-absolute", "gitdir: /no/such/directory\n"),
+            ("garbage", "not a git file\n"),
+            ("empty", ""),
+        ] {
+            let tree = dir.path().join(name);
+            write(&tree, ".git", content);
+            write(&tree, ".gitignore", "*.log\n");
+            for file in ["app/kept.txt", "app/private.txt", "app/trace.log"] {
+                write(&tree, file, "content\n");
+            }
+            assert_eq!(
+                listed_files(&tree),
+                [".gitignore", "app/kept.txt", "app/private.txt"],
+                "{name}"
+            );
+            // The file makes the directory the root of a repository all the
+            // same: its `.gitignore` decides for the directory below it.
+            assert_eq!(
+                listed_files(&tree.join("app")),
+                ["kept.txt", "private.txt"],
+                "{name}"
+            );
         }
     }
 
-    /// The same against git, in repositories git has made: a directory of a
-    /// linked worktree and of a repository that keeps its directory elsewhere (as
-    /// a submodule does) lists what git lists there, with the exclude file of the
-    /// repository at work. Left out where there is no git.
+    /// The same against git, in repositories git has made: a linked worktree and
+    /// a repository that keeps its directory elsewhere (as a submodule does) list
+    /// what git lists, in the working tree and in a directory of it, with the
+    /// exclude file of the repository at work. Left out where there is no git.
     #[test]
     fn a_worktree_is_listed_as_git_lists_it() {
         let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().to_path_buf();
+        let base = dir.path().join("work");
+        let home = dir.path().join("home");
         let main = base.join("main");
         fs::create_dir_all(&main).unwrap();
-        if git(&main, &["init", "--quiet"]).is_none() {
+        fs::create_dir_all(&home).unwrap();
+        if git(&home, &main, &["init", "--quiet"]).is_none() {
             eprintln!("no git: the comparison with it is left out");
             return;
         }
         git(
+            &home,
             &main,
             &["commit", "--quiet", "--allow-empty", "--message", "first"],
         )
         .unwrap();
-        git(&main, &["worktree", "add", "--quiet", "../linked"]).unwrap();
+        git(&home, &main, &["worktree", "add", "--quiet", "../linked"]).unwrap();
         fs::create_dir_all(base.join("elsewhere")).unwrap();
         git(
+            &home,
             &base,
             &[
                 "init",
@@ -1326,12 +1662,9 @@ mod tests {
         )
         .unwrap();
         // The rules of the repository of the worktree are those of `main`.
-        write(&main, ".git/info/exclude", "private.txt\n/app/local/\n");
-        write(
-            &base,
-            "elsewhere/module.git/info/exclude",
-            "private.txt\n/app/local/\n",
-        );
+        let exclude = "private.txt\n/app/local/\n!taken-back.log\n";
+        write(&main, ".git/info/exclude", exclude);
+        write(&base, "elsewhere/module.git/info/exclude", exclude);
 
         for repository in [base.join("linked"), base.join("module")] {
             assert!(repository.join(".git").is_file());
@@ -1341,6 +1674,7 @@ mod tests {
                 "kept.txt",
                 "kept.log",
                 "trace.log",
+                "taken-back.log",
                 "private.txt",
                 "local/settings.json",
                 "src/lib.rs",
@@ -1354,11 +1688,15 @@ mod tests {
                 of_the_scan,
                 ["kept.log", "kept.txt", "src/lib.rs", "src/local/kept.txt"]
             );
-            assert_eq!(Some(of_the_scan), untracked_as_git_sees_them(&app));
-            assert_eq!(
-                Some(listed_files(&app.join("src"))),
-                untracked_as_git_sees_them(&app.join("src"))
-            );
+            assert_eq!(Some(of_the_scan), untracked_as_git_sees_them(&home, &app));
+            for directory in [app.join("src"), repository.clone()] {
+                assert_eq!(
+                    Some(listed_files(&directory)),
+                    untracked_as_git_sees_them(&home, &directory),
+                    "{}",
+                    directory.display()
+                );
+            }
         }
     }
 
