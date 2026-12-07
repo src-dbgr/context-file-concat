@@ -1,6 +1,18 @@
 use super::*;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+/// A scan is registered by the command that asks for it, not by its task, so the
+/// cancel that follows a rescan finds that scan and cancels it before it has
+/// listed anything.
+///
+/// "Before it has listed anything" is what the single-threaded runtime is for.
+/// Both commands are queued before the lane runs, and the lane runs them back to
+/// back, so the task of the scan gets its first turn after the cancel. With worker
+/// threads the lane starts the rescan as soon as it is queued, and the scan runs
+/// beside the thread of the test: when that thread is kept from sending the cancel
+/// for a moment (a machine under load is enough), the first level is listed by
+/// then, or the scan is through. The cancel still does what it is for; what it
+/// leaves in that case is the subject of the test below.
+#[tokio::test(flavor = "current_thread")]
 async fn a_cancel_sent_right_after_a_rescan_cancels_that_rescan() {
     for round in 0..20 {
         let project = project_on_disk("a.txt");
@@ -15,6 +27,57 @@ async fn a_cancel_sent_right_after_a_rescan_cancels_that_rescan() {
         assert_eq!(state.status, StatusNotice::ScanCancelled, "round {round}");
         assert!(!state.is_fully_scanned, "round {round}");
         assert!(state.full_file_list().is_empty(), "round {round}");
+    }
+}
+
+/// However a rescan and the cancel behind it are timed: no scan is running
+/// afterwards, and the list is as far as the scan got. It is empty if the cancel
+/// came before the scan had listed anything, it is the first level or more if the
+/// cancel came later, and it is complete (and says so) only if the scan was
+/// through before the cancel came.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_cancel_after_a_rescan_leaves_the_list_as_far_as_the_scan_got() {
+    for round in 0..30 {
+        let project = project_on_disk("a.txt");
+        let harness = Harness::with_project(project.path()).await;
+
+        harness.send("rescanDirectory", serde_json::Value::Null);
+        match round % 3 {
+            0 => {}
+            // Time for the scan to get somewhere.
+            1 => tokio::task::yield_now().await,
+            // The scan has listed the first level, at least.
+            _ => {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while harness.state.lock().full_file_list().is_empty() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the scan listed nothing");
+            }
+        }
+        harness.send("cancelScan", serde_json::Value::Null);
+        harness.quiescence().await;
+
+        let state = harness.state.lock();
+        let listed = listed_names(&state);
+        assert!(!state.is_scanning(), "round {round}");
+        if state.is_fully_scanned {
+            // The scan had its list together; there was nothing left to keep from it.
+            assert_eq!(listed, ["a.txt", "main.rs", "src"], "round {round}");
+        } else {
+            assert_eq!(state.status, StatusNotice::ScanCancelled, "round {round}");
+            assert!(
+                listed.is_empty()
+                    || listed == ["a.txt", "src"]
+                    || listed == ["a.txt", "main.rs", "src"],
+                "round {round}: {listed:?}"
+            );
+        }
+        if round % 3 == 2 {
+            assert!(!listed.is_empty(), "round {round}");
+        }
     }
 }
 
