@@ -82,6 +82,9 @@ jobs:
   rust:
     name: Rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    # The whole workflow takes 10 to 20 minutes. A test that hangs ends here, not at the six hours
+    # a job is given by default.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -184,6 +187,7 @@ jobs:
   msrv:
     name: MSRV (Rust 1.88)
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/linux-deps
@@ -201,6 +205,7 @@ jobs:
     name: Release build (Linux, embeds the UI bundle)
     needs: ui
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/linux-deps

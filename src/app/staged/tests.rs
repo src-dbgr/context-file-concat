@@ -1482,8 +1482,20 @@ fn play(seed: u64) {
 /// sensitivity, changes behind the back of the filters), and whatever happens
 /// while an event that met such a change is prepared a second time: the state
 /// ends as it ends when the event happens under one lock after all of that.
+///
+/// The plays run on a thread pool of their own. The application filters and searches
+/// on rayon's global pool, and so do the tests that run beside this one. A worker of
+/// a pool takes what comes from outside only when nothing of the work it is on is
+/// left, so with the plays on the global pool every such test stood still until the
+/// last play was through: a test that takes no time at all was then reported as
+/// running for over a minute on a machine under load, which is longer than a test
+/// that waits for the application on the wall clock can wait.
 #[test]
 fn events_in_steps_end_like_events_under_one_lock() {
     use rayon::prelude::*;
-    (0..20_000u64).into_par_iter().for_each(play);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .thread_name(|index| format!("plays-{index}"))
+        .build()
+        .expect("a thread pool for the plays");
+    pool.install(|| (0..20_000u64).into_par_iter().for_each(play));
 }

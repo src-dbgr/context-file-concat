@@ -467,15 +467,20 @@ impl std::fmt::Display for Cost {
 /// costs a pass over the tree.
 ///
 /// 500,000 files in 25,050 directories, all expanded: 525,050 rows. Prints the numbers
-/// (`cargo test --release snapshot_of_a_huge -- --nocapture`). The time budgets are
-/// generous on purpose: they hold in a debug build on a loaded machine, where the work
-/// of the previous design (every row built and serialized, more than 100 MB of JSON)
-/// took seconds; in a release build the three updates take well under a millisecond.
+/// (`cargo test --release snapshot_of_a_huge -- --nocapture`); in a release build the
+/// three updates take well under a millisecond, where the work of the previous design
+/// (every row built and serialized, more than 100 MB of JSON) took seconds.
+///
+/// The times are printed, not asserted. What a click or a scroll may cost is asserted
+/// as what it is: the rows are not built again, the selection is not counted again,
+/// and the snapshot has the size of the window. A budget in milliseconds says the
+/// same only on a machine that has a core to spare: this test once measured 127 ms
+/// for a click that takes a quarter of a millisecond, because its thread was not
+/// running in between (six copies of the suite on two cores).
 #[test]
 fn snapshot_of_a_huge_expanded_project_is_bounded_by_the_window() {
     const WINDOW: usize = 200;
     const MAX_BYTES: usize = 100_000;
-    const BUDGET: Duration = Duration::from_millis(100);
 
     let mut state = expanded_project(50, 500, 20);
     state.tree_view.set_viewport(Viewport::new(0, WINDOW));
@@ -531,6 +536,7 @@ fn snapshot_of_a_huge_expanded_project_is_bounded_by_the_window() {
     let click_with_all_selected = cost_of_snapshot(&state);
     println!("  click, all 500k selected: {click_with_all_selected}");
     assert_eq!(state.selection_count_count(), counted, "not recounted");
+    assert_eq!(rows_build_count(&state), built, "rows not rebuilt");
 
     // Collapsing one directory rebuilds the row list: the one update of these that
     // is proportional to the number of rows.
@@ -552,17 +558,58 @@ fn snapshot_of_a_huge_expanded_project_is_bounded_by_the_window() {
             cost.bytes
         );
     }
-    for (what, cost) in [
-        ("click", &click),
-        ("scroll", &scroll),
-        ("click with everything selected", &click_with_all_selected),
-    ] {
+}
+
+/// The times the test above prints, held against a budget: for a look at whether a
+/// click or a scroll in a huge project has become slower, which the counters of that
+/// test cannot tell (they say that no pass over the tree is made, not how long what
+/// is left takes).
+///
+/// On request, because a time on the wall clock is not something the suite can
+/// assert on a machine that is busy:
+///
+///     cargo test --release -p context-file-concat --lib \
+///         updates_of_a_huge_project_stay_within_their_time_budget -- --ignored --nocapture
+///
+/// In a release build each of the updates takes well under a millisecond. The budget
+/// is fifty times that, and each update gets five attempts of which the fastest
+/// counts, so a thread that is kept from running for a moment does not fail it.
+#[test]
+#[ignore = "a time budget, run on request"]
+fn updates_of_a_huge_project_stay_within_their_time_budget() {
+    const BUDGET: Duration = Duration::from_millis(50);
+    const ATTEMPTS: usize = 5;
+
+    let mut state = expanded_project(50, 500, 20);
+    state.tree_view.set_viewport(Viewport::new(0, 200));
+    generate_ui_state(&state);
+
+    let mut fastest = |what: &str, change: &mut dyn FnMut(&mut AppState, usize)| {
+        let took = (0..ATTEMPTS)
+            .map(|attempt| {
+                change(&mut state, attempt);
+                let cost = cost_of_snapshot(&state);
+                cost.build + cost.serialize
+            })
+            .min()
+            .expect("at least one attempt");
+        println!("  {what}: {took:?}");
         assert!(
-            cost.build + cost.serialize < BUDGET,
-            "{what} took {:?}",
-            cost.build + cost.serialize
+            took < BUDGET,
+            "{what} took {took:?}, the budget is {BUDGET:?}"
         );
-    }
+    };
+
+    fastest("click on a checkbox", &mut |state, attempt| {
+        state.selected_files.insert(PathBuf::from(format!(
+            "/root/package_000/module_000/source_file_{attempt:02}.rs"
+        )));
+    });
+    fastest("scroll (setViewport)", &mut |state, attempt| {
+        state
+            .tree_view
+            .set_viewport(Viewport::new(400_000 - attempt * 50_000, 200));
+    });
 }
 
 /// The size of a snapshot follows the window, not the project: the same window on a

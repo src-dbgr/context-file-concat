@@ -629,7 +629,7 @@ async fn scan_phases<P: EventProxy, S: Scanner, F: FileSearcher + 'static>(
                 publisher.add(batch);
             }
             if apply_deep_scan_result(state, token, publisher.take_pending(), patterns) {
-                repeat_content_search_to_the_end(proxy, state, searcher).await;
+                repeat_content_search_to_the_end(proxy, state, searcher, token).await;
                 complete_scan(state, proxy, token);
             }
         }
@@ -850,14 +850,26 @@ fn scan_progress_reporter<P: EventProxy>(
 /// scan is cancelled while waiting here, the search still runs to its end and its
 /// matches are applied. Awaited inline, it would be dropped half-way and leave the
 /// matches of the previous, smaller file list in place.
+///
+/// Such a cancellation ends the scan as complete, because its list is, and notes the
+/// number of items that are visible at that moment; the search brings that number up
+/// to date when it ends (see [`AppState::cancel_current_scan`]). The task of the
+/// search tells the state when it is through, on behalf of the scan identified by
+/// `token`: with worker threads a cancellation can come between that moment and the
+/// scan being reported as complete, and then there is no search left to wait for.
+///
+/// [`AppState::cancel_current_scan`]: super::state::AppState::cancel_current_scan
 async fn repeat_content_search_to_the_end<P: EventProxy, F: FileSearcher + 'static>(
     proxy: &P,
     state: &SharedState,
     searcher: F,
+    token: &ScanToken,
 ) {
-    let (proxy, state) = (proxy.clone(), state.clone());
-    let search =
-        tokio::spawn(async move { refresh_content_search(&proxy, &state, searcher).await });
+    let (proxy, state, token) = (proxy.clone(), state.clone(), token.clone());
+    let search = tokio::spawn(async move {
+        refresh_content_search(&proxy, &state, searcher).await;
+        state.lock().repeated_search_has_ended(&token);
+    });
     if let Err(e) = search.await {
         tracing::error!("The content search after the scan failed: {e}");
     }
@@ -1525,6 +1537,7 @@ async fn run_content_search<P: EventProxy, S: FileSearcher>(
         if is_blank(&state_guard.content_search_query) {
             state_guard.clear_content_search();
             filtering::apply_filter_texts(&mut state_guard);
+            state_guard.recount_after_content_search();
             send_snapshot(&proxy, &state_guard);
             return;
         }
@@ -1561,6 +1574,7 @@ async fn run_content_search<P: EventProxy, S: FileSearcher>(
                     "The content search failed: {reason}"
                 )));
                 filtering::apply_filters(state_guard);
+                state_guard.recount_after_content_search();
                 send_snapshot(&proxy, state_guard);
             }
             return;
@@ -1574,6 +1588,7 @@ async fn run_content_search<P: EventProxy, S: FileSearcher>(
         |s, prepared| staged::commit_content_matches(s, &token, prepared),
         |s| {
             auto_expand_for_matches(s);
+            s.recount_after_content_search();
             send_snapshot(&proxy, s);
         },
     );

@@ -7,7 +7,9 @@ use crate::app::correlation::{CommandId, CommandSeq, SessionId};
 use crate::app::events::{OutputSizeNotice, SaveResult};
 use crate::app::snapshot::{send_snapshot, Snapshot};
 use crate::app::state::{AppState, GeneratedDocument, StatusNotice};
-use crate::app::test_support::{lenient_event_channel, EventStream, TestEventProxy};
+use crate::app::test_support::{
+    lenient_event_channel, within, EventStream, TestEventProxy, EVENT_TIMEOUT,
+};
 use crate::config::AppConfig;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -98,7 +100,7 @@ impl Harness {
     /// counting them would make the next harness consider itself at rest too early.
     async fn new() -> Self {
         let metrics = tokio::runtime::Handle::current().metrics();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        within(EVENT_TIMEOUT, async {
             while metrics.num_alive_tasks() > 0 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
@@ -184,6 +186,9 @@ impl Harness {
     ///
     /// The reference is the number of tasks that were alive when the harness was
     /// created, i.e. the lanes of its dispatcher (see [`Self::new`]).
+    ///
+    /// How long that may take is a window of [`within`]: on the single-threaded
+    /// runtime it does not pass while the application is at work.
     async fn quiescence(&self) {
         // The marker suspends once, so it passes through the ordered lane and the
         // continuation lane behind everything that was sent before it.
@@ -193,7 +198,7 @@ impl Harness {
             let _ = done.send(());
         });
         let metrics = tokio::runtime::Handle::current().metrics();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        within(EVENT_TIMEOUT, async {
             marker_ran.await.expect("the marker command was dropped");
             while metrics.num_alive_tasks() > self.idle_tasks {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -253,7 +258,7 @@ impl Harness {
     async fn events(&mut self, count: usize) -> Vec<UserEvent> {
         let mut events = Vec::with_capacity(count);
         while events.len() < count {
-            let event = tokio::time::timeout(Duration::from_secs(5), self.events.recv())
+            let event = within(Duration::from_secs(5), self.events.recv())
                 .await
                 .expect("timed out waiting for an event")
                 .expect("event channel closed");

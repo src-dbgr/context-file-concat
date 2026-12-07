@@ -184,7 +184,7 @@ async fn batches_of_a_superseded_scan_are_not_published() {
     feed.send(vec![file_item(&harness.root_path.join("stale.txt"), 1)])
         .unwrap();
     // The feed stays open: the task has to end because of the stale batch.
-    tokio::time::timeout(EVENT_TIMEOUT, old_task)
+    within(EVENT_TIMEOUT, old_task)
         .await
         .expect("The superseded task ends when it tries to publish")
         .unwrap();
