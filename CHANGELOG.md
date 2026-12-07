@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Security
+
+- `serde_json` 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650). Both advisories need the `raw_value` feature of `serde_json`, which no build of the application, of `cfc` or of `cfc-mcp` enables, so no release was affected.
+
 ## [0.7.0] - 2026-12-06
 
 ### Highlights
