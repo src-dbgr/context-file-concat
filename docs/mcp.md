@@ -147,10 +147,12 @@ The arguments are the options of `cfc` under the names a JSON object gives them;
 
 An agent knows what its context has room for, in tokens. `token_budget` makes that the measure of a call: the document holds as many of the selected files as fit into that many tokens, with everything else it would have had, and never more. It is the `--token-budget` of `cfc`, with the same rules and the same result ([docs/cli.md](./cli.md#a-budget-of-tokens)); in short:
 
-- The selected files are offered a place in a fixed order, and each is taken if the document with it still fits (one that does not fit is passed over, and the next is tried): files named in `files` first; lock files, minified and generated files, snapshots, data and logs last; then files nearer to the root before deeper ones, smaller before larger ones, and by path.
+- The selected files are offered a place in a fixed order, and each is taken if the document with it still fits (one that does not fit is passed over, and the next is tried): files named in `files` first; then the README and the manifests of the project (`package.json`, `Cargo.toml`, `pyproject.toml` and the like, on the level nearest to the root that has one); lock files, minified and generated files, snapshots, data and logs last; in between, files nearer to the root before deeper ones, smaller before larger ones, and by path.
 - A file that did not fit is listed with `in_document: false` and `skipped.reason: "over_budget"`. The result has `token_budget` and `tokens` (the tokens of the document, counted, not estimated), for `concat` and for `plan`.
 - The tree is that of the files in the document unless `tree_scope` says `project`. With `changed`, the list of the changes and the diff are whole and take their part first; the changed files that fit follow.
 - `plan` with a budget reads the files, as it must to know which fit: it answers exactly what `concat` would, without the document.
+- **Memory.** A call with a budget holds what it has read of the files it takes until the document is built, so about as much text as the budget allows (roughly 4 bytes per token: 4 MB for a million tokens), in `plan` as in `concat`. That is the price of reading every file once and of a count that is exact: a file that was read again later could have changed, and the document would no longer be the one that was counted. A call without a budget holds what it always held.
+- While the files are fitted, a client that asked for progress is told so (`Fitting into the token budget: 120 of 900 files, 34 fit`), between the scan and the files of the document.
 - If not even the document without a file fits, the call fails with `token_budget_too_small`; `error.tokens_needed` says what that part takes, and the hint what makes it smaller.
 
 The budget is about the document. The output limit of the server ([Limits](#limits)) is about the answer, in bytes, and still holds: the list of the files of a large project counts against it whatever the budget.
@@ -277,7 +279,7 @@ The default is generous: 4 MiB of text are about a million tokens. Clients have 
 
 Both are the cancellation of the core (`CancellationToken`), reached through its async facade: a call awaits `Concat::run_async` or `plan_async`, and a call whose future is dropped cancels its blocking work as well.
 
-**Progress.** A request that carries a `progressToken` (in `_meta`) is sent `notifications/progress` while its run goes on: at most four per second, and none after its answer. `progress` counts the entries the scan has visited, then the files of the document on top of them; `total` is known once the document is being built; `message` says which it is (`Scanning: 1200 entries`, `File 14 of 80: project/src/main.rs`). A run that is over before the first report would be due may report once or not at all.
+**Progress.** A request that carries a `progressToken` (in `_meta`) is sent `notifications/progress` while its run goes on: at most four per second, and none after its answer. `progress` counts the entries the scan has visited, then the files of the document on top of them; `total` is known once the document is being built; `message` says which it is (`Scanning: 1200 entries`, `File 14 of 80: project/src/main.rs`); a call with `token_budget` reports the fitting of its files in between, counted on in the same way (`Fitting into the token budget: 120 of 900 files, 34 fit`). A run that is over before the first report would be due may report once or not at all.
 
 ## What is different from `cfc`
 
