@@ -1,8 +1,9 @@
 //! The layouts of an output document.
 //!
 //! A document is made of the same parts in every layout: an opening (with the header,
-//! if it has one), the directory tree (if it has one), one block per file, and a
-//! closing. What the parts look like is the business of a [`Renderer`], one per
+//! if it has one), the directory tree (if it has one), for a run over the changed
+//! files the list of the changes and their diff (if it has one), one block per file,
+//! and a closing. What the parts look like is the business of a [`Renderer`], one per
 //! [`Format`]; the generation (`file_handler`) decides which parts there are, in which
 //! order, and where the document ends, and knows no layout.
 //!
@@ -15,6 +16,7 @@ mod markdown;
 mod plain;
 mod xml;
 
+use crate::changes::ChangeLine;
 use crate::SkipReason;
 use std::borrow::Cow;
 use std::fmt;
@@ -57,6 +59,26 @@ use std::str::FromStr;
 /// - The tree is a fenced code block below the heading `## Directory tree`, fenced by
 ///   the same rule.
 ///
+/// # Changes
+///
+/// The document of a run over the changed files (`Concat::changed`, with the
+/// feature `git`) says what has changed, after the tree and before the files: a
+/// list with one entry per changed file that passes the filters (what became of
+/// it, by the [name of the kind](crate::ChangeKind::name), and its path; for a
+/// renamed file also the path it had), and, if the run was asked for it, the
+/// unified diff of these files as git writes it.
+///
+/// | Format     | List                                         | Diff                               |
+/// | ---------- | -------------------------------------------- | ---------------------------------- |
+/// | `Plain`    | `# CHANGES`, one line per file between `=====` lines | `# DIFF`, between `=====` lines |
+/// | `Markdown` | `## Changes` and a list, paths as code spans | `## Diff` and a fenced code block (`diff`) |
+/// | `Xml`      | `<changes>` with one `<change kind="…" path="…"/>` per file (`from` for a renamed one) | `<diff>`, content as CDATA |
+///
+/// The diff is content like that of a file and is escaped by the same rules: a
+/// fence longer than every run of backticks in it, a CDATA section that is split
+/// where the diff holds `]]>`. `Plain` escapes nothing. A file that was deleted has
+/// an entry in the list (and its part of the diff) and no block.
+///
 /// # The tree
 ///
 /// The tree is the same text in every format: the name of the project, then one
@@ -86,8 +108,10 @@ use std::str::FromStr;
 ///
 /// - The root element `<cfc_output>` has the attributes `generated` and
 ///   `total_files` if the document has a header, and none otherwise. Its children
-///   are at most one `<directory_tree>` and then one `<file>` per file, in the order
-///   of the selection; each child is followed by a line feed.
+///   are at most one `<directory_tree>`, for a run over the changed files one
+///   `<changes>` and at most one `<diff>` (see [Changes](#changes)), and then one
+///   `<file>` per file, in the order of the selection; each child is followed by a
+///   line feed.
 /// - `<file>` always has `path`. With content it has nothing else, and the content
 ///   is its text. Without content it is empty and has `skipped`, the
 ///   [name of the reason](SkipReason::name): `binary`, `too_large` (with `size`, in
@@ -221,6 +245,12 @@ pub(crate) trait Renderer: Sync {
 
     /// The directory tree.
     fn tree<'a>(&self, tree: &'a str) -> Part<'a>;
+
+    /// The list of the changes of a run over the changed files.
+    fn changes<'a>(&self, changes: &'a [ChangeLine]) -> Part<'a>;
+
+    /// The unified diff of the changed files.
+    fn diff<'a>(&self, diff: &'a str) -> Part<'a>;
 
     /// The block of one file: the path it is shown under and what is embedded for
     /// it. `body` is its text, or, if `skipped` names a reason, the marker that

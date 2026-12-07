@@ -2,12 +2,21 @@
 //! (CommonMark). The rules are spelled out at the format.
 
 use super::{missing_line_end, Overhead, Part, Renderer, Summary};
+use crate::changes::ChangeLine;
 use crate::SkipReason;
 use std::borrow::Cow;
 use std::path::Path;
 
 /// The heading of the directory tree.
 const TREE_HEADING: &str = "## Directory tree\n\n";
+/// The heading of the list of the changes.
+const CHANGES_HEADING: &str = "## Changes\n\n";
+/// What the list of the changes says if there is none.
+const NO_CHANGES: &str = "None.\n";
+/// The heading of the diff.
+const DIFF_HEADING: &str = "## Diff\n\n";
+/// What the fence of the diff says its content is.
+const DIFF_INFO: &str = "diff";
 /// The shortest fence of a code block.
 const MIN_FENCE_LEN: usize = 3;
 /// The longest extension that becomes the info string of a fence.
@@ -39,6 +48,36 @@ impl Renderer for Markdown {
             .with(format!("{TREE_HEADING}{fence}\n"))
             .with(tree)
             .with(missing_line_end(tree))
+            .with(format!("{fence}\n\n"))
+    }
+
+    /// A list item per file: what became of it, and its path as a code span.
+    fn changes<'a>(&self, changes: &'a [ChangeLine]) -> Part<'a> {
+        let mut list = String::new();
+        for change in changes {
+            list += &format!(
+                "- {}: {}",
+                change.kind.name(),
+                code_span(&change.display_path)
+            );
+            if let Some(from) = &change.renamed_from {
+                list += &format!(" (from {})", code_span(from));
+            }
+            list.push('\n');
+        }
+        if changes.is_empty() {
+            list += NO_CHANGES;
+        }
+        list.push('\n');
+        Part::new().with(CHANGES_HEADING).with(list)
+    }
+
+    fn diff<'a>(&self, diff: &'a str) -> Part<'a> {
+        let fence = fence_for(diff);
+        Part::new()
+            .with(format!("{DIFF_HEADING}{fence}{DIFF_INFO}\n"))
+            .with(diff)
+            .with(missing_line_end(diff))
             .with(format!("{fence}\n\n"))
     }
 
