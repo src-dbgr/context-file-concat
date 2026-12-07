@@ -49,12 +49,37 @@
 //! document ever be over its budget then (a bound that was none, parts that do not
 //! lie apart), the files that were taken last are taken out again until it fits:
 //! the budget holds in every case.
+//!
+//! # Which files are not read
+//!
+//! A file whose block cannot fit into what is left of the budget is not opened.
+//! That is known without reading it in two cases:
+//!
+//! - Not even the block of a file without content would fit (its frame alone).
+//! - The file is text of so many bytes that it cannot have so few tokens: a token
+//!   stands for at most as many bytes as the longest token of the vocabulary has
+//!   (`fewest_tokens_of`), and the block of a file holds no fewer bytes than the
+//!   file. The second half is why the rule is for text alone, and for text the
+//!   scan has looked at: the content of a text file is embedded as it is, or
+//!   decoded and escaped by rules that put at least a byte for every byte (a byte
+//!   of a legacy encoding becomes a character, an invalid sequence of up to three
+//!   bytes U+FFFD, a character XML cannot hold U+FFFD, `]]>` two sections). What
+//!   gets a marker instead of its content has a block that says nothing about
+//!   its size: a binary file, a file that cannot be read. The scan tells both (it
+//!   has read the bytes that decide whether a file is text, and takes a file it
+//!   cannot open as binary), so the rule applies to the files it has listed as
+//!   text, at the size the file system reports when the file is due, and to no
+//!   file that was taken on the word of the caller.
+//!
+//! Neither changes what a run takes: a file that is not read for one of them
+//! would have been read and found not to fit. As everything a run says about the
+//! files of its scan, this holds for files that do not change while it runs.
 
 use crate::changes::ChangesSection;
 use crate::file_handler::{display_path, read_ahead_limits, Body, SelectedEntries};
 use crate::format::{Format, Renderer, Summary};
 use crate::read_ahead::{read_ahead, Probed, Source};
-use crate::token_counter::TextCounter;
+use crate::token_counter::{fewest_tokens_of, TextCounter};
 use crate::tree_generator::{items_of_selection, shown_name, TreeGenerator};
 use crate::{CancellationToken, CoreError};
 use std::cell::RefCell;
@@ -181,6 +206,9 @@ pub(crate) struct Fitted {
     pub tokens: u64,
     /// The size of the document, in bytes.
     pub bytes: u64,
+    /// How many of the files that did not fit were not read.
+    #[cfg(test)]
+    pub unread: usize,
 }
 
 /// A part of a document, as far as a budget needs to know it.
@@ -252,6 +280,9 @@ struct CountedEntries<'a> {
     entries: SelectedEntries<'a>,
     /// The paths the document shows for the entries.
     display_paths: &'a [String],
+    /// Which of the entries the scan has listed as text: those whose block holds
+    /// at least the bytes of the file.
+    known_text: &'a [bool],
     renderer: &'static dyn Renderer,
     cancel: &'a CancellationToken,
     /// At most this many tokens are left for the blocks that are yet to be taken.
@@ -293,15 +324,21 @@ impl Source for CountedEntries<'_> {
     fn probe(&self, index: usize) -> Probed<Counted> {
         match self.entries.probe(index) {
             Probed::Settled(body) => Probed::Settled(self.counted(index, body)),
-            // A file there is no room for is not read. (Whoever fits the files
-            // decides by the same rule, with what is left by then: no more.)
-            Probed::Weighs(bytes) => match self.floor(index) {
-                Ok(floor) if floor > self.left.load(Ordering::SeqCst) => {
-                    Probed::Settled(Counted::Unread)
+            // A file there is no room for is not read: text of so many bytes that
+            // it has more tokens than are left, whatever it holds, or any file
+            // once not even its frame fits. (What is left only ever falls, so
+            // whoever fits the files finds no more room than there is now.)
+            Probed::Weighs(bytes) => {
+                let left = self.left.load(Ordering::SeqCst);
+                if self.known_text[index] && fewest_tokens_of(bytes) > left {
+                    return Probed::Settled(Counted::Unread);
                 }
-                Ok(_) => Probed::Weighs(bytes),
-                Err(_) => Probed::Settled(Counted::Cancelled),
-            },
+                match self.floor(index) {
+                    Ok(floor) if floor > left => Probed::Settled(Counted::Unread),
+                    Ok(_) => Probed::Weighs(bytes),
+                    Err(_) => Probed::Settled(Counted::Cancelled),
+                }
+            }
         }
     }
 
@@ -475,7 +512,9 @@ struct Taken {
 /// Fits `files`, the selection of a run in the order of its document, into a
 /// document of `layout` that holds at most `budget` tokens: the files are offered a
 /// place in `order` (indices of `files`, see [`order`]), read once, and taken if
-/// the document with them fits.
+/// the document with them fits. `known_text` says of each of `files` whether the
+/// scan has listed it as text (see the module documentation: such a file is not
+/// read where its size alone tells that it does not fit).
 ///
 /// Fails with [`CoreError::TokenBudgetTooSmall`] if the document does not fit
 /// without any file, and with [`CoreError::Cancelled`] if `cancel` is cancelled.
@@ -485,6 +524,7 @@ pub(crate) fn fit(
     layout: &Layout<'_>,
     budget: u64,
     files: &[PathBuf],
+    known_text: &[bool],
     order: &[usize],
     cancel: &CancellationToken,
 ) -> Result<Fitted, CoreError> {
@@ -523,6 +563,10 @@ pub(crate) fn fit(
         .iter()
         .map(|path| display_path(path, layout.root, layout.relative_paths))
         .collect::<Result<Vec<String>, CoreError>>()?;
+    let known_text: Vec<bool> = order
+        .iter()
+        .map(|&index| known_text.get(index).copied().unwrap_or(false))
+        .collect();
     let left = AtomicU64::new(budget - needed);
     let source = CountedEntries {
         entries: SelectedEntries {
@@ -530,6 +574,7 @@ pub(crate) fn fit(
             max_file_size: layout.max_file_size,
         },
         display_paths: &display_paths,
+        known_text: &known_text,
         renderer,
         cancel,
         left: &left,
@@ -539,6 +584,8 @@ pub(crate) fn fit(
     let mut over_budget: Vec<usize> = Vec::new();
     // The tokens of the blocks that were taken.
     let mut blocks = 0u64;
+    #[cfg(test)]
+    let mut unread = 0;
     read_ahead(&source, read_ahead_limits(), |entries| {
         for (position, &index) in order.iter().enumerate() {
             if cancel.is_cancelled() {
@@ -549,6 +596,10 @@ pub(crate) fn fit(
                 Some(Counted::NoBlock) => (None, Piece::EMPTY),
                 Some(Counted::Block(body, block)) => (Some(body), block),
                 Some(Counted::Unread) | None => {
+                    #[cfg(test)]
+                    {
+                        unread += 1;
+                    }
                     over_budget.push(index);
                     continue;
                 }
@@ -668,6 +719,8 @@ pub(crate) fn fit(
         over_budget,
         tokens,
         bytes,
+        #[cfg(test)]
+        unread,
     })
 }
 

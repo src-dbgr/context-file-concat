@@ -686,6 +686,156 @@ fn the_tokens_and_the_reason_are_part_of_the_serialized_report() {
 }
 
 // ---------------------------------------------------------------------------
+// What is not read
+// ---------------------------------------------------------------------------
+
+/// What the rule about the size of a file rests on: the block of a file that is
+/// text holds at least the bytes of the file, in every format, whatever the
+/// decoding and the escaping make of them.
+#[test]
+fn the_block_of_a_text_file_holds_at_least_its_bytes() {
+    use crate::file_handler::decode_text;
+    let contents: [&[u8]; 9] = [
+        b"plain text\nof two lines\n",
+        b"no line end",
+        b"",
+        // A legacy encoding, and UTF-8 with damaged places.
+        b"K\xf6nnen und m\xfcssen, \x80 100\n",
+        b"gr\xc3\xb6\xc3\x9fer \xe2\x82 kaputt \xf0\x9f\x98 und \xc3\n",
+        // What a format has to escape or to replace.
+        b"a ]]> b ]]]]>> c\n```\n````rust\n",
+        b"control \x01\x02\x1b\x7f characters\r\nand a form feed \x0c\n",
+        "\u{fffe} and \u{ffff}, \u{85}, \u{2028}, \u{1f600}\n".as_bytes(),
+        b"<|endoftext|><file path=\"x\">&amp;</file>\n",
+    ];
+    for content in contents {
+        let text = decode_text(Path::new("a.txt"), content.to_vec()).expect("text");
+        assert!(text.len() >= content.len(), "{content:?}");
+        let body = Body {
+            text,
+            skipped: None,
+        };
+        for &format in Format::ALL {
+            let block = block(format.renderer(), "project/a.txt", &body);
+            assert!(block.len() >= content.len(), "{format}: {content:?}");
+            assert!(
+                tokens(&block) >= fewest_tokens_of(content.len() as u64),
+                "{format}: {content:?}"
+            );
+        }
+    }
+}
+
+/// A document without a header and a tree, for the tests that fit files
+/// themselves.
+fn bare(root: &Path, format: Format) -> Layout<'_> {
+    Layout {
+        root,
+        relative_paths: true,
+        format,
+        generated_at: None,
+        tree: TreeOf::Nothing,
+        changes: None,
+        max_file_size: crate::DEFAULT_MAX_FILE_SIZE,
+    }
+}
+
+/// A file that cannot be opened shows whether somebody tried: opened, it gets a
+/// marker, which fits; not opened, it is text of a size that does not.
+#[cfg(unix)]
+#[test]
+fn a_text_file_whose_size_tells_that_it_does_not_fit_is_not_opened() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    write(&root, "large.txt", text("large", 600));
+    write(&root, "small.txt", "small\n");
+    let large = root.join("large.txt");
+    fs::set_permissions(&large, fs::Permissions::from_mode(0o000)).unwrap();
+    // (Whoever may read everything, as root in a container, reads this file too.)
+    let cannot_be_opened = fs::read(&large).is_err();
+    let files = [large.clone(), root.join("small.txt")];
+    let never = CancellationToken::new();
+    let size = fs::metadata(&large).unwrap().len();
+    let budget = 200;
+    assert!(fewest_tokens_of(size) > budget);
+
+    for &format in Format::ALL {
+        let layout = bare(&root, format);
+        // Listed as text by the scan: the size says that it does not fit.
+        let fitted = fit(&layout, budget, &files, &[true, true], &[0, 1], &never).unwrap();
+        assert_eq!((fitted.taken, fitted.over_budget), (vec![1], vec![0]));
+        assert_eq!(fitted.unread, 1, "{format}");
+        // Not known to be text: it is opened, to see what the document holds for
+        // it.
+        let fitted = fit(&layout, budget, &files, &[false, true], &[0, 1], &never).unwrap();
+        assert_eq!(fitted.unread, 0, "{format}");
+        if cannot_be_opened {
+            assert_eq!(fitted.taken, [0, 1], "{format}");
+            let marker = fitted.bodies[0].as_ref().unwrap();
+            assert!(matches!(
+                marker.skipped,
+                Some(SkipReason::Unreadable { .. })
+            ));
+        }
+    }
+    fs::set_permissions(&large, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+/// Of a project of large files and a small budget, few files are read, and the
+/// run takes what it would take if it read them all.
+#[test]
+fn large_files_are_not_read_for_a_small_budget_and_the_result_is_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    let mut files = Vec::new();
+    for number in 0..40 {
+        let name = format!("src/large_{number:02}.rs");
+        write(&root, &name, text("large", 1200 + number));
+        files.push(root.join(name));
+    }
+    for (name, lines) in [("a.rs", 1), ("b.rs", 2), ("src/c.rs", 3)] {
+        write(&root, name, text(name, lines));
+        files.push(root.join(name));
+    }
+    files.sort();
+    let sizes: Vec<Option<u64>> = files
+        .iter()
+        .map(|file| Some(fs::metadata(file).unwrap().len()))
+        .collect();
+    let order = order(&root, &files, &sizes, |_| false);
+    let never = CancellationToken::new();
+    let budget = 300;
+    for &format in Format::ALL {
+        let layout = bare(&root, format);
+        let all_text = vec![true; files.len()];
+        let fitted = fit(&layout, budget, &files, &all_text, &order, &never).unwrap();
+        assert_eq!(fitted.unread, 40, "{format}");
+        // Read one by one, the same files are taken, and the count is the same.
+        let read = fit(&layout, budget, &files, &[], &order, &never).unwrap();
+        assert_eq!(read.unread, 0, "{format}");
+        assert_eq!(fitted.taken, read.taken, "{format}");
+        assert_eq!(fitted.over_budget, read.over_budget, "{format}");
+        assert_eq!(fitted.tokens, read.tokens, "{format}");
+        assert_eq!(fitted.taken.len(), 3, "{format}");
+    }
+    // And through the facade, which knows from its scan what is text.
+    let shape = Shape {
+        format: Format::Markdown,
+        tree: Some(TreeScope::Selection),
+        header: true,
+    };
+    let small = shape
+        .of(concat(&root))
+        .only_files(["a.rs", "b.rs", "src/c.rs"])
+        .run()
+        .unwrap();
+    let output = fitted(&root, shape, tokens(&small.document) + 100);
+    assert_eq!(output.document, small.document);
+    assert_eq!(over_budget(&root, &output.report).len(), 40);
+}
+
+// ---------------------------------------------------------------------------
 // With the changed files
 // ---------------------------------------------------------------------------
 
