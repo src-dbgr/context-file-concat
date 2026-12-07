@@ -57,13 +57,38 @@ describe("ipc/handlers – validation paths with real Zod schemas", () => {
       {} as unknown as string,
       "x" as unknown as number,
       1,
+      null,
     );
     expect(warn).toHaveBeenCalledTimes(1);
     // A document without the id it is kept under could not be saved.
-    window.showGeneratedContent("text", 3, undefined as unknown as number);
-    window.showGeneratedContent("text", 3, -1);
-    window.showGeneratedContent("text", 3, 1.5);
+    window.showGeneratedContent(
+      "text",
+      3,
+      undefined as unknown as number,
+      null,
+    );
+    window.showGeneratedContent("text", 3, -1, null);
+    window.showGeneratedContent("text", 3, 1.5, null);
     expect(warn).toHaveBeenCalledTimes(4);
+    // What a budget has left out is an object of its own shape, or `null`.
+    const summary = {
+      token_budget: 100,
+      embedded_files: 1,
+      over_budget_files: 1,
+      over_budget_bytes: 10,
+      over_budget: [{ path: "p/a.txt", size: 10 }],
+    };
+    type Summary = Parameters<typeof window.showGeneratedContent>[3];
+    for (const invalid of [
+      undefined,
+      "none",
+      { ...summary, token_budget: 0 },
+      { ...summary, over_budget: [{ path: "p/a.txt" }] },
+      { ...summary, extra: true },
+    ]) {
+      window.showGeneratedContent("text", 3, 1, invalid as unknown as Summary);
+    }
+    expect(warn).toHaveBeenCalledTimes(9);
   });
 
   it("showError/showStatus: non-string are ignored with a warning", () => {

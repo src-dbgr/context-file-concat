@@ -69,6 +69,8 @@ describe("[IPC Contracts] config intents", () => {
       { option: "output_filename", value: "out.txt" },
       { option: "output_directory", value: "/out" },
       { option: "output_directory", value: null },
+      { option: "token_budget", value: 100_000 },
+      { option: "token_budget", value: null },
     ] as const;
 
     for (const payload of options) {
@@ -91,6 +93,11 @@ describe("[IPC Contracts] config intents", () => {
       { option: "case_sensitive_search", value: true, extra: 1 },
       { option: "output_filename", value: null },
       { option: "output_directory", value: 7 },
+      // A budget is a whole number of tokens, at least one, or none.
+      { option: "token_budget", value: 0 },
+      { option: "token_budget", value: -5 },
+      { option: "token_budget", value: 1.5 },
+      { option: "token_budget", value: "100k" },
       // Owned by the host: not settable through IPC.
       { option: "window_size", value: [800, 600] },
       { option: "window_position", value: [0, 0] },

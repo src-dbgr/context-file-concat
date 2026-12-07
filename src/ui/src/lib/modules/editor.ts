@@ -14,9 +14,13 @@ import {
   getState,
 } from "../stores/app.js";
 import { post } from "../services/backend.js";
-import type { SaveFilePayload } from "../ipc/schema.js";
+import type { GenerationSummary, SaveFilePayload } from "../ipc/schema.js";
 import { get } from "svelte/store";
-import { previewMode, generatedTokenCount } from "../stores/preview.js";
+import {
+  previewMode,
+  generatedTokenCount,
+  generationSummary,
+} from "../stores/preview.js";
 import { theme, type Theme } from "../stores/theme.js";
 import { translate } from "../i18n/index.js";
 import { loadMonaco, type MonacoNS } from "./monacoLoader.js";
@@ -262,6 +266,7 @@ export async function showGeneratedContent(
   content: string,
   tokenCount: number,
   documentId: number,
+  summary: GenerationSummary | null = null,
 ): Promise<void> {
   const editor = await ensureEditor();
 
@@ -283,6 +288,7 @@ export async function showGeneratedContent(
   // State for UI
   previewMode.set("generated");
   generatedTokenCount.set(tokenCount);
+  generationSummary.set(summary);
 
   layoutEditorSoon();
 }
@@ -382,6 +388,7 @@ export function clearPreview() {
 
   previewMode.set("idle");
   generatedTokenCount.set(null);
+  generationSummary.set(null);
 
   layoutEditorSoon();
 }

@@ -17,6 +17,32 @@ pub(super) fn notice_text(notice: &StatusNotice) -> String {
         }
         StatusNotice::ScanFailed { reason } => format!("Scan failed: {reason}"),
         StatusNotice::GenerationCancelled => "Generation cancelled.".to_string(),
+        StatusNotice::ChangedFiles { changed: 0, .. } => "No changed files.".to_string(),
+        StatusNotice::ChangedFiles { changed, deleted } => {
+            let files = if *changed == 1 { "file" } else { "files" };
+            if *deleted == 0 {
+                format!("{changed} changed {files}.")
+            } else {
+                format!("{changed} changed {files}, {deleted} of them deleted.")
+            }
+        }
+        StatusNotice::ChangedFilesFailed { reason } => {
+            format!("Changed files not available: {reason}")
+        }
+        StatusNotice::GeneratedWithinBudget {
+            budget,
+            embedded,
+            over_budget,
+        } => {
+            let selected = embedded + over_budget;
+            if *over_budget == 0 {
+                format!("Token budget {budget}: all {selected} selected files fit.")
+            } else {
+                format!(
+                    "Token budget {budget}: {over_budget} of {selected} selected files left out."
+                )
+            }
+        }
     }
 }
 
@@ -84,6 +110,49 @@ mod tests {
                 "Scan failed: disk on fire",
             ),
             (StatusNotice::GenerationCancelled, "Generation cancelled."),
+            (
+                StatusNotice::ChangedFiles {
+                    changed: 0,
+                    deleted: 0,
+                },
+                "No changed files.",
+            ),
+            (
+                StatusNotice::ChangedFiles {
+                    changed: 1,
+                    deleted: 0,
+                },
+                "1 changed file.",
+            ),
+            (
+                StatusNotice::ChangedFiles {
+                    changed: 5,
+                    deleted: 2,
+                },
+                "5 changed files, 2 of them deleted.",
+            ),
+            (
+                StatusNotice::ChangedFilesFailed {
+                    reason: "no repository".to_string(),
+                },
+                "Changed files not available: no repository",
+            ),
+            (
+                StatusNotice::GeneratedWithinBudget {
+                    budget: 100_000,
+                    embedded: 12,
+                    over_budget: 0,
+                },
+                "Token budget 100000: all 12 selected files fit.",
+            ),
+            (
+                StatusNotice::GeneratedWithinBudget {
+                    budget: 100_000,
+                    embedded: 12,
+                    over_budget: 28,
+                },
+                "Token budget 100000: 28 of 40 selected files left out.",
+            ),
         ];
 
         for (notice, expected) in cases {

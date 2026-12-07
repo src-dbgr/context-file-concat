@@ -13,6 +13,10 @@ z.config({ jitless: true });
 /* ---------------------------------- Common --------------------------------- */
 export const PathString = z.string().min(1);
 
+/** A number of tokens. A budget is at least one token (the host reads 0 as none). */
+const TokenCount = z.number().int().nonnegative();
+const TokenBudget = z.number().int().positive();
+
 /* --------------------------------- Config ---------------------------------- */
 /**
  * The configuration as the host shows it to the UI (`UiConfig` in
@@ -28,6 +32,8 @@ export const UiConfigSchema = z.object({
   use_relative_paths: z.boolean(),
   output_directory: z.string().nullable(),
   output_filename: z.string(),
+  /** The most tokens a generated document may hold; `null`: no budget. */
+  token_budget: TokenCount.nullable(),
 });
 export type UiConfig = z.infer<typeof UiConfigSchema>;
 
@@ -43,6 +49,27 @@ const RowIndex = z.number().int().nonnegative();
  * test) and they are required here: a row without `children_loaded` would
  * silently never be lazy-loaded.
  */
+/**
+ * What became of a file that has changed (`ChangeKind` of the core). A file
+ * that is gone (`deleted`) has no row; it is named in `changed_files`.
+ */
+export const ChangeKindSchema = z.enum([
+  "added",
+  "modified",
+  "deleted",
+  "renamed",
+  "untracked",
+]);
+export type ChangeKind = z.infer<typeof ChangeKindSchema>;
+
+/** What a row says about the change of its file (`RowChange` on the host). */
+const RowChangeObject = z.object({
+  kind: ChangeKindSchema,
+  /** The path the file had before, below the loaded directory. */
+  renamed_from: z.string().nullable(),
+});
+export type RowChange = z.infer<typeof RowChangeObject>;
+
 const TreeRowObject = z.object({
   path: z.string(),
   name: z.string(),
@@ -64,6 +91,13 @@ const TreeRowObject = z.object({
    * are fetched with `loadDirectoryLevel`. Always `true` for files.
    */
   children_loaded: z.boolean(),
+  /**
+   * What became of the file, while the tree is that of the changed files.
+   * The one field the host leaves out where it has nothing to say (a file
+   * that has not changed, a directory, any other tree), so that the rows of
+   * every other snapshot cost nothing for it.
+   */
+  change: RowChangeObject.passthrough().optional(),
 });
 export const TreeRowSchema = TreeRowObject.passthrough();
 export type TreeRow = z.infer<typeof TreeRowObject>;
@@ -110,6 +144,35 @@ export const ScanProgressSchema = z
   })
   .passthrough();
 
+/**
+ * "Only changed files" as the host reports it (`ChangedFilesView` in
+ * `src/app/changed_files.rs`): the settings, whether git is being asked, why
+ * the changed files are not known (no repository, no git, a revision that
+ * names no commit), and what git answered, in numbers.
+ */
+const ChangedFilesObject = z.object({
+  enabled: z.boolean(),
+  /** The revision the changes are told from; empty: the last commit. */
+  since: z.string(),
+  include_diff: z.boolean(),
+  is_pending: z.boolean(),
+  error: z.string().nullable(),
+  summary: z
+    .object({
+      added: RowIndex,
+      modified: RowIndex,
+      renamed: RowIndex,
+      untracked: RowIndex,
+      /** The number of files that are gone. */
+      deleted: RowIndex,
+      /** Their paths below the loaded directory; the host names at most 50. */
+      deleted_files: z.array(z.string()),
+    })
+    .passthrough()
+    .nullable(),
+});
+export type ChangedFiles = z.infer<typeof ChangedFilesObject>;
+
 const UiStateObject = z.object({
   config: UiConfigSchema,
   current_path: z.string(),
@@ -143,6 +206,7 @@ const UiStateObject = z.object({
   scan_progress: ScanProgressSchema,
   active_ignore_patterns: z.array(z.string()),
   patterns_need_rescan: z.boolean(),
+  changed_files: ChangedFilesObject.passthrough(),
   /**
    * The last command this snapshot accounts for: the UI that posted it and
    * its number. The snapshot was sent by that command or after it, so for
@@ -183,10 +247,38 @@ export const ShowPreviewArgsSchema = z.tuple([
  */
 const DocumentId = z.number().int().nonnegative();
 
+/**
+ * What a document that was generated within a budget of tokens is made of
+ * (`GenerationSummary` in `src/app/events.rs`): how much of the selection
+ * fit, and what was left out. It arrives once, with its document.
+ */
+export const GenerationSummarySchema = z
+  .object({
+    token_budget: TokenBudget,
+    /** The number of files that have a block in the document. */
+    embedded_files: RowIndex,
+    /** The number of files that did not fit. */
+    over_budget_files: RowIndex,
+    /** What they weigh together on disk, in bytes. */
+    over_budget_bytes: z.number().int().nonnegative(),
+    /** The files that did not fit; the host names at most 200. */
+    over_budget: z.array(
+      z
+        .object({
+          path: z.string(),
+          size: z.number().int().nonnegative().nullable(),
+        })
+        .strict(),
+    ),
+  })
+  .strict();
+export type GenerationSummary = z.infer<typeof GenerationSummarySchema>;
+
 export const ShowGeneratedArgsSchema = z.tuple([
   z.string(), // content
-  z.number().int().nonnegative(), // tokenCount
+  TokenCount, // tokenCount
   DocumentId, // documentId
+  GenerationSummarySchema.nullable(), // summary: `null` without a budget
 ]);
 
 export const StatusMessageSchema = z.string();
@@ -328,6 +420,19 @@ const AddIgnorePatternPayload = z
  */
 const RemoveIgnorePatternPayload = z.object({ pattern: z.string() }).strict();
 
+/**
+ * "Only changed files" as the user has set it (`ChangedFilesPayload` in
+ * `src/app/commands.rs`, which rejects unknown fields as well). `since` is a
+ * branch, a tag or a commit; blank: the last commit.
+ */
+const SetChangedFilesPayload = z
+  .object({
+    enabled: z.boolean(),
+    since: z.string(),
+    includeDiff: z.boolean(),
+  })
+  .strict();
+
 const configOption = <N extends string, V extends z.ZodTypeAny>(
   option: N,
   value: V,
@@ -346,6 +451,8 @@ export const ConfigOptionSchema = z.discriminatedUnion("option", [
   configOption("output_filename", z.string()),
   /** `null` or an empty text: no output directory is preset. */
   configOption("output_directory", z.string().nullable()),
+  /** `null`: no budget of tokens. */
+  configOption("token_budget", TokenBudget.nullable()),
 ]);
 export type ConfigOption = z.infer<typeof ConfigOptionSchema>;
 
@@ -387,6 +494,7 @@ export const CommandSchemas = {
   clearIgnorePatterns: NullPayload,
   addIgnorePath: PathPayload,
   setConfigOption: ConfigOptionSchema,
+  setChangedFiles: SetChangedFilesPayload,
 } as const satisfies Record<string, z.ZodTypeAny>;
 
 export type CommandName = keyof typeof CommandSchemas;

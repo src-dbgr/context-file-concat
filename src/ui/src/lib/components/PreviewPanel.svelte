@@ -3,8 +3,10 @@
   import {
     previewMode,
     generatedTokenCount,
+    generationSummary,
     copyFeedback,
   } from "$lib/stores/preview";
+  import BudgetNotice from "$lib/components/BudgetNotice.svelte";
   import { splitPathForDisplay, generateStatsString } from "$lib/utils";
   import { handleCopy } from "$lib/modules/clipboard";
   import { clearPreview } from "$lib/modules/editor";
@@ -214,6 +216,11 @@
     <div class="gen-progress" aria-hidden={false}>
       <LinearProgress ariaLabel={$t("aria.generatingPreview")} indeterminate />
     </div>
+  {/if}
+
+  <!-- What a budget of tokens has left out of the document that is shown -->
+  {#if $previewMode === "generated" && $generationSummary}
+    <BudgetNotice summary={$generationSummary} />
   {/if}
 
   <!-- Monaco mounts here; flex rules are on #preview-panel in CSS -->

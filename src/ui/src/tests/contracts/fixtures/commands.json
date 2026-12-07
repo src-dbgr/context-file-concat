@@ -98,6 +98,23 @@
   "selectDirectory": [
     null
   ],
+  "setChangedFiles": [
+    {
+      "enabled": true,
+      "includeDiff": false,
+      "since": ""
+    },
+    {
+      "enabled": true,
+      "includeDiff": true,
+      "since": "main"
+    },
+    {
+      "enabled": false,
+      "includeDiff": false,
+      "since": "v1.2.0"
+    }
+  ],
   "setConfigOption": [
     {
       "option": "case_sensitive_search",
@@ -125,6 +142,14 @@
     },
     {
       "option": "output_directory",
+      "value": null
+    },
+    {
+      "option": "token_budget",
+      "value": 100000
+    },
+    {
+      "option": "token_budget",
       "value": null
     }
   ],

@@ -1102,6 +1102,30 @@ input[type="checkbox"][data-indeterminate="true"]::before {
   margin-left: auto;
 }
 
+/* What became of a changed file: a letter before the size of its row. */
+.change-badge {
+  flex-shrink: 0;
+  margin-left: auto;
+  padding: 0 var(--space-3);
+  border: 1px solid currentColor;
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 0.75em;
+  font-weight: bold;
+  line-height: 1.4;
+  color: var(--color-warning-text);
+}
+.change-badge.change-added,
+.change-badge.change-untracked {
+  color: var(--color-success-text);
+}
+.change-badge.change-renamed {
+  color: var(--color-accent-text);
+}
+.change-badge + .file-size {
+  margin-left: 0;
+}
+
 .ignore-btn {
   all: unset;
   cursor: pointer;

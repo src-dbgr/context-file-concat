@@ -8,7 +8,8 @@
     "include_tree_by_default": true,
     "use_relative_paths": true,
     "output_directory": null,
-    "output_filename": "output.txt"
+    "output_filename": "output.txt",
+    "token_budget": 100000
   },
   "current_path": "/project",
   "rows": [
@@ -66,7 +67,11 @@
       "is_expanded": false,
       "is_match": false,
       "is_previewed": false,
-      "children_loaded": true
+      "children_loaded": true,
+      "change": {
+        "kind": "renamed",
+        "renamed_from": "src/library.rs"
+      }
     },
     {
       "name": "main.rs",
@@ -80,7 +85,11 @@
       "is_expanded": false,
       "is_match": true,
       "is_previewed": true,
-      "children_loaded": true
+      "children_loaded": true,
+      "change": {
+        "kind": "modified",
+        "renamed_from": null
+      }
     },
     {
       "name": "vendor",
@@ -108,7 +117,11 @@
       "is_expanded": false,
       "is_match": false,
       "is_previewed": false,
-      "children_loaded": true
+      "children_loaded": true,
+      "change": {
+        "kind": "untracked",
+        "renamed_from": null
+      }
     },
     {
       "name": "logo.png",
@@ -122,7 +135,11 @@
       "is_expanded": false,
       "is_match": false,
       "is_previewed": false,
-      "children_loaded": true
+      "children_loaded": true,
+      "change": {
+        "kind": "added",
+        "renamed_from": null
+      }
     }
   ],
   "rows_start": 1,
@@ -154,6 +171,23 @@
     "target"
   ],
   "patterns_need_rescan": false,
+  "changed_files": {
+    "enabled": true,
+    "since": "main",
+    "include_diff": true,
+    "is_pending": false,
+    "error": null,
+    "summary": {
+      "added": 1,
+      "modified": 1,
+      "renamed": 1,
+      "untracked": 1,
+      "deleted": 1,
+      "deleted_files": [
+        "docs/old.md"
+      ]
+    }
+  },
   "last_processed_session": 0,
   "last_processed_seq": 41
 }

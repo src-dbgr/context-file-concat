@@ -20,8 +20,8 @@
 //! `UPDATE_CONTRACT_FIXTURES=1 cargo test contract_fixture` and adapt the UI schema.
 
 use super::commands::{
-    ConfigOption, IgnorePatternPayload, LocateRowPayload, RowTarget, SaveFilePayload,
-    SetExpansionPayload, SetViewportPayload, UpdateFiltersPayload,
+    ChangedFilesPayload, ConfigOption, IgnorePatternPayload, LocateRowPayload, RowTarget,
+    SaveFilePayload, SetExpansionPayload, SetViewportPayload, UpdateFiltersPayload,
 };
 use super::correlation::{CommandId, CommandSeq, SessionId};
 use super::ipc::{Command, IpcMessage};
@@ -50,6 +50,8 @@ fn config_option_examples() -> Vec<ConfigOption> {
         ConfigOption::OutputFilename("context.txt".to_string()),
         ConfigOption::OutputDirectory(Some(PathBuf::from("/home/user/out"))),
         ConfigOption::OutputDirectory(None),
+        ConfigOption::TokenBudget(Some(100_000)),
+        ConfigOption::TokenBudget(None),
     ];
     for example in &examples {
         match example {
@@ -58,7 +60,8 @@ fn config_option_examples() -> Vec<ConfigOption> {
             | ConfigOption::IncludeTreeByDefault(_)
             | ConfigOption::UseRelativePaths(_)
             | ConfigOption::OutputFilename(_)
-            | ConfigOption::OutputDirectory(_) => {}
+            | ConfigOption::OutputDirectory(_)
+            | ConfigOption::TokenBudget(_) => {}
         }
     }
     examples
@@ -168,6 +171,23 @@ pub(super) fn example_commands() -> Vec<Command> {
     );
     examples.extend(save_file_examples().into_iter().map(C::SaveFile));
     examples.extend(config_option_examples().into_iter().map(C::SetConfigOption));
+    examples.extend([
+        C::SetChangedFiles(ChangedFilesPayload {
+            enabled: true,
+            since: String::new(),
+            include_diff: false,
+        }),
+        C::SetChangedFiles(ChangedFilesPayload {
+            enabled: true,
+            since: "main".to_string(),
+            include_diff: true,
+        }),
+        C::SetChangedFiles(ChangedFilesPayload {
+            enabled: false,
+            since: "v1.2.0".to_string(),
+            include_diff: false,
+        }),
+    ]);
 
     for example in &examples {
         match example {
@@ -190,6 +210,7 @@ pub(super) fn example_commands() -> Vec<Command> {
             | C::ClearPreviewState
             | C::GeneratePreview
             | C::CancelGeneration
+            | C::SetChangedFiles(_)
             | C::SaveFile(_)
             | C::PickOutputDirectory
             | C::AddIgnorePattern(_)

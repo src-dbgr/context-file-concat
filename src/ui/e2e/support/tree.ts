@@ -33,6 +33,8 @@ export type TreeNode = {
   children: TreeNode[];
   has_children: boolean;
   children_loaded: boolean;
+  /** Only while the tree is that of the changed files. */
+  change?: RowChange;
 };
 
 /** A row as the host sends it. */
@@ -46,6 +48,31 @@ export type AppConfig = {
   remove_empty_directories: boolean;
   output_directory: string;
   output_filename: string;
+  /** Left out: no budget. */
+  token_budget?: number | null;
+};
+
+/** "Only changed files" as a snapshot states it. */
+export type ChangedFiles = {
+  enabled: boolean;
+  since: string;
+  include_diff: boolean;
+  is_pending: boolean;
+  error: string | null;
+  summary: {
+    added: number;
+    modified: number;
+    renamed: number;
+    untracked: number;
+    deleted: number;
+    deleted_files: string[];
+  } | null;
+};
+
+/** What became of a file, on its row. */
+export type RowChange = {
+  kind: "added" | "modified" | "renamed" | "untracked";
+  renamed_from: string | null;
 };
 
 /** The state a spec seeds: a snapshot whose tree is still nested. */
@@ -66,6 +93,8 @@ export type AppState = {
   content_search_query: string;
   active_ignore_patterns: string[];
   config: AppConfig;
+  /** Left out: the switch is off. */
+  changed_files?: ChangedFiles;
   /**
    * The number of the last command the snapshot accounts for. Left out: the
    * one of the last command the UI has posted.
@@ -148,7 +177,20 @@ const SNAPSHOT_DEFAULTS = {
     large_files_skipped: 0,
     current_scanning_path: "",
   },
+  changed_files: {
+    enabled: false,
+    since: "",
+    include_diff: false,
+    is_pending: false,
+    error: null,
+    summary: null,
+  } as ChangedFiles,
 };
+
+/** The configuration with the settings a spec may leave out. */
+function completeConfig(config: AppConfig) {
+  return { token_budget: null, ...config };
+}
 
 let revisions = 0;
 
@@ -159,6 +201,7 @@ function snapshotOf(state: AppState) {
   return {
     ...SNAPSHOT_DEFAULTS,
     ...rest,
+    config: completeConfig(rest.config),
     rows,
     rows_start: 0,
     rows_total: rows.length,
@@ -220,7 +263,10 @@ export async function setTree(page: Page, state: AppState): Promise<void> {
         }
       ).__e2e.host.setTree(base, rows);
     },
-    [{ ...SNAPSHOT_DEFAULTS, ...rest }, rowsOf(tree)] as const,
+    [
+      { ...SNAPSHOT_DEFAULTS, ...rest, config: completeConfig(rest.config) },
+      rowsOf(tree),
+    ] as const,
   );
 }
 

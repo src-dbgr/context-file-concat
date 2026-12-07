@@ -3,6 +3,7 @@
   import { post } from "$lib/services/backend";
   import Spinner from "$lib/components/Spinner.svelte";
   import HostTextInput from "$lib/components/HostTextInput.svelte";
+  import TokenBudgetInput from "$lib/components/TokenBudgetInput.svelte";
   import { t } from "$lib/i18n";
 
   // Runes: derived indexing indicator
@@ -85,6 +86,11 @@
           oncommit={(value) =>
             post("setConfigOption", { option: "output_filename", value })}
         />
+      </div>
+
+      <div class="setting-row">
+        <label for="token-budget">{$t("status.tokenBudget")}</label>
+        <TokenBudgetInput id="token-budget" />
       </div>
 
       <div class="setting-row">

@@ -28,6 +28,9 @@ pub enum UserEvent {
     ShowGeneratedContent {
         document: GeneratedDocument,
         token_count: usize,
+        /// What the document is made of, for a generation that was asked for more
+        /// than the selection: a budget of tokens. `None` for any other.
+        summary: Option<GenerationSummary>,
     },
     /// What the size of the output means for a generation that was asked for.
     OutputSize(OutputSizeNotice),
@@ -71,6 +74,65 @@ pub enum SaveResult {
     /// boundary a second time only then; the host does not have to keep documents
     /// around until the UI has confirmed their successors.
     DocumentUnavailable { document_id: u64 },
+}
+
+/// The most files that did not fit a budget a [`GenerationSummary`] names. The
+/// summary crosses the IPC boundary once, with its document; the number of them is
+/// always sent.
+pub const MAX_OVER_BUDGET_FILES_SHOWN: usize = 200;
+
+/// What a document that was generated within a budget of tokens is made of
+/// (`showGeneratedContent`): how much of the selection fit, and what was left out.
+/// The numbers are those of the report of the core (`cfc_core::Report`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GenerationSummary {
+    /// The most tokens the document was allowed to hold.
+    pub token_budget: u64,
+    /// The number of files that have a block in the document.
+    pub embedded_files: usize,
+    /// The number of files that did not fit.
+    pub over_budget_files: usize,
+    /// What the files that did not fit weigh together on disk, in bytes.
+    pub over_budget_bytes: u64,
+    /// The files that did not fit, in the order of the document; at most
+    /// [`MAX_OVER_BUDGET_FILES_SHOWN`] of them.
+    pub over_budget: Vec<OverBudgetFile>,
+}
+
+/// A file that did not fit the budget of tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OverBudgetFile {
+    /// The path the document would have shown for it.
+    pub path: String,
+    /// The size of the file on disk, in bytes; `None` if it is not known.
+    pub size: Option<u64>,
+}
+
+impl GenerationSummary {
+    /// The summary of a run with a budget of tokens; `None` for a report of a run
+    /// without one.
+    pub fn of(report: &cfc_core::Report) -> Option<Self> {
+        let token_budget = report.token_budget?;
+        let over_budget = || {
+            report
+                .files
+                .iter()
+                .filter(|file| file.skipped == Some(cfc_core::SkipReason::OverBudget))
+        };
+        Some(Self {
+            token_budget,
+            embedded_files: report.files.iter().filter(|file| file.in_document).count(),
+            over_budget_files: over_budget().count(),
+            over_budget_bytes: over_budget().filter_map(|file| file.size).sum(),
+            over_budget: over_budget()
+                .take(MAX_OVER_BUDGET_FILES_SHOWN)
+                .map(|file| OverBudgetFile {
+                    path: file.display_path.clone(),
+                    size: file.size,
+                })
+                .collect(),
+        })
+    }
 }
 
 /// What the size of the output means for a generation that was asked for. The sizes
