@@ -26,9 +26,12 @@
 //!   and write it: it is told not to (`diff.autoRefreshIndex`), and the files it
 //!   then lists although nothing in them differs are told from the others by what
 //!   git counts for them ([`parse_listing`]).
-//! - **Nothing is fetched.** Objects a partial clone lacks are not fetched
-//!   (`GIT_NO_LAZY_FETCH`, which git knows since 2.45), and no transport is
-//!   allowed to anyone (`protocol.*.allow`).
+//! - **Nothing is fetched.** No transport is allowed to anyone
+//!   (`protocol.*.allow`, set here for each by name, which outranks what a
+//!   repository says about it): that is what keeps git from fetching the objects
+//!   a partial clone lacks, with every git. A git that knows `GIT_NO_LAZY_FETCH`
+//!   (2.45, and the later maintenance releases of older versions) does not even
+//!   try.
 //! - **The repository is the one the project lies in**, whatever the environment
 //!   says (`GIT_DIR` and its kin are not passed on).
 //!
@@ -109,10 +112,16 @@ fn no_hooks() -> OsString {
         .map_or_else(|| OsString::from(NO_FILE), OsString::from)
 }
 
-/// The oldest git a run that keeps to its project asks: the first that fetches
-/// nothing when it is told so (`GIT_NO_LAZY_FETCH`), whatever the repository
-/// configures.
-const OLDEST_FOR_A_CONFINED_RUN: (u32, u32) = (2, 45);
+/// The oldest git a run that keeps to its project asks: the first that can be
+/// told where the configuration of the user is, and so that there is none
+/// (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`). An older one would read it
+/// whatever it is told. (Every run needs 2.30, for `git diff --merge-base` and
+/// `--end-of-options` of `git rev-parse`: an older git fails by itself.)
+const OLDEST_FOR_A_CONFINED_RUN: (u32, u32) = (2, 32);
+
+/// The first git that can be told where to read the attributes of files from
+/// (`--attr-source`).
+const FIRST_WITH_A_SOURCE_OF_ATTRIBUTES: (u32, u32) = (2, 40);
 
 /// The tree without entries, by the length of the object names of a repository
 /// (SHA-1, SHA-256): where git is told to read the attributes of files from, so
@@ -147,7 +156,9 @@ pub(crate) fn changes(
     let mut git = Git::asked_by(query)?;
     let commit = git.commit(request.since.as_deref(), cancel)?;
     if let (Some(_), Some(commit)) = (&git.confinement, &commit) {
-        git.attributes_from = Some(empty_tree(commit));
+        if git.version >= Some(FIRST_WITH_A_SOURCE_OF_ATTRIBUTES) {
+            git.attributes_from = Some(empty_tree(commit));
+        }
     }
     let told_from_the_merge_base = request.since.is_some();
 
@@ -257,12 +268,13 @@ fn may_be_a_revision(revision: &str) -> bool {
 ///   rules only the `.gitignore` files decide which new files are listed.
 /// - **No filter is run.** The filters the repository configures are asked for
 ///   (`git config`, which runs nothing) and each is switched off by name
-///   ([`without_filters`]); and git reads the attributes of files, which assign
-///   the filters, from the empty tree instead of the working tree
-///   (`--attr-source`). A file that a filter would have changed is compared as it
-///   is.
-/// - Git has to be 2.45 or newer: the first that can be kept from fetching
-///   whatever the repository configures.
+///   ([`without_filters`]): that is what keeps them from running, with every
+///   git. A git that can be told so (2.40 and newer) also reads the attributes
+///   of files, which assign the filters, from the empty tree instead of the
+///   working tree (`--attr-source`). A file that a filter would have changed is
+///   compared as it is.
+/// - Git has to be 2.32 or newer: the first that reads no configuration of the
+///   user when it is told so.
 ///
 /// What is left to the configuration *inside* the repository: it can name further
 /// object stores (`objects/info/alternates`) and include further files of
@@ -327,8 +339,10 @@ struct Git {
     /// keeps to its project.
     without_filters: Vec<String>,
     /// The tree git reads the attributes of files from, for a run that keeps to
-    /// its project: the empty one.
+    /// its project and a git that can be told: the empty one.
     attributes_from: Option<&'static str>,
+    /// The version of git, for a run that keeps to its project (no other asks).
+    version: Option<(u32, u32)>,
 }
 
 /// What a run of git has left.
@@ -355,9 +369,11 @@ impl Git {
             confinement,
             without_filters: Vec::new(),
             attributes_from: None,
+            version: None,
         };
         if git.confinement.is_some() {
             let version = git.version(query.cancel)?;
+            git.version = Some(version);
             if version < OLDEST_FOR_A_CONFINED_RUN {
                 let (major, minor) = OLDEST_FOR_A_CONFINED_RUN;
                 return Err(git.failure(format!(

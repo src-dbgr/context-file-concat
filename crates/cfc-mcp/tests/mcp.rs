@@ -1712,6 +1712,26 @@ fn changed(fixture: &Fixture) -> Option<cfc_test_support::repository::Repository
     Some(repository)
 }
 
+/// `true` if the git of this machine is older than the server asks (2.32): a call
+/// for the changed files of the project is then refused, in so many words, which
+/// is all there is to test of it.
+fn git_is_too_old(fixture: &Fixture) -> bool {
+    if cfc_test_support::repository::version() >= Some((2, 32)) {
+        return false;
+    }
+    let (mut client, _) = Client::start_with(&[&fixture.served()], &["--git"]);
+    let called = client.call("plan", json!({"root": "project", "changed": true}));
+    let (error, _) = called.failed("git");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("or newer is needed"),
+        "{error}"
+    );
+    true
+}
+
 /// The files of a result with what became of each.
 fn changes(result: &Value) -> Vec<String> {
     result["files"]
@@ -1731,7 +1751,7 @@ fn changes(result: &Value) -> Vec<String> {
 #[test]
 fn the_changed_files_are_told_as_git_tells_them() {
     let fixture = Fixture::new();
-    if changed(&fixture).is_none() {
+    if changed(&fixture).is_none() || git_is_too_old(&fixture) {
         return;
     }
     let project = fixture.project();
@@ -1830,7 +1850,7 @@ fn the_changed_files_are_told_as_git_tells_them() {
 #[test]
 fn git_is_asked_only_where_the_server_reads_and_only_if_it_may() {
     let fixture = Fixture::new();
-    if changed(&fixture).is_none() {
+    if changed(&fixture).is_none() || git_is_too_old(&fixture) {
         return;
     }
     // The repository begins above the served directory.

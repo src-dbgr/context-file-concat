@@ -234,7 +234,12 @@ fn the_version_of_git_is_its_first_two_numbers() {
     assert_eq!(version_of("git version 2.47.0.windows.2"), Some((2, 47)));
     assert_eq!(version_of("git version two"), None);
     assert_eq!(version_of(""), None);
-    assert!((2, 39) < OLDEST_FOR_A_CONFINED_RUN && (3, 0) > OLDEST_FOR_A_CONFINED_RUN);
+    // The git of the systems people have (2.34, 2.39, 2.43) is new enough.
+    assert!((2, 31) < OLDEST_FOR_A_CONFINED_RUN && (2, 34) >= OLDEST_FOR_A_CONFINED_RUN);
+    assert_eq!(
+        cfc_test_support::repository::version().is_some(),
+        cfc_test_support::repository::available()
+    );
 }
 
 #[test]
@@ -1044,6 +1049,9 @@ fn a_run_that_keeps_to_its_project_asks_only_about_a_repository_it_may_read() {
     repository.write(".gitignore", "*.log\n");
     repository.write("sub/a.txt", "one\n");
     repository.commit_all("first");
+    if too_old_to_keep_to_a_project(repository.root()) {
+        return;
+    }
     repository.write("sub/a.txt", "two\n");
     repository.write("sub/new.txt", "new\n");
     repository.write("sub/noise.log", "noise\n");
@@ -1152,6 +1160,26 @@ fn the_repository_is_that_of_the_project_whatever_the_environment_names() {
 // What asking git must not do, and what it must not miss
 // ---------------------------------------------------------------------------
 
+/// `true` if the git of this machine is older than a run that keeps to its
+/// project asks: such a run on the repository at `root` is then refused, in so
+/// many words, which is all there is to test of it.
+fn too_old_to_keep_to_a_project(root: &Path) -> bool {
+    if cfc_test_support::repository::version() >= Some(OLDEST_FOR_A_CONFINED_RUN) {
+        return false;
+    }
+    let error = concat(root)
+        .keep_to_project(true)
+        .changed(in_working_tree())
+        .run()
+        .unwrap_err();
+    assert!(
+        matches!(&error, CoreError::Git { message, .. }
+            if message.contains("or newer is needed") && message.contains("this is git ")),
+        "{error:?}"
+    );
+    true
+}
+
 /// A run that keeps to the project at `root`, which is its repository.
 fn kept(root: &Path) -> Concat<'static> {
     concat(root).keep_to_project(true)
@@ -1186,6 +1214,9 @@ fn asking_writes_no_index_and_runs_no_hook() {
     repository.write("changed.png", [0x89, b'P', b'N', b'G', 0, 1, 2]);
     repository.write("na\u{fc} \"me\".bin", [0u8, 1, 2, 3]);
     repository.commit_all("first");
+    if too_old_to_keep_to_a_project(repository.root()) {
+        return;
+    }
     let hooks = root.join(".git/hooks");
     fs::create_dir_all(&hooks).unwrap();
     for hook in ["post-index-change", "pre-auto-gc", "post-checkout"] {
@@ -1240,6 +1271,9 @@ fn a_run_that_keeps_to_its_project_runs_no_filter_of_the_repository() {
     repository.write("a.txt", "one\n");
     repository.write("b.md", "one\n");
     repository.commit_all("first");
+    if too_old_to_keep_to_a_project(repository.root()) {
+        return;
+    }
     repository.write(".gitattributes", "*.txt filter=mark\n*.md filter=other\n");
     let clean = format!("sh -c '{}; cat'", leaves(".git/clean-ran"));
     let process = format!("sh -c '{}'", leaves(".git/process-ran"));
@@ -1282,6 +1316,9 @@ fn a_run_that_keeps_to_its_project_compares_the_project_whatever_the_repository_
     repository.write("a.txt", "one\n");
     repository.write("sub/b.txt", "one\n");
     repository.commit_all("first");
+    if too_old_to_keep_to_a_project(repository.root()) {
+        return;
+    }
     repository.write("a.txt", "two\n");
     repository.write("sub/b.txt", "two\n");
     let elsewhere = dir.path().join("elsewhere");
@@ -1323,6 +1360,9 @@ fn nothing_is_fetched_and_no_transport_is_run() {
     let root = repository.root();
     repository.write("a.txt", "one\n");
     repository.commit_all("first");
+    if too_old_to_keep_to_a_project(repository.root()) {
+        return;
+    }
     let blob = repository.git(&["rev-parse", "HEAD:a.txt"]);
     let blob = blob.trim();
     let marker = dir.path().join("fetch-ran");
@@ -1569,6 +1609,9 @@ fn a_submodule_that_has_changed_is_not_among_the_changes() {
     library.commit_all("first of the library");
     // Recorded as git records a repository inside another: by its commit.
     repository.commit_all("first");
+    if too_old_to_keep_to_a_project(repository.root()) {
+        return;
+    }
     library.write("lib.txt", "two\n");
     library.commit_all("second of the library");
     library.write("not committed.txt", "new\n");
@@ -1630,6 +1673,9 @@ fn git_is_told_what_it_must_not_do() {
     let Some((_dir, repository)) = changed_working_tree() else {
         return;
     };
+    if too_old_to_keep_to_a_project(repository.root()) {
+        return;
+    }
     let cancel = CancellationToken::new();
     let arguments = |keep_within| {
         let git = Git::asked_by(&ChangeQuery {
@@ -1707,6 +1753,9 @@ fn git_finds_no_hook_of_the_repository() {
     let root = repository.root();
     repository.write("a.txt", "same\n");
     repository.commit_all("first");
+    if too_old_to_keep_to_a_project(repository.root()) {
+        return;
+    }
     let hooks = root.join(".git/hooks");
     fs::create_dir_all(&hooks).unwrap();
     let hook = hooks.join("post-index-change");
