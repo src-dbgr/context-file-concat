@@ -6,7 +6,7 @@
 
 use cfc_core::{Format, Header, TreeScope};
 use cfc_interface::error::Failure;
-use cfc_interface::options::{changed_files, RunOptions};
+use cfc_interface::options::{changed_files, tree_scope, RunOptions};
 use cfc_interface::size::parse_size;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use std::ffi::OsString;
@@ -288,16 +288,16 @@ pub struct ProjectArgs {
 
     /// What the directory tree shows: project (every entry of the project,
     /// whatever is selected) or selection (the files of the document and the
-    /// directories that lead to them)
+    /// directories that lead to them) [default: project; with --changed:
+    /// selection]
     #[arg(
         long,
         value_name = "SCOPE",
-        default_value_t,
         value_parser = parse_tree_scope,
         conflicts_with = "no_tree",
         help_heading = "Document"
     )]
-    pub tree: TreeScope,
+    pub tree: Option<TreeScope>,
 
     /// Hide what the pattern matches from the tree, and from the tree only
     #[arg(long, value_name = "PATTERN", help_heading = "Document")]
@@ -371,7 +371,7 @@ impl ProjectArgs {
         options.max_file_size = self.max_file_size;
         options.binary_markers = self.binary_markers;
         options.tree = !self.no_tree;
-        options.tree_scope = self.tree;
+        options.tree_scope = tree_scope(self.tree, self.changed);
         options.tree_ignore = self.tree_ignore.clone();
         options.prune_empty_dirs = self.prune_empty_dirs;
         options.relative_paths = !self.absolute;
@@ -681,6 +681,16 @@ mod tests {
                 .changed,
             Some(ChangedFiles::in_working_tree().since("v1").with_diff(true))
         );
+        // The tree of such a run is that of the selection, unless another is
+        // asked for.
+        let scope = |args: &[&str]| project(args).run_options(None).unwrap().tree_scope;
+        assert_eq!(scope(&["p"]), TreeScope::Project);
+        assert_eq!(scope(&["p", "--changed"]), TreeScope::Selection);
+        assert_eq!(
+            scope(&["p", "--changed", "--tree", "project"]),
+            TreeScope::Project
+        );
+        assert_eq!(scope(&["p", "--tree", "selection"]), TreeScope::Selection);
         // What says something about the changed files needs them.
         assert!(parse(&["p", "--since", "v1"]).is_err());
         assert!(parse(&["p", "--diff"]).is_err());

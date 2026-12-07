@@ -101,7 +101,10 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cfc"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cfc"));
+    // What `cfc` asks git is answered the same on every machine.
+    cfc_test_support::repository::without_the_configuration_of_the_machine(&mut command);
+    let mut child = command
         .args(arguments)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2211,6 +2214,20 @@ fn the_changed_files_are_those_git_tells_and_the_document_is_that_of_the_facade(
     let run = cfc(at(&root, &["--changed", "--json"]));
     let result = run.succeeded().json();
     assert_eq!(changes(&result), expected);
+    // The tree of such a run is that of the changed files, unless the project is
+    // asked for.
+    let document = |options: &[&str]| cfc(at(&root, options)).succeeded().stdout().to_string();
+    assert!(!document(&["--changed"]).contains("logo.png"));
+    assert!(document(&["--changed", "--tree", "project"]).contains("logo.png"));
+    assert_eq!(
+        document(&["--changed"]),
+        facade(&root)
+            .changed(ChangedFiles::in_working_tree())
+            .tree_scope(TreeScope::Selection)
+            .run()
+            .unwrap()
+            .document
+    );
     assert_eq!(result["counts"], json!({"embedded": 3, "skipped": 1}));
     let deleted = &result["files"][0];
     assert_eq!(deleted["in_document"], false);
@@ -2301,10 +2318,13 @@ fn what_git_cannot_tell_fails_the_run() {
     assert!(!root.join("written.txt").exists());
     let run = cfc(at(&root, &["--changed", "--since=nope"]));
     assert_eq!(run.code, Some(2));
-    assert_eq!(
-        run.stderr,
-        "cfc: Not a revision of the repository: `nope`\n"
+    assert!(
+        run.stderr
+            .starts_with("cfc: Not a revision the changes can be told from: `nope` ("),
+        "{}",
+        run.stderr
     );
+    assert_eq!(run.stderr.lines().count(), 1);
 
     // The revision and the diff are about the changed files.
     for alone in [&["--since", "v1"][..], &["--diff"]] {

@@ -51,7 +51,10 @@ struct Ended {
 impl Client {
     /// Starts the server with `arguments`, without the handshake.
     fn spawn(arguments: &[&std::ffi::OsStr]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_cfc-mcp"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cfc-mcp"));
+        // What the server asks git is answered the same on every machine.
+        cfc_test_support::repository::without_the_configuration_of_the_machine(&mut command);
+        let mut child = command
             .args(arguments)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1733,7 +1736,11 @@ fn the_changed_files_are_told_as_git_tells_them() {
         return;
     }
     let project = fixture.project();
-    let mut client = fixture.client();
+    let (mut client, introduction) = Client::start_with(&[&fixture.served()], &["--git"]);
+    assert!(introduction["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("this server was started with --git"));
     let expected = [
         "deleted docs/guide.md",
         "modified notes.txt",
@@ -1745,6 +1752,15 @@ fn the_changed_files_are_told_as_git_tells_them() {
     assert_eq!(changes(plan), expected);
     assert_eq!(plan["files"][0]["skipped"], json!({"reason": "deleted"}));
     assert_eq!(plan["counts"], json!({"selected": 2, "left_out": 1}));
+    // The tree of such a call is that of the changed files, unless the call asks
+    // for that of the project.
+    let called = client.call("concat", json!({"root": "project", "changed": true}));
+    assert!(!called.succeeded().0[0].contains("logo.png"));
+    let called = client.call(
+        "concat",
+        json!({"root": "project", "changed": true, "tree_scope": "project"}),
+    );
+    assert!(called.succeeded().0[0].contains("logo.png"));
 
     // The document is that of the facade for the same options, in every format.
     for format in Format::ALL {
@@ -1811,7 +1827,7 @@ fn the_changed_files_are_told_as_git_tells_them() {
 }
 
 /// The server does not look for a repository above what it serves, and one that
-/// was told not to run git runs none.
+/// was not told to run git runs none.
 #[test]
 fn git_is_asked_only_where_the_server_reads_and_only_if_it_may() {
     let fixture = Fixture::new();
@@ -1819,7 +1835,7 @@ fn git_is_asked_only_where_the_server_reads_and_only_if_it_may() {
         return;
     }
     // The repository begins above the served directory.
-    let mut client = Client::start(&[&fixture.project().join("src")]);
+    let (mut client, _) = Client::start_with(&[&fixture.project().join("src")], &["--git"]);
     let called = client.call("plan", json!({"changed": true}));
     let (error, _) = called.failed("git");
     assert!(error["path"].as_str().unwrap().ends_with("src"), "{error}");
@@ -1828,15 +1844,30 @@ fn git_is_asked_only_where_the_server_reads_and_only_if_it_may() {
     assert_eq!(called.succeeded().1["counts"]["selected"], 3);
     drop(client);
 
-    let (mut client, _) = Client::start_with(&[&fixture.served()], &["--no-git"]);
+    // A server as it is started unless it is told otherwise: it runs no program,
+    // says so, and tells a call that asks for the changes what would take.
+    let (mut client, introduction) = Client::start_with(&[&fixture.served()], &[]);
+    assert!(introduction["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("was not started with --git"));
+    let hook = fixture.project().join(".git/hooks/post-index-change");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, "#!/bin/sh\necho ran > .git/hook-ran\n").unwrap();
     for tool in ["plan", "concat"] {
-        let called = client.call(tool, json!({"root": "project", "changed": true}));
-        let (error, _) = called.failed("usage");
-        assert!(
-            error["message"].as_str().unwrap().contains("--no-git"),
-            "{error}"
-        );
+        for arguments in [
+            json!({"root": "project", "changed": true}),
+            json!({"root": "project", "changed": true, "since": "HEAD", "diff": true}),
+        ] {
+            let called = client.call(tool, arguments);
+            let (error, _) = called.failed("usage");
+            assert!(
+                error["message"].as_str().unwrap().contains("cfc-mcp --git"),
+                "{error}"
+            );
+        }
     }
+    assert!(!fixture.project().join(".git/hook-ran").exists());
     let called = client.call("plan", json!({"root": "project"}));
     assert!(called.succeeded().1["files"].as_array().unwrap().len() > 3);
 }

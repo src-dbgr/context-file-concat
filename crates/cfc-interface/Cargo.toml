@@ -21,11 +21,14 @@ default = []
 # `JsonSchema` for the objects of the JSON, for a front end that has to say what
 # its answers look like (the output schemas of the tools of the MCP server).
 schema = ["dep:schemars"]
+# The option of a run that asks for the changed files (`RunOptions::changed`),
+# which the core answers by asking git: the feature `git` of the core, passed on.
+# A front end that offers the option switches it on (`cfc`, the MCP server); one
+# that does not is built on a core that starts no process.
+git = ["cfc-core/git"]
 
-# The options of a run include the one that asks for the changed files, which the
-# core answers by asking git (its feature `git`).
 [dependencies]
-cfc-core = { workspace = true, features = ["git"] }
+cfc-core.workspace = true
 serde.workspace = true
 schemars = { workspace = true, optional = true }
 

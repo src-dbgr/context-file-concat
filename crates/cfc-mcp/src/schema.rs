@@ -149,7 +149,8 @@ mod tests {
             properties["tree_scope"]["enum"],
             json!(["project", "selection"])
         );
-        assert_eq!(properties["tree_scope"]["default"], "project");
+        // What the tree shows by default depends on the call: the description says.
+        assert!(properties["tree_scope"].get("default").is_none());
         assert!(concat.get("required").is_none(), "{concat:?}");
 
         let plan = arguments::<PlanParams>();
