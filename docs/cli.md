@@ -74,7 +74,7 @@ What it is made of (shared with `cfc plan`, so that a plan is the plan of exactl
 | `--tree SCOPE`           | what the directory tree shows: `project` (default; every entry of the project, whatever is selected) or `selection` (the files of the document and the directories that lead to them) |
 | `--tree-ignore PATTERN`  | hide what the pattern matches from the tree, and from the tree only                                             |
 | `--prune-empty-dirs`     | leave directories without files out of the tree                                                                 |
-| `--absolute`             | head the files by their full paths instead of paths that begin with the name of the project                    |
+| `--absolute`             | head the files by their full paths instead of paths that begin with the name of the project (either way with the separators of the platform, see [Path separators](#path-separators)) |
 | `--no-header`            | no header: nothing in the document depends on the time                                                          |
 | `--timestamp TEXT`       | the time the header names (default: now, in UTC); with it a document is reproducible                            |
 | `--max-output SIZE`      | give up if the document would be larger (exit code 3)                                                           |
@@ -132,7 +132,7 @@ cfc plan . --ext rs               # the files of the document, one per line
 cfc plan . --json | jq .estimated_bytes
 ```
 
-Without `--json` the files the document would have a block for go to standard output, one per line, as the document would name them; what is left out and why, and the summary with the estimated size, go to standard error. A file is one line also where its name holds a line feed or another control character: the path is written as the tree writes a name (`sub/new\nline.txt`, see [The directory tree](#the-directory-tree)), so the number of lines is the number of files. A tool that needs the paths as they are takes them from `--json`.
+Without `--json` the files the document would have a block for go to standard output, one per line, as the document would name them (the `display_path` of the JSON, so with `\` on Windows: [Path separators](#path-separators)); what is left out and why, and the summary with the estimated size, go to standard error. A file is one line also where its name holds a line feed or another control character: the path is written as the tree writes a name (`sub/new\nline.txt`, see [The directory tree](#the-directory-tree)), so the number of lines is the number of files. A tool that needs the paths as they are takes them from `--json`.
 
 The estimate is made from the sizes of the files and is slightly on the high side (a few bytes per file) for files that have not changed since. Whether a file can be read shows when it is read: a plan lists a selected file as embedded, the run reports what became of it.
 
@@ -245,10 +245,40 @@ A file:
 | -------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------- |
 | `path`         | string or `null` | the path of the file, absolute, with the separators of the platform; `null` if it is not valid Unicode and so cannot be written into JSON unchanged |
 | `relative_path` | string or `null` | the path from `ROOT`, with `/` between its names on every platform: what `--file` and `--files-from` take; `null` if it is not valid Unicode |
-| `display_path` | string           | the path the document shows for the file; always text (what is not valid Unicode in it is replaced by U+FFFD)       |
+| `display_path` | string           | the path the document shows for the file, **with the separators of the platform** (`project\docs\guide.md` on Windows, `project/docs/guide.md` elsewhere): it begins with the name of the project, or is the full path with `--absolute`. Always text (what is not valid Unicode in it is replaced by U+FFFD). To compare or to name a file, use `relative_path` |
 | `size`         | number or `null` | the size of the file on disk in bytes, as the scan found it (not what the document holds of it); `null` if it is not known: a `--file` that is not there |
 | `in_document`  | boolean          | `true` if the document has a block for the file: with its content, or with a marker if `skipped` is not `null`      |
 | `skipped`      | object or `null` | why the content of the file is not in the document; `null` if it is                                                 |
+
+#### Path separators
+
+Only `relative_path` is written the same on every platform, with `/`. Every other path has the separators of the platform it was produced on, so `\` on Windows, although the examples of this document show `/`:
+
+| Where                                                                 | Linux, macOS                          | Windows                               |
+| --------------------------------------------------------------------- | ------------------------------------- | ------------------------------------- |
+| `relative_path`                                                       | `docs/guide.md`                       | `docs/guide.md`                       |
+| `display_path` (of a file, and of a `file` event of `--progress`)     | `project/docs/guide.md`               | `project\docs\guide.md`               |
+| `display_path` with `--absolute`                                      | `/home/me/project/docs/guide.md`      | `C:\Users\me\project\docs\guide.md`  |
+| `path`, `root`, `output`, `error.path`, the `path` of a `scan` event (and of a warning) | `/home/me/project/docs/guide.md` | `C:\Users\me\project\docs\guide.md` |
+| the path that heads the block of a file in the document (all formats) | `project/docs/guide.md`               | `project\docs\guide.md`               |
+| a line of `cfc plan` without `--json`                                 | `project/docs/guide.md`               | `project\docs\guide.md`               |
+
+The same file on Windows (in JSON a `\` is written `\\`):
+
+```json
+{
+  "path": "C:\\Users\\me\\project\\docs\\guide.md",
+  "relative_path": "docs/guide.md",
+  "display_path": "project\\docs\\guide.md",
+  "size": 18,
+  "in_document": true,
+  "skipped": null
+}
+```
+
+The path that heads a block is `display_path` as it is (in the plain format with control characters escaped, in Markdown and XML by the rules of the format), so a document made on Windows names its files with `\`. The directory tree has no separators to differ in: it shows one name per line, and the `/` after the name of the project in its first line is written on every platform.
+
+A tool that matches the files of a result against its own (a selection in an editor, a file that was just saved) therefore compares `relative_path`, or parses `path` as a path of the platform. It must not split `display_path` at `/` or compare it with a text that was built with `/`: that works everywhere but on Windows.
 
 `skipped.reason` is one of:
 
@@ -415,7 +445,7 @@ cfc path/to/project --progress --json -o context.txt
 | `event`      | Fields                                                              | When                                                                                             |
 | ------------ | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
 | `scan`       | `entries`: files and directories visited so far; `path`: the entry the scan is at | while the project is scanned, from time to time (not per entry; a small project may report none) |
-| `file`       | `index` (from 1) of `total` selected files; `display_path`; `bytes`: the size of the document so far; `skipped`: the reason (`skipped.reason`) if the document does not hold the content of the file, else `null` | once for every selected file, in the order of the document, when its block has been appended (or, for `directory`, passed over): `index` reaches `total` (`concat` only) |
+| `file`       | `index` (from 1) of `total` selected files; `display_path` (as in `files`, with the separators of the platform); `bytes`: the size of the document so far; `skipped`: the reason (`skipped.reason`) if the document does not hold the content of the file, else `null` | once for every selected file, in the order of the document, when its block has been appended (or, for `directory`, passed over): `index` reaches `total` (`concat` only) |
 | `warning`    | `kind`, `message`, `path`: a warning as in `warnings`               | when the run does something its caller may not expect                                            |
 | `cancelling` | -                                                                   | the run was told to end (a signal) and is ending                                                 |
 | `error`      | `kind`, `message`, `path` (and `pattern`, `limit`): the fields of `error` | the command has failed; the last line. With `--json` the error object on standard output says the same |
@@ -461,4 +491,4 @@ A reader that closes standard output before the output is complete (`cfc . | hea
 - On Windows, to cancel is to send a console event, **Ctrl-C or Ctrl-Break: `cfc` handles both alike**. Which of the two a tool can send depends on how it started the process, not on `cfc`. Ctrl-C (`CTRL_C_EVENT`) goes to every process attached to a console; it is what the usual graceful stop of JVM tooling sends (that of the IntelliJ Platform among them), and it cancels the run. Ctrl-Break (`CTRL_BREAK_EVENT`) is the event that can be sent to one process group, so it is the one to use for a child that was started in a group of its own (`CREATE_NEW_PROCESS_GROUP`): Windows starts such a process with Ctrl-C switched off. `Process.destroy()` of the JVM sends neither on Windows: it ends the process outright, like `destroyForcibly`, and a temporary file may stay beside the output file.
 - Ask `cfc version --json` once, and rely on what `features` names. Hand over a long selection with `--files-from -` (the `relative_path` of a plan is what it takes), and follow a long run with `--progress`.
 - Pass `--timestamp` or `--no-header` where the document is compared or cached: everything else in it follows from the project.
-- Paths in the JSON are absolute and have the separators of the platform. A file whose `path` is `null` has a name that is not valid Unicode; `display_path` still tells the user which one it is.
+- Paths in the JSON have the separators of the platform, `display_path` included (`project\src\main.rs` on Windows); `path`, `root` and `output` are absolute. The one exception is `relative_path`, which has `/` everywhere: use it to tell which file an entry is, and `display_path` only to show it ([Path separators](#path-separators)). A file whose `path` is `null` has a name that is not valid Unicode; `display_path` still tells the user which one it is.
