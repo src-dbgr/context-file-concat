@@ -20,7 +20,8 @@ use crate::format::{Part, Summary};
 use crate::read_ahead::{read_ahead, Limits, Probed, Source};
 use crate::tree_generator::shown_name_len;
 use crate::{
-    CancellationToken, CoreError, FileItem, Format, Header, TreeGenerator, DEFAULT_MAX_FILE_SIZE,
+    CancellationToken, ChangesSection, CoreError, FileItem, Format, Header, TreeGenerator,
+    DEFAULT_MAX_FILE_SIZE,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -95,11 +96,17 @@ pub enum SkipReason {
     /// block in the document; the reason is for the [`Report`](crate::Report) of
     /// a run.
     VcsMetadata,
+    /// The file has changed by being deleted, and the run was asked for the
+    /// changed files (`Concat::changed`, with the feature `git`): there is no
+    /// content to embed. It has no block in the document, which names it in its
+    /// list of changes; the reason is for the [`Report`](crate::Report) of a run.
+    Deleted,
 }
 
 impl SkipReason {
     /// The name of the reason: `binary`, `too_large`, `unreadable`, `directory`,
-    /// `link_out_of_project`, `special_file`, `ignored` or `vcs_metadata`.
+    /// `link_out_of_project`, `special_file`, `ignored`, `vcs_metadata` or
+    /// `deleted`.
     /// It is what the format [`Xml`](Format::Xml) writes and what the feature
     /// `serde` writes.
     pub fn name(&self) -> &'static str {
@@ -112,6 +119,7 @@ impl SkipReason {
             SkipReason::SpecialFile => "special_file",
             SkipReason::Ignored => "ignored",
             SkipReason::VcsMetadata => "vcs_metadata",
+            SkipReason::Deleted => "deleted",
         }
     }
 
@@ -135,6 +143,8 @@ impl SkipReason {
             SkipReason::Ignored => "[IGNORED DIRECTORY - NO CONTENT]".to_string(),
             // Nor this: it is not read.
             SkipReason::VcsMetadata => "[VERSION CONTROL METADATA - CONTENT SKIPPED]".to_string(),
+            // Nor this: a file that is gone has no block.
+            SkipReason::Deleted => "[DELETED - NO CONTENT]".to_string(),
         }
     }
 }
@@ -366,6 +376,21 @@ pub(crate) fn decode_text(file_path: &Path, bytes: Vec<u8>) -> Option<String> {
     })
 }
 
+/// Decodes bytes that are known to be text (pure, no IO): by the rule of
+/// [`decode_text`], without its question whether they are text at all. For text
+/// that is made of the content of files and is none itself (a diff).
+#[cfg_attr(not(feature = "git"), allow(dead_code))]
+pub(crate) fn decode_any_text(bytes: Vec<u8>) -> String {
+    let bytes = match String::from_utf8(bytes) {
+        Ok(text) => return text,
+        Err(error) => error.into_bytes(),
+    };
+    match guess_encoding(&bytes) {
+        TextEncoding::Utf8 => String::from_utf8_lossy(&bytes).into_owned(),
+        TextEncoding::Windows1252 => decode_windows_1252(&bytes),
+    }
+}
+
 /// What text that is not valid UTF-8 as a whole is taken to be.
 #[derive(Debug, PartialEq, Eq)]
 enum TextEncoding {
@@ -592,6 +617,11 @@ pub struct GenerationRequest {
     /// What the document says about itself at its beginning. Default:
     /// [`Header::Now`].
     pub header: Header,
+    /// What the document says about the changes of its files, after the tree and
+    /// before the files: made by a run over the changed files (`Concat::changed`,
+    /// with the feature `git`). Default: `None`, the document says nothing about
+    /// changes.
+    pub changes: Option<ChangesSection>,
 }
 
 impl GenerationRequest {
@@ -611,7 +641,28 @@ impl GenerationRequest {
             expected_output_size: 0,
             format: Format::default(),
             header: Header::default(),
+            changes: None,
         }
+    }
+
+    /// Sets [`Self::changes`].
+    pub fn with_changes(mut self, changes: ChangesSection) -> Self {
+        self.changes = Some(changes);
+        self
+    }
+
+    /// What [`Self::changes`] adds to the document in the format of the request,
+    /// in bytes.
+    pub(crate) fn size_of_changes(&self) -> u64 {
+        let renderer = self.format.renderer();
+        self.changes.as_ref().map_or(0, |changes| {
+            let list = renderer.changes(&changes.lines).len();
+            let diff = changes
+                .diff
+                .as_deref()
+                .map_or(0, |diff| renderer.diff(diff).len());
+            (list + diff) as u64
+        })
     }
 
     /// The document starts with a directory tree drawn from `items` (usually the
@@ -816,6 +867,7 @@ impl FileHandler {
             expected_output_size,
             format,
             header,
+            changes,
         } = request;
         let renderer = format.renderer();
 
@@ -843,6 +895,14 @@ impl FileHandler {
         }
         // The list has served its purpose; the files that follow can use the memory.
         drop(items_for_tree);
+
+        // What has changed, before the files as they are now.
+        if let Some(changes) = changes {
+            document.append(&renderer.changes(&changes.lines))?;
+            if let Some(diff) = &changes.diff {
+                document.append(&renderer.diff(diff))?;
+            }
+        }
 
         // The files are read ahead of the document, on several threads; the document
         // is put together here, in the order of the selection. However that ends, no

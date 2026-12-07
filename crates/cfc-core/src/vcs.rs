@@ -126,6 +126,13 @@ pub(crate) fn has_repository(directory: &Path) -> bool {
     directory.join(GIT).symlink_metadata().is_ok()
 }
 
+/// The entry of `directory` that makes it the root of a Git repository, if it has
+/// one: the directory of the repository, or the file that names it.
+#[cfg_attr(not(feature = "git"), allow(dead_code))]
+pub(crate) fn git_directory(directory: &Path) -> PathBuf {
+    directory.join(GIT)
+}
+
 /// Where the repository at `repository` (the root of a working tree) keeps the
 /// ignore rules that are not part of the project: `info/exclude` of its common
 /// directory, as git finds it. `None` if the `.git` entry names no repository.

@@ -32,6 +32,7 @@ All four are the same core, so the same selection gives the same document everyw
 - **Nothing that does not belong in a prompt**: `.git` and other version control metadata are never part of a document; binary and oversized files are left out and reported.
 - **Formats**: plain text, Markdown (fenced code blocks) or XML (CDATA), with or without the directory tree, and the token count in `cl100k_base`.
 - **Selections**: whole folders, single files, or a list of files and folders; filters by extension, name, content and glob patterns.
+- **What has changed** (`cfc`, the MCP server): only the files git reports as changed, in the working tree or since a tag, a branch or a commit, with what became of each and, on request, their diff. For a review, or to have the work at hand explained.
 
 ### Speed
 
@@ -170,9 +171,11 @@ cfc plan . --ext rs                                  # a dry run: which files, h
 cfc tokens context.txt                               # the tokens (cl100k_base) of a file
 git diff | cfc tokens                                # ... or of standard input
 git diff --name-only main | cfc . --files-from -     # the files a list names
+cfc . --changed --diff                               # what has changed since the last commit, with the diff
+cfc . --changed --since main -f markdown             # what the branch has changed since it left main
 ```
 
-- **Selection**: `.gitignore` is respected, also the ones above `ROOT` up to the root of its repository (`--no-ignore-files` to see everything but `.git`); `--file` and `--files-from` take files and directories; `--ignore`, `--include`, `--file`, `--files-from`, `--ext`, `--name`, `--grep`, `--case-sensitive`, `--max-file-size`.
+- **Selection**: `.gitignore` is respected, also the ones above `ROOT` up to the root of its repository (`--no-ignore-files` to see everything but `.git`); `--file` and `--files-from` take files and directories; `--ignore`, `--include`, `--file`, `--files-from`, `--ext`, `--name`, `--grep`, `--case-sensitive`, `--max-file-size`; `--changed` (with `--since REVISION` and `--diff`) for the files git reports as changed.
 - **Document**: `--format`, `--no-tree` or `--tree selection` (a tree of the selected files only), `--absolute`, `--no-header` or `--timestamp` (for a document that is the same on every run), `--max-output`.
 - **Streams**: the document goes to standard output or to `-o FILE`, a one-line summary to standard error (`-q` leaves it out). The document is streamed, also with `--tokens`: memory stays small however large it is (see [Speed](#speed)).
 - **`-o FILE` is atomic**: the file is replaced only by a complete document. After a failure, Ctrl-C or SIGTERM there is no partial file. A `FILE` inside the project is left out of the document, so `cfc . -o context.txt` can be run again and again.
@@ -237,6 +240,7 @@ claude mcp add cfc -- cfc-mcp --root ~/src/app        # ... or for a directory t
 (The second form is what Claude Desktop, Cursor and other clients take as their configuration.)
 
 - **Read-only**: no tool writes, changes or deletes anything; the document is returned, not written to a file.
+- **What has changed**: on a server started with `--git`, `changed` (with `since` and `diff`) narrows `plan` and `concat` down to the files git reports as changed. For that, and for nothing else, the server runs git: read-only, in a repository inside its roots, without the configuration of the user and without the filters of the repository. Without `--git` the server starts no process.
 - **Scoped**: the tools read only inside the directories given with `--root` (default: the working directory). A path is followed step by step and refused at the first step out of them, so a path outside gets the same answer whether it exists or not. Inside a project no symbolic link is followed out of it, nothing but regular files is opened, and no ignore rules are read from outside.
 - **Bounded**: an answer larger than `--max-output` (default `4M`; the document and the list of its files count) is refused with a hint to narrow the selection, instead of flooding the context of the agent.
 - **Cancellable**: a request the client cancels, and a client that goes away, end the run they started. A client that asks for it is sent the progress of a run.

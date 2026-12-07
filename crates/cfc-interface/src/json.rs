@@ -15,7 +15,7 @@
 //! gives them ([`Format::name`], [`SkipReason::name`]).
 
 use crate::error::Failure;
-use cfc_core::{ConcatPlan, Format, Report, ReportedFile, SkipReason};
+use cfc_core::{Change, ConcatPlan, Format, Report, ReportedFile, SkipReason};
 use serde::Serialize;
 use std::path::{Component, Path};
 
@@ -250,6 +250,35 @@ pub struct FileEntry {
     pub in_document: bool,
     /// Why the content of the file is not in the document; `null` if it is.
     pub skipped: Option<Skipped>,
+    /// What became of the file, for a run over the changed files. No other run
+    /// writes the field: a list of files is as long as it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change: Option<ChangeEntry>,
+}
+
+/// What became of a file that has changed.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ChangeEntry {
+    /// `added`, `modified`, `deleted`, `renamed`, `untracked`; more may follow.
+    pub kind: &'static str,
+    /// The path the file had before, from the root with `/` between its names (as
+    /// `relative_path`), for `renamed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+}
+
+impl ChangeEntry {
+    /// The entry of `change`, a change of a file of the project at `root`.
+    pub fn new(root: &Path, change: &Change) -> Self {
+        Self {
+            kind: change.kind.name(),
+            from: change
+                .renamed_from
+                .as_deref()
+                .and_then(|from| relative_path(root, from)),
+        }
+    }
 }
 
 /// Why the content of a file is not in the document.
@@ -257,7 +286,7 @@ pub struct FileEntry {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Skipped {
     /// `binary`, `too_large`, `unreadable`, `directory`, `link_out_of_project`,
-    /// `special_file`, `ignored`, `vcs_metadata`; more may follow.
+    /// `special_file`, `ignored`, `vcs_metadata`, `deleted`; more may follow.
     pub reason: &'static str,
     /// The size of the file in bytes, for `too_large`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -423,6 +452,10 @@ impl FileEntry {
             size: file.size,
             in_document: file.in_document,
             skipped: file.skipped.as_ref().map(Skipped::from),
+            change: file
+                .change
+                .as_ref()
+                .map(|change| ChangeEntry::new(root, change)),
         }
     }
 }

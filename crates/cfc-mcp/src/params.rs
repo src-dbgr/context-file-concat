@@ -16,7 +16,7 @@
 use crate::roots::AllowedRoots;
 use cfc_core::{Format, Header, TreeScope};
 use cfc_interface::error::Failure;
-use cfc_interface::options::RunOptions;
+use cfc_interface::options::{changed_files, tree_scope, RunOptions};
 use rmcp::model::JsonObject;
 use rmcp::schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
 use serde::de::DeserializeOwned;
@@ -110,6 +110,36 @@ macro_rules! selection_params {
             #[serde(default)]
             pub files: Option<Vec<String>>,
 
+            /// Take only files that have changed, as git tells them: what differs
+            /// from the last commit in the working tree (staged or not), and new
+            /// files git has not been told about and does not ignore. For a review
+            /// of the work at hand. The result says what became of each file
+            /// (`change.kind`: `added`, `modified`, `renamed` with `change.from`,
+            /// `untracked`, or `deleted`, which has no content and is reported
+            /// with `skipped.reason`: `deleted`), and the document lists the
+            /// changes. The other filters still apply. `root` has to lie in a git
+            /// repository that begins inside the directories the server serves.
+            /// Only on a server that was started with `--git` (the server
+            /// instructions say whether it was): the server runs git for this.
+            #[serde(default)]
+            pub changed: bool,
+
+            /// With `changed`: tell the changes from this revision instead of the
+            /// last commit: a tag, a branch or a commit (`v1.2.0`, `main`,
+            /// `HEAD~3`). The changes are what the work has changed since it left
+            /// that revision, committed or not (for a branch: since the merge base
+            /// with it).
+            #[serde(default)]
+            pub since: Option<String>,
+
+            /// With `changed`: show how the files have changed as well, as a
+            /// unified diff in the document (after the list of the changes; the
+            /// files follow as they are now). Deleted files are part of it; files
+            /// git has not been told about have nothing to be compared with. The
+            /// size a `plan` estimates does not include the diff.
+            #[serde(default)]
+            pub diff: bool,
+
             /// Leave out files larger than this many bytes. Default: 20 MiB.
             #[serde(default)]
             pub max_file_size: Option<u64>,
@@ -124,11 +154,12 @@ macro_rules! selection_params {
             #[serde(default = "on")]
             pub tree: bool,
 
-            /// What the directory tree shows: `project` (the default: every entry
-            /// of the project, whatever is selected, so the tree is as large as
-            /// the project) or `selection` (only the files of the document and the
-            /// directories that lead to them). Ask for `selection` when you name a
-            /// few files of a large project.
+            /// What the directory tree shows: `project` (every entry of the
+            /// project, whatever is selected, so the tree is as large as the
+            /// project) or `selection` (only the files of the document and the
+            /// directories that lead to them). Default: `project`, and `selection`
+            /// with `changed`. Ask for `selection` when you name a few files of a
+            /// large project.
             #[serde(default)]
             pub tree_scope: TreeScopeParam,
 
@@ -181,6 +212,7 @@ options.keep_to_project = true;
 options.parent_ignore_files_within = Some(roots.boundary().clone());
 options.include = self.include.clone();
 options.files = files;
+options.changed = changed_files(self.changed, self.since.as_deref(), self.diff)?;
 options.extensions = self.extensions.clone();
 options.name_contains = self.name_contains.clone();
 options.content_contains = self.content_contains.clone();
@@ -188,7 +220,7 @@ options.case_sensitive = self.case_sensitive;
 options.max_file_size = self.max_file_size;
 options.binary_markers = self.binary_markers;
 options.tree = self.tree;
-options.tree_scope = self.tree_scope.0;
+options.tree_scope = tree_scope(self.tree_scope.0, self.changed);
 options.tree_ignore = self.tree_ignore.clone();
 options.prune_empty_dirs = self.prune_empty_dirs;
 options.relative_paths = !self.absolute_paths;
@@ -267,13 +299,17 @@ impl JsonSchema for FormatParam {
 
 /// What the directory tree shows, by the names the core gives the scopes: what the
 /// core reads is what is accepted, and what it lists is what the schema names.
+/// `None` if the call does not say: what the tree shows then depends on the call
+/// (`cfc_interface::options::tree_scope`), so the schema names no default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct TreeScopeParam(pub TreeScope);
+pub struct TreeScopeParam(pub Option<TreeScope>);
 
 impl<'de> Deserialize<'de> for TreeScopeParam {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let name = String::deserialize(deserializer)?;
-        name.parse().map(Self).map_err(serde::de::Error::custom)
+        name.parse()
+            .map(|scope| Self(Some(scope)))
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -291,7 +327,6 @@ impl JsonSchema for TreeScopeParam {
         json_schema!({
             "type": "string",
             "enum": names,
-            "default": TreeScope::default().name(),
         })
     }
 }
@@ -337,6 +372,7 @@ mod tests {
             "files": null,
             "name_contains": null,
             "content_contains": null,
+            "since": null,
             "max_file_size": null,
             "max_output_bytes": null,
         }))
@@ -398,6 +434,9 @@ mod tests {
             "case_sensitive": true,
             "use_ignore_files": false,
             "files": ["src/main.rs"],
+            "changed": true,
+            "since": "v1",
+            "diff": true,
             "max_file_size": 1024,
             "format": "xml",
             "tree": false,
@@ -417,6 +456,11 @@ mod tests {
             options.parent_ignore_files_within = Some(roots.boundary().clone());
             options.include = vec!["src/".to_string()];
             options.files = Some(vec![PathBuf::from("src/main.rs")]);
+            options.changed = Some(
+                cfc_core::ChangedFiles::in_working_tree()
+                    .since("v1")
+                    .with_diff(true),
+            );
             options.extensions = vec!["rs".to_string()];
             options.name_contains = Some("main".to_string());
             options.content_contains = Some("fn".to_string());
@@ -473,6 +517,38 @@ mod tests {
         assert!(of_concat.is_err());
         assert!(from_value::<CountTokensParams>(json!({})).is_err());
         assert!(from_value::<CountTokensParams>(json!({"text": "a", "more": 1})).is_err());
+    }
+
+    /// What says something about the changed files needs them: asked for without
+    /// them, it is a mistake the caller is told.
+    #[test]
+    fn the_revision_and_the_diff_need_the_changed_files() {
+        let (_dir, _, roots) = served();
+        for arguments in [json!({"since": "main"}), json!({"diff": true})] {
+            let plan: PlanParams = from_value(arguments.clone()).unwrap();
+            let error = plan.run_options(&roots).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Usage, "{arguments}");
+            assert!(
+                error.message.contains("needs `changed`"),
+                "{}",
+                error.message
+            );
+        }
+        let plan: PlanParams = from_value(json!({"changed": true})).unwrap();
+        let options = plan.run_options(&roots).unwrap();
+        assert_eq!(
+            options.changed,
+            Some(cfc_core::ChangedFiles::in_working_tree())
+        );
+        // The tree of such a run is that of the selection, unless the call says
+        // otherwise.
+        assert_eq!(options.tree_scope, TreeScope::Selection);
+        let plan: PlanParams =
+            from_value(json!({"changed": true, "tree_scope": "project"})).unwrap();
+        assert_eq!(
+            plan.run_options(&roots).unwrap().tree_scope,
+            TreeScope::Project
+        );
     }
 
     #[test]
