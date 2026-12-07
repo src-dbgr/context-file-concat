@@ -11,7 +11,7 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
       "readOnlyHint": true,
       "title": "Concatenate files into a document"
     },
-    "description": "Concatenates the text files of a project directory into one document for a language model and returns it: the directory tree of the project, then every selected file under its path. The second text block of the result is a JSON summary of the run: the files in the document, the files left out and why, its size, and its token count if `count_tokens` is set. Respects .gitignore, leaves out binary files. Fails with the error kind `output_too_large` if the answer (the document and the summary with its list of files) would be larger than the output limit of the server (or `max_output_bytes`): call `plan` with the same arguments first to see the size and to narrow the selection. Read-only: the document is returned, nothing is written to disk.",
+    "description": "Concatenates the text files of a project directory into one document for a language model and returns it: the directory tree of the project, then every selected file under its path. The second text block of the result is a JSON summary of the run: the files in the document, the files left out and why, its size, and its token count if `count_tokens` is set. Respects .gitignore, leaves out binary files. With `changed` the document holds only the files that have changed (in the working tree, or since a revision: `since`) and lists the changes; with `diff` it shows their unified diff as well: for a review of the work at hand. Fails with the error kind `output_too_large` if the answer (the document and the summary with its list of files) would be larger than the output limit of the server (or `max_output_bytes`): call `plan` with the same arguments first to see the size and to narrow the selection. Read-only: the document is returned, nothing is written to disk.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -31,6 +31,11 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
           "description": "Whether `name_contains` and `content_contains` tell upper case from lower case.",
           "type": "boolean"
         },
+        "changed": {
+          "default": false,
+          "description": "Take only files that have changed, as git tells them: what differs from the last commit in the working tree (staged or not), and new files git has not been told about and does not ignore. For a review of the work at hand. The result says what became of each file (`change.kind`: `added`, `modified`, `renamed` with `change.from`, `untracked`, or `deleted`, which has no content and is reported with `skipped.reason`: `deleted`), and the document lists the changes. The other filters still apply. `root` has to lie in a git repository that begins inside the directories the server serves.",
+          "type": "boolean"
+        },
         "content_contains": {
           "description": "Take only files whose content contains this text (plain text, not a regular expression). This reads the files.",
           "type": "string"
@@ -38,6 +43,11 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
         "count_tokens": {
           "default": false,
           "description": "Whether the tokens of the document are counted (cl100k_base) and reported in the summary of the run.",
+          "type": "boolean"
+        },
+        "diff": {
+          "default": false,
+          "description": "With `changed`: show how the files have changed as well, as a unified diff in the document (after the list of the changes; the files follow as they are now). Deleted files are part of it; files git has not been told about have nothing to be compared with.",
           "type": "boolean"
         },
         "extensions": {
@@ -109,6 +119,10 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
           "description": "The project directory: an absolute path, or one relative to the first directory the server serves. It has to lie inside one of the directories the server serves (the server instructions name them). Default: the first of them.",
           "type": "string"
         },
+        "since": {
+          "description": "With `changed`: tell the changes from this revision instead of the last commit: a tag, a branch or a commit (`v1.2.0`, `main`, `HEAD~3`). The changes are what the work has changed since it left that revision, committed or not (for a branch: since the merge base with it).",
+          "type": "string"
+        },
         "tree": {
           "default": true,
           "description": "Whether the document begins with a directory tree.",
@@ -142,6 +156,23 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
     "name": "concat",
     "outputSchema": {
       "$defs": {
+        "ChangeEntry": {
+          "properties": {
+            "from": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
         "ConcatCounts": {
           "properties": {
             "embedded": {
@@ -159,6 +190,16 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
         },
         "FileEntry": {
           "properties": {
+            "change": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ChangeEntry"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "display_path": {
               "type": "string"
             },
@@ -417,7 +458,7 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
       "readOnlyHint": true,
       "title": "Plan a document"
     },
-    "description": "Lists what a `concat` call with the same arguments would do, without generating the document: every file of the project directory that passes the filters (path, size, whether it would be in the document, and if not why: binary, too_large, link_out_of_project, special_file, ignored, vcs_metadata), and the size the document would have (`estimated_bytes`). Respects .gitignore. The scan looks at the beginning of each file to tell text from binary; files are read in full only if `content_contains` is set. Call this first: check `estimated_bytes` against the output limit of the server, and narrow the selection (include, extensions, ignore, files) until the document is as small as you need it. The list itself counts against the limit too: a project of very many files has to be narrowed down to be listed. Read-only.",
+    "description": "Lists what a `concat` call with the same arguments would do, without generating the document: every file of the project directory that passes the filters (path, size, whether it would be in the document, and if not why: binary, too_large, link_out_of_project, special_file, ignored, vcs_metadata, deleted), and the size the document would have (`estimated_bytes`). Respects .gitignore. With `changed` only the files git reports as changed (in the working tree, or since a revision: `since`), each with what became of it (`change`). The scan looks at the beginning of each file to tell text from binary; files are read in full only if `content_contains` is set. Call this first: check `estimated_bytes` against the output limit of the server, and narrow the selection (include, extensions, ignore, files) until the document is as small as you need it. The list itself counts against the limit too: a project of very many files has to be narrowed down to be listed. Read-only.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -437,9 +478,19 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
           "description": "Whether `name_contains` and `content_contains` tell upper case from lower case.",
           "type": "boolean"
         },
+        "changed": {
+          "default": false,
+          "description": "Take only files that have changed, as git tells them: what differs from the last commit in the working tree (staged or not), and new files git has not been told about and does not ignore. For a review of the work at hand. The result says what became of each file (`change.kind`: `added`, `modified`, `renamed` with `change.from`, `untracked`, or `deleted`, which has no content and is reported with `skipped.reason`: `deleted`), and the document lists the changes. The other filters still apply. `root` has to lie in a git repository that begins inside the directories the server serves.",
+          "type": "boolean"
+        },
         "content_contains": {
           "description": "Take only files whose content contains this text (plain text, not a regular expression). This reads the files.",
           "type": "string"
+        },
+        "diff": {
+          "default": false,
+          "description": "With `changed`: show how the files have changed as well, as a unified diff in the document (after the list of the changes; the files follow as they are now). Deleted files are part of it; files git has not been told about have nothing to be compared with.",
+          "type": "boolean"
         },
         "extensions": {
           "default": [],
@@ -505,6 +556,10 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
           "description": "The project directory: an absolute path, or one relative to the first directory the server serves. It has to lie inside one of the directories the server serves (the server instructions name them). Default: the first of them.",
           "type": "string"
         },
+        "since": {
+          "description": "With `changed`: tell the changes from this revision instead of the last commit: a tag, a branch or a commit (`v1.2.0`, `main`, `HEAD~3`). The changes are what the work has changed since it left that revision, committed or not (for a branch: since the merge base with it).",
+          "type": "string"
+        },
         "tree": {
           "default": true,
           "description": "Whether the document begins with a directory tree.",
@@ -538,8 +593,35 @@ expression: "portable(&listed[\"tools\"], &fixture.base)"
     "name": "plan",
     "outputSchema": {
       "$defs": {
+        "ChangeEntry": {
+          "properties": {
+            "from": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
         "FileEntry": {
           "properties": {
+            "change": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ChangeEntry"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "display_path": {
               "type": "string"
             },

@@ -16,7 +16,7 @@
 use crate::roots::AllowedRoots;
 use cfc_core::{Format, Header, TreeScope};
 use cfc_interface::error::Failure;
-use cfc_interface::options::RunOptions;
+use cfc_interface::options::{changed_files, RunOptions};
 use rmcp::model::JsonObject;
 use rmcp::schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
 use serde::de::DeserializeOwned;
@@ -110,6 +110,33 @@ macro_rules! selection_params {
             #[serde(default)]
             pub files: Option<Vec<String>>,
 
+            /// Take only files that have changed, as git tells them: what differs
+            /// from the last commit in the working tree (staged or not), and new
+            /// files git has not been told about and does not ignore. For a review
+            /// of the work at hand. The result says what became of each file
+            /// (`change.kind`: `added`, `modified`, `renamed` with `change.from`,
+            /// `untracked`, or `deleted`, which has no content and is reported
+            /// with `skipped.reason`: `deleted`), and the document lists the
+            /// changes. The other filters still apply. `root` has to lie in a git
+            /// repository that begins inside the directories the server serves.
+            #[serde(default)]
+            pub changed: bool,
+
+            /// With `changed`: tell the changes from this revision instead of the
+            /// last commit: a tag, a branch or a commit (`v1.2.0`, `main`,
+            /// `HEAD~3`). The changes are what the work has changed since it left
+            /// that revision, committed or not (for a branch: since the merge base
+            /// with it).
+            #[serde(default)]
+            pub since: Option<String>,
+
+            /// With `changed`: show how the files have changed as well, as a
+            /// unified diff in the document (after the list of the changes; the
+            /// files follow as they are now). Deleted files are part of it; files
+            /// git has not been told about have nothing to be compared with.
+            #[serde(default)]
+            pub diff: bool,
+
             /// Leave out files larger than this many bytes. Default: 20 MiB.
             #[serde(default)]
             pub max_file_size: Option<u64>,
@@ -181,6 +208,7 @@ options.keep_to_project = true;
 options.parent_ignore_files_within = Some(roots.boundary().clone());
 options.include = self.include.clone();
 options.files = files;
+options.changed = changed_files(self.changed, self.since.as_deref(), self.diff)?;
 options.extensions = self.extensions.clone();
 options.name_contains = self.name_contains.clone();
 options.content_contains = self.content_contains.clone();
@@ -337,6 +365,7 @@ mod tests {
             "files": null,
             "name_contains": null,
             "content_contains": null,
+            "since": null,
             "max_file_size": null,
             "max_output_bytes": null,
         }))
@@ -398,6 +427,9 @@ mod tests {
             "case_sensitive": true,
             "use_ignore_files": false,
             "files": ["src/main.rs"],
+            "changed": true,
+            "since": "v1",
+            "diff": true,
             "max_file_size": 1024,
             "format": "xml",
             "tree": false,
@@ -417,6 +449,11 @@ mod tests {
             options.parent_ignore_files_within = Some(roots.boundary().clone());
             options.include = vec!["src/".to_string()];
             options.files = Some(vec![PathBuf::from("src/main.rs")]);
+            options.changed = Some(
+                cfc_core::ChangedFiles::in_working_tree()
+                    .since("v1")
+                    .with_diff(true),
+            );
             options.extensions = vec!["rs".to_string()];
             options.name_contains = Some("main".to_string());
             options.content_contains = Some("fn".to_string());
@@ -473,6 +510,28 @@ mod tests {
         assert!(of_concat.is_err());
         assert!(from_value::<CountTokensParams>(json!({})).is_err());
         assert!(from_value::<CountTokensParams>(json!({"text": "a", "more": 1})).is_err());
+    }
+
+    /// What says something about the changed files needs them: asked for without
+    /// them, it is a mistake the caller is told.
+    #[test]
+    fn the_revision_and_the_diff_need_the_changed_files() {
+        let (_dir, _, roots) = served();
+        for arguments in [json!({"since": "main"}), json!({"diff": true})] {
+            let plan: PlanParams = from_value(arguments.clone()).unwrap();
+            let error = plan.run_options(&roots).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Usage, "{arguments}");
+            assert!(
+                error.message.contains("needs `changed`"),
+                "{}",
+                error.message
+            );
+        }
+        let plan: PlanParams = from_value(json!({"changed": true})).unwrap();
+        assert_eq!(
+            plan.run_options(&roots).unwrap().changed,
+            Some(cfc_core::ChangedFiles::in_working_tree())
+        );
     }
 
     #[test]

@@ -1695,3 +1695,148 @@ fn the_command_line_is_answered_without_serving() {
         "{stderr}"
     );
 }
+
+// --- the changed files ---------------------------------------------------------
+
+/// The project of the fixture as a repository with one commit, and a working tree
+/// in which a file was modified, one deleted and one added. `None` on a machine
+/// without git.
+fn changed(fixture: &Fixture) -> Option<cfc_test_support::repository::Repository> {
+    let repository = cfc_test_support::repository::Repository::init(&fixture.project())?;
+    repository.commit_all("first");
+    repository.write("notes.txt", "main points\nand more\n");
+    fs::remove_file(fixture.project().join("docs/guide.md")).unwrap();
+    repository.write("src/new.rs", "fn new() {}\n");
+    Some(repository)
+}
+
+/// The files of a result with what became of each.
+fn changes(result: &Value) -> Vec<String> {
+    result["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| {
+            format!(
+                "{} {}",
+                file["change"]["kind"].as_str().unwrap(),
+                file["relative_path"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn the_changed_files_are_told_as_git_tells_them() {
+    let fixture = Fixture::new();
+    if changed(&fixture).is_none() {
+        return;
+    }
+    let project = fixture.project();
+    let mut client = fixture.client();
+    let expected = [
+        "deleted docs/guide.md",
+        "modified notes.txt",
+        "untracked src/new.rs",
+    ];
+
+    let planned = client.call("plan", json!({"root": "project", "changed": true}));
+    let (_, plan) = planned.succeeded();
+    assert_eq!(changes(plan), expected);
+    assert_eq!(plan["files"][0]["skipped"], json!({"reason": "deleted"}));
+    assert_eq!(plan["counts"], json!({"selected": 2, "left_out": 1}));
+
+    // The document is that of the facade for the same options, in every format.
+    for format in Format::ALL {
+        let arguments = json!({
+            "root": "project",
+            "changed": true,
+            "diff": true,
+            "tree": false,
+            "format": format.name(),
+        });
+        let called = client.call("concat", arguments);
+        let (texts, result) = called.succeeded();
+        let of_the_facade = facade(&project)
+            .changed(cfc_core::ChangedFiles::in_working_tree().with_diff(true))
+            .format(*format)
+            .tree(false)
+            .run()
+            .unwrap();
+        assert_eq!(texts, [of_the_facade.document.as_str()], "{format}");
+        assert!(texts[0].contains("+and more\n"), "{}", texts[0]);
+        assert!(texts[0].contains("-# Guide\n"), "{}", texts[0]);
+        assert_eq!(changes(result), expected);
+    }
+
+    // A project below the root of its repository, which the server serves.
+    let called = client.call("plan", json!({"root": "project/src", "changed": true}));
+    assert_eq!(changes(called.succeeded().1), ["untracked new.rs"]);
+    let called = client.call(
+        "plan",
+        json!({"root": "project", "changed": true, "since": "HEAD", "extensions": ["txt"]}),
+    );
+    assert_eq!(changes(called.succeeded().1), ["modified notes.txt"]);
+
+    // What names no commit, and what would be an option of git.
+    for revision in ["nope", "-x", "--output=written.txt"] {
+        let called = client.call(
+            "concat",
+            json!({"root": "project", "changed": true, "since": revision, "diff": true}),
+        );
+        let (_, hint) = called.failed("invalid_revision");
+        assert!(hint.is_some_and(|hint| hint.contains("`since`")));
+    }
+    assert!(!project.join("written.txt").exists());
+    // The revision and the diff are about the changed files.
+    for arguments in [json!({"since": "HEAD"}), json!({"diff": true})] {
+        let called = client.call("plan", arguments);
+        let (error, _) = called.failed("usage");
+        assert!(error["message"]
+            .as_str()
+            .unwrap()
+            .contains("needs `changed`"));
+    }
+    // A directory in no repository the server serves.
+    let called = client.call("plan", json!({"changed": true}));
+    let (error, hint) = called.failed("git");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Not in a git repository that begins where this run may read"),
+        "{error}"
+    );
+    assert!(hint.is_some_and(|hint| hint.contains("`changed` asks git")));
+}
+
+/// The server does not look for a repository above what it serves, and one that
+/// was told not to run git runs none.
+#[test]
+fn git_is_asked_only_where_the_server_reads_and_only_if_it_may() {
+    let fixture = Fixture::new();
+    if changed(&fixture).is_none() {
+        return;
+    }
+    // The repository begins above the served directory.
+    let mut client = Client::start(&[&fixture.project().join("src")]);
+    let called = client.call("plan", json!({"changed": true}));
+    let (error, _) = called.failed("git");
+    assert!(error["path"].as_str().unwrap().ends_with("src"), "{error}");
+    // Without the argument the call is what it was.
+    let called = client.call("plan", json!({}));
+    assert_eq!(called.succeeded().1["counts"]["selected"], 3);
+    drop(client);
+
+    let (mut client, _) = Client::start_with(&[&fixture.served()], &["--no-git"]);
+    for tool in ["plan", "concat"] {
+        let called = client.call(tool, json!({"root": "project", "changed": true}));
+        let (error, _) = called.failed("usage");
+        assert!(
+            error["message"].as_str().unwrap().contains("--no-git"),
+            "{error}"
+        );
+    }
+    let called = client.call("plan", json!({"root": "project"}));
+    assert!(called.succeeded().1["files"].as_array().unwrap().len() > 3);
+}

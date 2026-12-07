@@ -44,7 +44,7 @@ fn run_of(project: &ProjectArgs, context: &Context) -> Result<Concat<'static>, F
     };
     let diagnostics = context.diagnostics;
     Ok(project
-        .run_options(listed_files)
+        .run_options(listed_files)?
         .to_concat(&context.cancel)
         .on_progress(move |progress| diagnostics.progress(progress)))
 }
