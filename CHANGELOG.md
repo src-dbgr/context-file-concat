@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **A file name with a line feed no longer breaks the plain format or the list of `cfc plan`.** 0.7.0 escaped control characters in the names of the directory tree; the path that heads the block of a file in the plain format, and the lines `cfc plan` writes (the files on standard output, `left out (...)` on standard error), still wrote a path with a line feed in it on two lines, the second of which read like a path of its own. Both now write the path by the rule of the tree (`sub/new\nline.txt` for a name with a line feed; `\r`, `\t`, `\u{1b}`, the Unicode line and paragraph separators), so a file is one heading line and one line of a plan. The rule is one function of the core, now public (`cfc_core::on_one_line`), which the tree, the plain format and `cfc` share. Paths without such characters are unchanged, byte for byte; Markdown and XML were safe already and are unchanged; the JSON (`path`, `relative_path`, `display_path`) keeps the paths as they are.
+
 ## [0.7.0] - 2026-12-06
 
 ### Highlights

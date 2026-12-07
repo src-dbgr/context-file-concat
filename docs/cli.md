@@ -113,7 +113,7 @@ project/
 
 `--tree-ignore` hides from either tree; `--prune-empty-dirs` has nothing to prune in the tree of a selection; `--no-tree` leaves the tree out and cannot be combined with `--tree`.
 
-An entry is one line of the tree, in every format, whatever its name holds: a control character in a name (a file name may hold a line feed, or an escape sequence for a terminal) is shown escaped (`new\nline.txt`, `\r`, `\t`, `\u{1b}`), and so are the Unicode line and paragraph separators. The tree is for a reader; the name of a file as it is comes from `files[].path` and `relative_path` of the JSON. (The path that heads the block of a file is another matter: Markdown shows a line break in it as a space, XML as a character reference, and the plain format, which escapes nothing, as it is.)
+An entry is one line of the tree, in every format, whatever its name holds: a control character in a name (a file name may hold a line feed, or an escape sequence for a terminal) is shown escaped (`new\nline.txt`, `\r`, `\t`, `\u{1b}`), and so are the Unicode line and paragraph separators. The tree is for a reader; the name of a file as it is comes from `files[].path` and `relative_path` of the JSON. (The path that heads the block of a file is one line in every format as well: the plain format shows a control character in it the way the tree does (`sub/new\nline.txt`), Markdown shows a line break as a space, XML as a character reference. `display_path` in the JSON is the path as it is, unescaped.)
 
 #### What a run of named files costs
 
@@ -132,7 +132,7 @@ cfc plan . --ext rs               # the files of the document, one per line
 cfc plan . --json | jq .estimated_bytes
 ```
 
-Without `--json` the files the document would have a block for go to standard output, one per line, as the document would name them; what is left out and why, and the summary with the estimated size, go to standard error.
+Without `--json` the files the document would have a block for go to standard output, one per line, as the document would name them; what is left out and why, and the summary with the estimated size, go to standard error. A file is one line also where its name holds a line feed or another control character: the path is written as the tree writes a name (`sub/new\nline.txt`, see [The directory tree](#the-directory-tree)), so the number of lines is the number of files. A tool that needs the paths as they are takes them from `--json`.
 
 The estimate is made from the sizes of the files and is slightly on the high side (a few bytes per file) for files that have not changed since. Whether a file can be read shows when it is read: a plan lists a selected file as embedded, the run reports what became of it.
 

@@ -911,9 +911,9 @@ impl FileHandler {
                 } else {
                     item.size
                 };
-                // The path as it is shown (at most the whole path) and the frame of
-                // the block.
-                (item.path.as_os_str().len() as u64)
+                // The path as it is shown (at most the whole path, on one line)
+                // and the frame of the block.
+                (shown_name_len(item.path.as_os_str()) as u64)
                     .saturating_add(overhead.file)
                     .saturating_add(body)
             })
