@@ -180,6 +180,7 @@
 #![warn(missing_docs)]
 
 mod boundary;
+mod budget;
 mod cancellation;
 mod changes;
 mod concat;

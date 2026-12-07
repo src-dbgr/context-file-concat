@@ -1,0 +1,780 @@
+//! The order of a budget, and what a run makes of one: documents that are counted
+//! with the counter of the crate, as a caller counts them.
+
+use super::*;
+use crate::token_counter::count_tokens;
+use crate::{Concat, ConcatPlan, Concatenation, Format, Header, Report, SkipReason, TreeScope};
+use std::fs;
+use tempfile::TempDir;
+
+/// The tokens of `text`, as a caller counts them.
+fn tokens(text: &str) -> u64 {
+    count_tokens(text, &CancellationToken::new()).unwrap() as u64
+}
+
+fn write(root: &Path, path: &str, content: impl AsRef<[u8]>) {
+    let file = root.join(path);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, content).unwrap();
+}
+
+/// Some lines of text that are about `topic`, `lines` of them.
+fn text(topic: &str, lines: usize) -> String {
+    (0..lines)
+        .map(|line| {
+            format!("{topic} line {line}: let value_{line} = compute({line}, \"{topic}\");\n")
+        })
+        .collect()
+}
+
+/// A project of sources, manifests, generated files and data, of many sizes and
+/// at several depths.
+fn project() -> (TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    write(&root, "README.md", text("readme", 12));
+    write(&root, "Cargo.toml", "[package]\nname = \"project\"\n");
+    write(&root, "Cargo.lock", text("lock", 40));
+    write(&root, "src/main.rs", text("main", 30));
+    write(&root, "src/lib.rs", text("lib", 8));
+    write(&root, "src/empty.rs", "");
+    write(&root, "src/deep/mod.rs", text("deep", 4));
+    write(&root, "src/deep/deeper/leaf.rs", text("leaf", 2));
+    write(&root, "src/ünïcödé.rs", "// Größe: 日本語 🙂\n");
+    write(&root, "data/numbers.csv", text("1,2,3", 25));
+    write(&root, "docs/guide.md", text("guide", 60));
+    write(&root, "docs/no line end.txt", "the last line has no end");
+    write(&root, "web/app.min.js", text("min", 20));
+    write(&root, "vendor/lib/code.rs", text("vendored", 3));
+    (dir, root)
+}
+
+fn concat(root: &Path) -> Concat<'static> {
+    Concat::new(root).header(Header::Timestamp("2026-12-05T14:03:11Z".to_string()))
+}
+
+fn relative(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap()
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn embedded(root: &Path, report: &Report) -> Vec<String> {
+    report
+        .files
+        .iter()
+        .filter(|file| file.in_document)
+        .map(|file| relative(root, &file.path))
+        .collect()
+}
+
+fn over_budget(root: &Path, report: &Report) -> Vec<String> {
+    report
+        .files
+        .iter()
+        .filter(|file| file.skipped == Some(SkipReason::OverBudget))
+        .map(|file| relative(root, &file.path))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// The order
+// ---------------------------------------------------------------------------
+
+#[test]
+fn files_a_tool_has_written_come_last() {
+    for path in [
+        "Cargo.lock",
+        "sub/yarn.lock",
+        "package-lock.json",
+        "PNPM-LOCK.yaml",
+        "go.sum",
+        "web/app.min.js",
+        "web/app.MIN.CSS",
+        "web/app.js.map",
+        "tests/__snapshots__/a.txt",
+        "tests/cli.snap",
+        "data.csv",
+        "events.jsonl",
+        "run.log",
+        "vendor/lib/code.rs",
+        "a/node_modules/b/index.js",
+        "Third_Party/x.c",
+        "dist/bundle.js",
+        "src/generated/schema.rs",
+    ] {
+        assert!(comes_last(Path::new(path)), "{path}");
+    }
+    for path in [
+        "Cargo.toml",
+        "src/main.rs",
+        "package.json",
+        "lock.rs",
+        "src/vendor.rs",
+        "src/distance/mod.rs",
+        "docs/log.md",
+        "minjs",
+        "",
+    ] {
+        assert!(!comes_last(Path::new(path)), "{path}");
+    }
+}
+
+#[test]
+fn the_order_is_named_then_written_by_hand_then_shallow_then_small_then_by_path() {
+    let root = Path::new("/p");
+    let files: Vec<PathBuf> = [
+        "/p/Cargo.lock",
+        "/p/README.md",
+        "/p/a.rs",
+        "/p/b.rs",
+        "/p/missing.rs",
+        "/p/src/deep/x.rs",
+        "/p/src/lib.rs",
+        "/p/src/named.rs",
+        "/p/vendor/v.rs",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .collect();
+    let sizes = [
+        Some(1),
+        Some(500),
+        Some(20),
+        Some(20),
+        None,
+        Some(1),
+        Some(900),
+        Some(10_000),
+        Some(1),
+    ];
+    let ordered = |named: &[&str]| -> Vec<String> {
+        order(root, &files, &sizes, |path| {
+            named.iter().any(|name| path == root.join(name))
+        })
+        .into_iter()
+        .map(|index| relative(root, &files[index]))
+        .collect()
+    };
+    assert_eq!(
+        ordered(&[]),
+        [
+            // Nearest to the root, by size, then by path; a file that is not
+            // there after those that are.
+            "a.rs",
+            "b.rs",
+            "README.md",
+            "missing.rs",
+            "src/lib.rs",
+            "src/named.rs",
+            "src/deep/x.rs",
+            // What a tool has written, by the same rules among themselves.
+            "Cargo.lock",
+            "vendor/v.rs",
+        ]
+    );
+    // What was named comes first, and is ordered by the same rules.
+    assert_eq!(
+        ordered(&["src/named.rs", "Cargo.lock"])[..3],
+        ["src/named.rs", "Cargo.lock", "a.rs"]
+    );
+    // The same files in another order of the selection: the same order.
+    let mut reversed = files.clone();
+    reversed.reverse();
+    let mut reversed_sizes = sizes;
+    reversed_sizes.reverse();
+    let again: Vec<String> = order(root, &reversed, &reversed_sizes, |_| false)
+        .into_iter()
+        .map(|index| relative(root, &reversed[index]))
+        .collect();
+    assert_eq!(again, ordered(&[]));
+}
+
+// ---------------------------------------------------------------------------
+// What a run makes of a budget
+// ---------------------------------------------------------------------------
+
+/// What the header and the tree of a document are, for the tests that go
+/// through all of them.
+#[derive(Debug, Clone, Copy)]
+struct Shape {
+    format: Format,
+    tree: Option<TreeScope>,
+    header: bool,
+}
+
+impl Shape {
+    fn all() -> Vec<Shape> {
+        let mut shapes = Vec::new();
+        for &format in Format::ALL {
+            for tree in [None, Some(TreeScope::Project), Some(TreeScope::Selection)] {
+                for header in [true, false] {
+                    shapes.push(Shape {
+                        format,
+                        tree,
+                        header,
+                    });
+                }
+            }
+        }
+        shapes
+    }
+
+    fn of(self, concat: Concat<'static>) -> Concat<'static> {
+        let concat = concat.format(self.format).tree(self.tree.is_some());
+        let concat = match self.tree {
+            Some(scope) => concat.tree_scope(scope),
+            None => concat,
+        };
+        match self.header {
+            true => concat,
+            false => concat.header(Header::None),
+        }
+    }
+}
+
+/// The run with `budget`, checked for what holds of every such run: the document
+/// is within its budget, its tokens are what the run says they are, the plan said
+/// the same, and every file that did not fit would not have fitted beside the
+/// files that are in the document.
+fn fitted(root: &Path, shape: Shape, budget: u64) -> Concatenation {
+    let run = || shape.of(concat(root)).token_budget(budget);
+    let plan: ConcatPlan<'_> = run().plan().unwrap();
+    let (planned_tokens, planned_size) = (plan.tokens(), plan.estimated_size());
+    assert_eq!(plan.token_budget(), Some(budget));
+    let expected = plan.expected_files().unwrap();
+    let output = plan.run().unwrap();
+
+    let counted = tokens(&output.document);
+    assert!(counted <= budget, "{shape:?}: {counted} of {budget} tokens");
+    assert_eq!(output.report.tokens, Some(counted), "{shape:?} at {budget}");
+    assert_eq!(planned_tokens, Some(counted), "{shape:?} at {budget}");
+    assert_eq!(planned_size, output.document.len() as u64);
+    assert_eq!(output.report.bytes, output.document.len() as u64);
+    assert_eq!(expected, output.report.files, "{shape:?} at {budget}");
+
+    // Another run is the same run.
+    let again = run().run().unwrap();
+    assert_eq!(again.document, output.document);
+    assert_eq!(again.report, output.report);
+
+    // What did not fit does not fit: the document of the files that are in it
+    // and of one more is over the budget, whichever that one is.
+    let taken: Vec<PathBuf> = output
+        .report
+        .files
+        .iter()
+        .filter(|file| file.in_document)
+        .map(|file| file.path.clone())
+        .collect();
+    for file in &output.report.files {
+        if file.skipped != Some(SkipReason::OverBudget) {
+            continue;
+        }
+        let with_it = shape
+            .of(concat(root))
+            .only_files(taken.iter().chain([&file.path]))
+            .run()
+            .unwrap();
+        assert!(
+            tokens(&with_it.document) > budget,
+            "{shape:?} at {budget}: {} would have fitted",
+            file.display_path
+        );
+    }
+    output
+}
+
+#[test]
+fn a_document_is_within_its_budget_and_holds_what_fits_in_every_format() {
+    let (_dir, root) = project();
+    for shape in Shape::all() {
+        let whole = shape.of(concat(&root)).run().unwrap();
+        let all = tokens(&whole.document);
+        let files = whole.report.files.len();
+
+        // A budget the whole document fits: the document, to the byte.
+        for budget in [all, all + 1, all * 3] {
+            let output = fitted(&root, shape, budget);
+            assert_eq!(output.document, whole.document, "{shape:?}");
+            assert_eq!(over_budget(&root, &output.report), [""; 0]);
+        }
+        // One token less, and a file is missing.
+        let output = fitted(&root, shape, all - 1);
+        assert_eq!(output.report.embedded().count(), files - 1, "{shape:?}");
+        assert_eq!(over_budget(&root, &output.report).len(), 1, "{shape:?}");
+
+        // Smaller and smaller budgets, down to one that takes no file.
+        let none = shape.of(concat(&root)).only_files([""; 0]).run().unwrap();
+        let none = tokens(&none.document);
+        let mut seen = std::collections::BTreeSet::new();
+        for budget in [
+            all * 3 / 4,
+            all / 2,
+            all / 3,
+            all / 5,
+            none + 60,
+            none + 12,
+            none,
+        ] {
+            if budget < none {
+                continue;
+            }
+            let output = fitted(&root, shape, budget);
+            seen.insert(output.report.embedded().count());
+            assert_eq!(output.report.files.len(), files, "{shape:?}");
+        }
+        assert!(seen.len() >= 3, "{shape:?}: {seen:?}");
+        assert!(seen.contains(&0), "{shape:?}: {seen:?}");
+    }
+}
+
+/// The token after the budget: with the tokens of the document as the budget the
+/// run is the same, and with one token less it takes another selection.
+#[test]
+fn a_budget_of_the_tokens_of_a_document_gives_that_document() {
+    let (_dir, root) = project();
+    for shape in Shape::all() {
+        let whole = tokens(&shape.of(concat(&root)).run().unwrap().document);
+        let first = fitted(&root, shape, whole / 2);
+        let used = first.report.tokens.unwrap();
+        let same = fitted(&root, shape, used);
+        assert_eq!(same.document, first.document, "{shape:?}");
+        let less = fitted(&root, shape, used - 1);
+        assert_ne!(
+            embedded(&root, &less.report),
+            embedded(&root, &first.report)
+        );
+    }
+}
+
+#[test]
+fn a_file_that_does_not_fit_does_not_keep_the_smaller_ones_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    // By the order, the file nearest to the root is the first to be offered a
+    // place.
+    write(&root, "large.txt", text("large", 100));
+    write(&root, "sub/b.txt", text("b", 3));
+    write(&root, "sub/a.txt", text("a", 2));
+    for shape in Shape::all() {
+        let small = shape
+            .of(concat(&root))
+            .only_files(["sub/a.txt", "sub/b.txt"])
+            .run()
+            .unwrap();
+        let output = fitted(&root, shape, tokens(&small.document) + 3);
+        // The document is in the order of the paths, as every document.
+        assert_eq!(embedded(&root, &output.report), ["sub/a.txt", "sub/b.txt"]);
+        assert_eq!(over_budget(&root, &output.report), ["large.txt"]);
+        if shape.tree != Some(TreeScope::Project) {
+            assert_eq!(output.document, small.document, "{shape:?}");
+        }
+    }
+}
+
+#[test]
+fn the_files_are_taken_in_the_order_of_the_budget() {
+    let (_dir, root) = project();
+    let shape = Shape {
+        format: Format::Markdown,
+        tree: Some(TreeScope::Selection),
+        header: true,
+    };
+    // Room for one file: the one nearest to the root, and the smallest of those.
+    let first = shape
+        .of(concat(&root))
+        .only_files(["Cargo.toml"])
+        .run()
+        .unwrap();
+    let output = fitted(&root, shape, tokens(&first.document));
+    assert_eq!(embedded(&root, &output.report), ["Cargo.toml"]);
+    assert_eq!(output.document, first.document);
+
+    // A file that is named comes first, whatever it is; the files of a named
+    // directory are ordered like any others.
+    let lock = shape
+        .of(concat(&root))
+        .only_files(["Cargo.lock"])
+        .run()
+        .unwrap();
+    let budget = tokens(&lock.document);
+    let output = shape
+        .of(concat(&root))
+        .only_files(["Cargo.lock", "src"])
+        .token_budget(budget)
+        .run()
+        .unwrap();
+    assert_eq!(embedded(&root, &output.report), ["Cargo.lock"]);
+    assert_eq!(output.report.tokens, Some(budget));
+    assert_eq!(over_budget(&root, &output.report).len(), 6);
+    // Not named, the lock file is among the last to be offered a place.
+    let output = fitted(&root, shape, budget);
+    let taken = embedded(&root, &output.report);
+    assert!(!taken.contains(&"Cargo.lock".to_string()), "{taken:?}");
+    assert!(taken.contains(&"src/lib.rs".to_string()), "{taken:?}");
+}
+
+#[test]
+fn a_document_that_does_not_fit_without_a_file_is_refused() {
+    let (_dir, root) = project();
+    for shape in Shape::all() {
+        let none = shape.of(concat(&root)).only_files([""; 0]);
+        // (The tree of the project is that of the project, selected or not.)
+        let needed = tokens(&none.run().unwrap().document);
+        if needed == 0 {
+            let output = fitted(&root, shape, 0);
+            assert_eq!(output.document, "");
+            continue;
+        }
+        let error = shape
+            .of(concat(&root))
+            .token_budget(needed - 1)
+            .plan()
+            .err()
+            .unwrap();
+        assert_eq!(
+            error,
+            CoreError::TokenBudgetTooSmall {
+                budget: needed - 1,
+                needed
+            },
+            "{shape:?}"
+        );
+        let output = fitted(&root, shape, needed);
+        assert_eq!(output.report.embedded().count(), 0, "{shape:?}");
+    }
+    assert_eq!(
+        CoreError::TokenBudgetTooSmall {
+            budget: 10,
+            needed: 250
+        }
+        .to_string(),
+        "The token budget of 10 tokens is too small: the document takes 250 tokens before \
+         its first file"
+    );
+}
+
+/// The files are read when the plan is made, and not again: the document is made
+/// of what was read, also where the files have changed since.
+#[test]
+fn the_files_of_a_document_with_a_budget_are_read_once() {
+    let (_dir, root) = project();
+    for write_it in [false, true] {
+        let whole = concat(&root).format(Format::Xml).run().unwrap();
+        let budget = tokens(&whole.document) / 2;
+        let expected = concat(&root)
+            .format(Format::Xml)
+            .token_budget(budget)
+            .run()
+            .unwrap();
+        let plan = concat(&root)
+            .format(Format::Xml)
+            .token_budget(budget)
+            .plan()
+            .unwrap();
+
+        let moved = root.with_file_name("moved");
+        fs::rename(&root, &moved).unwrap();
+        let (document, report) = match write_it {
+            true => {
+                let mut written = Vec::new();
+                let report = plan.write_to(&mut written).unwrap();
+                (String::from_utf8(written).unwrap(), report)
+            }
+            false => {
+                let output = plan.run().unwrap();
+                (output.document, output.report)
+            }
+        };
+        fs::rename(&moved, &root).unwrap();
+        assert_eq!(document, expected.document);
+        assert_eq!(report, expected.report);
+        assert!(report.embedded().count() > 2);
+    }
+}
+
+#[test]
+fn a_budget_takes_from_what_the_filters_leave() {
+    let (_dir, root) = project();
+    write(&root, "src/logo.png", [0x89, b'P', b'N', b'G', 0, 1, 2]);
+    write(&root, "src/large.rs", text("large", 400));
+    let run = || {
+        concat(&root)
+            .extension("rs")
+            .ignore(["vendor/"])
+            .max_file_size(4000)
+            .tree_scope(TreeScope::Selection)
+    };
+    let whole = run().run().unwrap();
+    let budget = tokens(&whole.document) - 1;
+    let output = run().token_budget(budget).run().unwrap();
+    assert!(tokens(&output.document) <= budget);
+    // The same files are files of the run, and each has one reason at most.
+    let paths = |report: &Report| -> Vec<PathBuf> {
+        report.files.iter().map(|file| file.path.clone()).collect()
+    };
+    assert_eq!(paths(&output.report), paths(&whole.report));
+    // The last file in the order of the budget: the one furthest from the root.
+    assert_eq!(
+        over_budget(&root, &output.report),
+        ["src/deep/deeper/leaf.rs"]
+    );
+    let reason = |name: &str| {
+        let file = output
+            .report
+            .files
+            .iter()
+            .find(|file| relative(&root, &file.path) == name)
+            .unwrap();
+        file.skipped.as_ref().map(SkipReason::name)
+    };
+    assert_eq!(reason("src/large.rs"), Some("too_large"));
+    assert_eq!(reason("src/lib.rs"), None);
+
+    // A marker is a block like any other: it takes its tokens.
+    let run = || {
+        concat(&root)
+            .binary_markers(true)
+            .only_files(["src/logo.png", "src/lib.rs", "src/large.rs"])
+            .max_file_size(4000)
+            .tree(false)
+    };
+    let whole = run().run().unwrap();
+    let all = tokens(&whole.document);
+    let output = run().token_budget(all).run().unwrap();
+    assert_eq!(output.document, whole.document);
+    assert_eq!(output.report.files, whole.report.files);
+    assert_eq!(output.report.tokens, Some(all));
+    let output = run().token_budget(all - 1).run().unwrap();
+    assert_eq!(
+        embedded(&root, &output.report),
+        ["src/lib.rs", "src/logo.png"]
+    );
+    assert_eq!(over_budget(&root, &output.report), ["src/large.rs"]);
+
+    // The limit of the document in bytes is another limit, and holds as well.
+    let limited = concat(&root).token_budget(all * 100).max_output_size(64);
+    assert_eq!(
+        limited.run().unwrap_err(),
+        CoreError::OutputTooLarge { limit: 64 }
+    );
+}
+
+/// Parts that do not lie apart (the path of a block that begins with a space) are
+/// counted together: the budget holds, and the count is that of the document.
+#[test]
+fn a_document_whose_blocks_begin_with_whitespace_is_within_its_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join(" spaced project");
+    for (name, lines) in [("a.rs", 3), ("b.rs", 9), ("c.rs", 5), ("sub/d.rs", 1)] {
+        write(&root, name, text(name, lines));
+    }
+    for tree in [false, true] {
+        let run = || Concat::new(&root).header(Header::None).tree(tree);
+        let whole = tokens(&run().run().unwrap().document);
+        for budget in [whole, whole - 1, whole / 2, whole / 4] {
+            let output = match run().token_budget(budget).run() {
+                Ok(output) => output,
+                Err(CoreError::TokenBudgetTooSmall { .. }) if tree => continue,
+                Err(error) => panic!("{error}"),
+            };
+            let counted = tokens(&output.document);
+            assert!(counted <= budget, "{counted} of {budget}");
+            assert_eq!(output.report.tokens, Some(counted));
+            assert_eq!(
+                output.report.embedded().count() == 4,
+                budget == whole,
+                "at {budget} of {whole}"
+            );
+        }
+    }
+}
+
+/// Many files: the tree of the selection is not counted for every file, and the
+/// result is the one of a tree that is.
+#[test]
+fn a_selection_of_many_files_is_fitted_with_its_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("many");
+    for number in 0..240usize {
+        let directory = match number % 4 {
+            0 => String::new(),
+            1 => format!("mod_{}/", number % 7),
+            2 => format!("mod_{}/sub_{}/", number % 7, number % 3),
+            _ => format!("z/y/x_{}/", number % 5),
+        };
+        write(
+            &root,
+            &format!("{directory}file_{number:03}.rs"),
+            text("f", 1 + number % 6),
+        );
+    }
+    for format in [Format::Plain, Format::Xml] {
+        let shape = Shape {
+            format,
+            tree: Some(TreeScope::Selection),
+            header: true,
+        };
+        let whole = tokens(&shape.of(concat(&root)).run().unwrap().document);
+        for budget in [whole - 1, whole / 2, whole / 7] {
+            let output = fitted(&root, shape, budget);
+            assert!(output.report.embedded().count() > 20);
+            // Little is left over: less than any file that did not fit takes.
+            assert!(budget - output.report.tokens.unwrap() < 300);
+        }
+    }
+}
+
+#[test]
+fn a_run_without_a_budget_counts_nothing() {
+    let (_dir, root) = project();
+    let plan = concat(&root).plan().unwrap();
+    assert_eq!((plan.token_budget(), plan.tokens()), (None, None));
+    assert_eq!(plan.run().unwrap().report.tokens, None);
+}
+
+#[test]
+fn a_run_with_a_budget_can_be_cancelled() {
+    let (_dir, root) = project();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let run = concat(&root).token_budget(100_000).cancel_with(cancel);
+    assert_eq!(run.run().unwrap_err(), CoreError::Cancelled);
+}
+
+/// The header of a document with a budget names the time of its plan: the time
+/// takes its part of the budget.
+#[test]
+fn the_header_of_a_document_with_a_budget_is_counted_with_its_time() {
+    let (_dir, root) = project();
+    for &format in Format::ALL {
+        let output = Concat::new(&root)
+            .format(format)
+            .token_budget(100_000)
+            .run()
+            .unwrap();
+        assert_eq!(output.report.tokens, Some(tokens(&output.document)));
+        assert!(output.document.contains("Z"), "{format}");
+    }
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn the_tokens_and_the_reason_are_part_of_the_serialized_report() {
+    let (_dir, root) = project();
+    let whole = tokens(&concat(&root).run().unwrap().document);
+    let report = concat(&root).token_budget(whole - 1).run().unwrap().report;
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["tokens"], serde_json::json!(report.tokens.unwrap()));
+    let left: Vec<&serde_json::Value> = json["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|file| file["skipped"]["reason"] == "over_budget")
+        .collect();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["in_document"], false);
+    assert_eq!(serde_json::from_value::<Report>(json).unwrap(), report);
+    // A report of a run without a budget has no such field.
+    let report = concat(&root).run().unwrap().report;
+    assert!(serde_json::to_value(&report)
+        .unwrap()
+        .get("tokens")
+        .is_none());
+}
+
+// ---------------------------------------------------------------------------
+// With the changed files
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "git")]
+mod changed {
+    use super::*;
+    use crate::ChangedFiles;
+    use cfc_test_support::repository::Repository;
+
+    fn repository() -> Option<(TempDir, Repository)> {
+        let dir = tempfile::tempdir().unwrap();
+        let repository = Repository::init(&dir.path().join("project"))?;
+        repository.write("a.rs", text("a", 4));
+        repository.write("src/b.rs", text("b", 30));
+        repository.write("src/c.rs", text("c", 6));
+        repository.write("gone.rs", text("gone", 3));
+        repository.write("same.rs", text("same", 50));
+        repository.commit_all("first");
+        repository.write("a.rs", text("a changed", 5));
+        repository.write("src/b.rs", text("b changed", 31));
+        repository.write("src/c.rs", text("c changed", 6));
+        repository.write("new.rs", text("new", 2));
+        fs::remove_file(repository.root().join("gone.rs")).unwrap();
+        Some((dir, repository))
+    }
+
+    #[test]
+    fn the_changes_and_their_diff_are_whole_and_the_files_fit_beside_them() {
+        let Some((_dir, repository)) = repository() else {
+            return;
+        };
+        let root = repository.root();
+        for &format in Format::ALL {
+            for diff in [false, true] {
+                let run = || {
+                    concat(root)
+                        .format(format)
+                        .tree_scope(TreeScope::Selection)
+                        .changed(ChangedFiles::in_working_tree().with_diff(diff))
+                };
+                let whole = run().run().unwrap();
+                let all = tokens(&whole.document);
+                assert_eq!(embedded(root, &whole.report).len(), 4);
+
+                let same = run().token_budget(all).run().unwrap();
+                assert_eq!(same.document, whole.document, "{format}, diff: {diff}");
+                assert_eq!(same.report.tokens, Some(all));
+
+                let output = run().token_budget(all - 1).run().unwrap();
+                let counted = tokens(&output.document);
+                assert!(counted < all);
+                assert_eq!(output.report.tokens, Some(counted));
+                assert_eq!(over_budget(root, &output.report), ["src/b.rs"]);
+                // The file that did not fit is a change of the run: listed, with
+                // what became of it, and with its part of the diff.
+                let left = output
+                    .report
+                    .files
+                    .iter()
+                    .find(|file| file.skipped == Some(SkipReason::OverBudget))
+                    .unwrap();
+                assert!(left.change.is_some());
+                assert!(output.document.contains("src/b.rs"));
+                assert_eq!(output.document.contains("b changed line 30"), diff);
+                assert_eq!(output.document.contains("-gone line 0"), diff);
+                let plan = run().token_budget(all - 1).plan().unwrap();
+                assert_eq!(plan.tokens(), Some(counted));
+                assert_eq!(plan.changes().unwrap().lines.len(), 5);
+                assert_eq!(plan.changes().unwrap().diff.is_some(), diff);
+
+                // The changes alone, and nothing less than them.
+                let Err(CoreError::TokenBudgetTooSmall { needed, .. }) =
+                    run().token_budget(0).run()
+                else {
+                    panic!("{format}, diff: {diff}: a document of no token");
+                };
+                let output = run().token_budget(needed).run().unwrap();
+                assert_eq!(output.report.embedded().count(), 0);
+                assert_eq!(tokens(&output.document), needed);
+                assert_eq!(over_budget(root, &output.report).len(), 4);
+                assert_eq!(output.document.contains("+b changed line 30"), diff);
+                assert_eq!(
+                    run().token_budget(needed - 1).run().unwrap_err(),
+                    CoreError::TokenBudgetTooSmall {
+                        budget: needed - 1,
+                        needed
+                    }
+                );
+            }
+        }
+    }
+}

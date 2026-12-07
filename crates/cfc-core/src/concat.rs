@@ -7,13 +7,14 @@
 //! and adds what a caller wants to know afterwards ([`Report`]).
 
 use crate::boundary::Boundary;
+use crate::budget::{self, Layout, TreeOf};
 use crate::changes::{
     Change, ChangeLine, ChangeQuery, ChangeSet, ChangeSource, DiffQuery, DiffSource, KeepWithin,
 };
 use crate::confinement::{Entry, Project};
-use crate::file_handler::display_path;
+use crate::file_handler::{display_path, Body};
 use crate::scanner::{linked_directory_above, path_below};
-use crate::tree_generator::items_of_selection;
+use crate::tree_generator::{items_of_selection, TreeGenerator};
 use crate::{
     is_blank, select_files, AppendedFile, CancellationToken, ChangesSection, ContentSearch,
     CoreError, DirectoryScanner, FileHandler, FileItem, FileNameMatcher, Format, GenerationRequest,
@@ -141,6 +142,7 @@ pub struct Concat<'a> {
     relative_paths: bool,
     max_file_size: u64,
     max_output_size: u64,
+    token_budget: Option<u64>,
     format: Format,
     header: Header,
     cancellation: CancellationToken,
@@ -182,6 +184,7 @@ impl<'a> Concat<'a> {
             relative_paths: true,
             max_file_size: DEFAULT_MAX_FILE_SIZE,
             max_output_size: u64::MAX,
+            token_budget: None,
             format: Format::default(),
             header: Header::default(),
             cancellation: CancellationToken::new(),
@@ -587,6 +590,55 @@ impl<'a> Concat<'a> {
         self
     }
 
+    /// The most tokens the document may hold, counted as
+    /// [`token_counter`](crate::token_counter) counts them: the document is made
+    /// of as many of the selected files as fit, and of everything else it would
+    /// have had (its header, its tree, the list of the changes and their diff).
+    /// Default: no budget.
+    ///
+    /// # Which files are in the document
+    ///
+    /// The selected files are offered a place one after the other, and each is
+    /// taken if the document with it still fits; one that does not fit is passed
+    /// over, and the next is tried, so that a large file does not keep the small
+    /// ones behind it out. The order in which they are offered a place:
+    ///
+    /// 1. A file that was named itself ([`only_files`](Self::only_files)) before
+    ///    every file that was not.
+    /// 2. A file a tool has written after every other file: lock files (`*.lock`,
+    ///    `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`,
+    ///    `packages.lock.json`, `go.sum`), minified code and source maps
+    ///    (`*.min.js`, `*.min.css`, `*.map`), snapshots (`*.snap`), bulk data and
+    ///    logs (`*.csv`, `*.tsv`, `*.jsonl`, `*.ndjson`, `*.log`), and what lies in
+    ///    a directory named `vendor`, `third_party`, `node_modules`, `dist`,
+    ///    `generated`, `__generated__` or `__snapshots__` (names in any ASCII
+    ///    case).
+    /// 3. A file nearer to the root before one further down.
+    /// 4. A smaller file before a larger one.
+    /// 5. What is still equal by path.
+    ///
+    /// The document keeps its order, that of the paths. A file that did not fit
+    /// is reported with [`SkipReason::OverBudget`] and has no block. In the
+    /// document of a run over the changed files the list of the changes and the
+    /// diff are whole: they name such a file and show how it has changed.
+    ///
+    /// # What a budget changes about a run
+    ///
+    /// - The tokens are counted, never estimated, and each file is read once:
+    ///   [`plan`](Self::plan) reads the files to fit them (and fetches the diff),
+    ///   and keeps the content of those it takes for the generation. A plan
+    ///   therefore holds about as much text as the budget allows, knows the
+    ///   tokens of its document ([`ConcatPlan::tokens`]) and its exact size, and
+    ///   says of every file whether it is in the document.
+    /// - A header with the time ([`Header::Now`]) names the time of the plan.
+    /// - A document that does not fit without any file (a tree of a large
+    ///   project, a diff) fails the run with
+    ///   [`CoreError::TokenBudgetTooSmall`].
+    pub fn token_budget(mut self, tokens: u64) -> Self {
+        self.token_budget = Some(tokens);
+        self
+    }
+
     /// The layout of the document. Default: [`Format::Plain`].
     pub fn format(mut self, format: Format) -> Self {
         self.format = format;
@@ -636,6 +688,12 @@ impl<'a> Concat<'a> {
     /// that keeps to its project, with [`CoreError::NotAFile`] if it is neither a
     /// file nor a directory), and with [`CoreError::Cancelled`] if the run was
     /// cancelled.
+    ///
+    /// A run with a budget of tokens ([`token_budget`](Self::token_budget)) is the
+    /// exception to "before anything is read": which files fit shows when they
+    /// are read, so its plan reads them, and fails with
+    /// [`CoreError::TokenBudgetTooSmall`] if the document does not fit without
+    /// any file.
     pub fn plan(self) -> Result<ConcatPlan<'a>, CoreError> {
         let Self {
             root,
@@ -659,8 +717,9 @@ impl<'a> Concat<'a> {
             relative_paths,
             max_file_size,
             max_output_size,
+            token_budget,
             format,
-            header,
+            mut header,
             cancellation,
             mut on_progress,
         } = self;
@@ -1088,7 +1147,7 @@ impl<'a> Concat<'a> {
             .cloned()
             .collect();
         let deleted = named_for_nothing(&deleted, SkipReason::Deleted);
-        let mut left_out = binary
+        let mut left_out: Vec<ReportedFile> = binary
             .chain(too_large)
             .chain(links_out_of_project)
             .chain(special_files)
@@ -1101,7 +1160,7 @@ impl<'a> Concat<'a> {
         // The sizes of the selected files, in their order: those of the scan, and
         // for a named file beside the listing what the file system said, if it
         // said anything.
-        let selected_sizes = {
+        let mut selected_sizes = {
             let sizes: HashMap<&Path, u64> = items
                 .iter()
                 .filter(|item| !item.is_directory)
@@ -1127,7 +1186,7 @@ impl<'a> Concat<'a> {
         }
 
         // What the tree is drawn from, if it is not the listing of the scan.
-        let tree_of_the_selection = (tree && tree_scope == TreeScope::Selection)
+        let mut tree_of_the_selection = (tree && tree_scope == TreeScope::Selection)
             .then(|| items_of_selection(&root, &selected_files));
 
         // The size of the document, from the sizes the scan has recorded.
@@ -1159,7 +1218,7 @@ impl<'a> Concat<'a> {
         }
         // And what the document says about them: the list, in the order of the
         // paths. (The diff is fetched when the document is built.)
-        let section = match &changes {
+        let mut section = match &changes {
             Some(_) => {
                 let mut paths: Vec<&PathBuf> = changes_of_the_run.keys().collect();
                 paths.sort();
@@ -1183,7 +1242,7 @@ impl<'a> Concat<'a> {
         // the document has a block for and for every file that is gone, and a
         // line in the place of the part of a changed file that was left out, so
         // that what is missing is missed.
-        let diff = match diff_source {
+        let mut diff = match diff_source {
             Some(source) => {
                 let mut wanted: HashSet<PathBuf> = selected_files
                     .iter()
@@ -1228,6 +1287,79 @@ impl<'a> Concat<'a> {
             None => None,
         };
 
+        // A document with a budget of tokens holds the files that fit: they are
+        // read here, once, and what was read of those that are taken is kept for
+        // the generation. Everything else the document holds is settled first,
+        // since it takes its part of the budget: the diff, the time of the header.
+        let mut fitted = None;
+        if let Some(budget) = token_budget {
+            header = header.at_this_moment();
+            if let (Some(planned), Some(section)) = (diff.take(), section.as_mut()) {
+                section.diff = planned.fetch(max_output_size, &cancellation)?;
+            }
+            let tree_of_the_project = (tree && tree_of_the_selection.is_none()).then(|| {
+                if prune_empty_directories {
+                    SearchEngine::retain_directories_with_files(&mut items);
+                }
+                TreeGenerator::generate_tree(&items, &root, &tree_ignore_patterns)
+            });
+            let generated_at = header.generated_at();
+            let layout = Layout {
+                root: &root,
+                relative_paths,
+                format,
+                generated_at: generated_at.as_deref(),
+                tree: match (&tree_of_the_project, tree) {
+                    (Some(text), _) => TreeOf::Project(text),
+                    (None, true) => TreeOf::Selection {
+                        ignore_patterns: &tree_ignore_patterns,
+                    },
+                    (None, false) => TreeOf::Nothing,
+                },
+                changes: section.as_ref(),
+                max_file_size,
+            };
+            let order = budget::order(&root, &selected_files, &selected_sizes, |path| {
+                named
+                    .as_ref()
+                    .is_some_and(|named| named.files.contains(path))
+            });
+            let fit = budget::fit(&layout, budget, &selected_files, &order, &cancellation)?;
+            drop(generated_at);
+
+            for &index in &fit.over_budget {
+                let path = &selected_files[index];
+                left_out.push(ReportedFile {
+                    display_path: display_path(path, &root, relative_paths)?,
+                    path: path.clone(),
+                    size: selected_sizes[index],
+                    in_document: false,
+                    skipped: Some(SkipReason::OverBudget),
+                    change: changes_of_the_run.get(path).cloned(),
+                });
+            }
+            left_out.sort_by(|a, b| a.path.cmp(&b.path));
+            selected_sizes = fit
+                .taken
+                .iter()
+                .map(|&index| selected_sizes[index])
+                .collect();
+            selected_files = fit
+                .taken
+                .iter()
+                .map(|&index| selected_files[index].clone())
+                .collect();
+            if tree_of_the_selection.is_some() {
+                tree_of_the_selection = Some(items_of_selection(&root, &selected_files));
+            }
+            fitted = Some(FittedPlan {
+                budget,
+                tokens: fit.tokens,
+                bytes: fit.bytes,
+                bodies: fit.bodies,
+            });
+        }
+
         // 3. What is to be generated. The tree shows the project, unless it is to
         //    show the selection.
         let mut request = GenerationRequest::new(&root, selected_files)
@@ -1239,7 +1371,11 @@ impl<'a> Concat<'a> {
         if let Some(section) = section {
             request = request.with_changes(section);
         }
-        let expected_output_size = expected_output_size.saturating_add(request.size_of_changes());
+        // The size of a document that was fitted into a budget is known.
+        let expected_output_size = match &fitted {
+            Some(fitted) => fitted.bytes,
+            None => expected_output_size.saturating_add(request.size_of_changes()),
+        };
         request = request.with_expected_output_size(expected_output_size);
         if tree {
             let tree_items = tree_of_the_selection.unwrap_or_else(|| {
@@ -1256,6 +1392,7 @@ impl<'a> Concat<'a> {
             selected_sizes,
             changes: changes_of_the_run,
             diff,
+            fitted,
             left_out,
             excluded,
             hidden_by_ignore_files_above,
@@ -1651,6 +1788,9 @@ pub struct ConcatPlan<'a> {
     changes: HashMap<PathBuf, Change>,
     /// The diff the document is to show, yet to be fetched.
     diff: Option<PlannedDiff>,
+    /// What fitting the selection into a budget of tokens has left to say, for a
+    /// run with one.
+    fitted: Option<FittedPlan>,
     /// The files that pass the filters and get no block in the document.
     left_out: Vec<ReportedFile>,
     /// The files of the project that were left aside ([`Concat::exclude_files`]).
@@ -1659,6 +1799,20 @@ pub struct ConcatPlan<'a> {
     hidden_by_ignore_files_above: Vec<PathBuf>,
     cancellation: CancellationToken,
     on_progress: Option<ProgressCallback<'a>>,
+}
+
+/// The selection of a run with a budget of tokens ([`Concat::token_budget`]), as
+/// it was fitted into it.
+struct FittedPlan {
+    /// The most tokens the document may hold.
+    budget: u64,
+    /// The tokens of the document.
+    tokens: u64,
+    /// The size of the document, in bytes.
+    bytes: u64,
+    /// What the document embeds for each of the selected files, in their order;
+    /// `None` for a directory. Read when the files were fitted.
+    bodies: Vec<Option<Body>>,
 }
 
 /// The diff of a run over the changed files that was asked for one: what it will
@@ -1761,7 +1915,9 @@ impl ConcatPlan<'_> {
     /// the changed files (`Concat::changed`, with the feature `git`): the list of
     /// them. `None` for any other run. The diff, if the run was asked for one, is
     /// not fetched for a plan: it is no part of this, and none of
-    /// [`estimated_size`](Self::estimated_size).
+    /// [`estimated_size`](Self::estimated_size). (Unless the run has a budget of
+    /// tokens, [`Concat::token_budget`], of which the diff takes its part: then
+    /// it is fetched for the plan, and is part of both.)
     pub fn changes(&self) -> Option<&ChangesSection> {
         self.request.changes.as_ref()
     }
@@ -1783,13 +1939,20 @@ impl ConcatPlan<'_> {
         let request = &self.request;
         let mut files = self.left_out.clone();
         files.reserve(request.selected_files.len());
+        // What a plan with a budget has read of its files, it knows.
+        let mut bodies = self.fitted.iter().flat_map(|fitted| &fitted.bodies);
         for (path, size) in request.selected_files.iter().zip(&self.selected_sizes) {
+            let (in_document, skipped) = match (&self.fitted, bodies.next()) {
+                (None, _) => (true, None),
+                (Some(_), Some(Some(body))) => (true, body.skipped.clone()),
+                (Some(_), _) => (false, Some(SkipReason::Directory)),
+            };
             files.push(ReportedFile {
                 display_path: display_path(path, &request.root_path, request.use_relative_paths)?,
                 path: path.clone(),
                 size: *size,
-                in_document: true,
-                skipped: None,
+                in_document,
+                skipped,
                 change: self.changes.get(path).cloned(),
             });
         }
@@ -1800,9 +1963,24 @@ impl ConcatPlan<'_> {
     /// What the document will weigh, in bytes: an estimate from the sizes the scan
     /// has recorded, a few bytes per file on the high side for files that have not
     /// changed since (see [`FileHandler::estimate_output_size`]). No file has been
-    /// read for it.
+    /// read for it. For a run with a budget of tokens ([`Concat::token_budget`]),
+    /// which has read its files, it is the size of the document.
     pub fn estimated_size(&self) -> u64 {
         self.request.expected_output_size
+    }
+
+    /// The most tokens the document may hold, for a run with a budget
+    /// ([`Concat::token_budget`]); `None` for any other run.
+    pub fn token_budget(&self) -> Option<u64> {
+        self.fitted.as_ref().map(|fitted| fitted.budget)
+    }
+
+    /// The tokens of the document, for a run with a budget
+    /// ([`Concat::token_budget`]): counted when the files were fitted into it, and
+    /// what [`token_counter`](crate::token_counter) counts for the document.
+    /// `None` for any other run, which has read no file yet.
+    pub fn tokens(&self) -> Option<u64> {
+        self.fitted.as_ref().map(|fitted| fitted.tokens)
     }
 
     /// What the generation is asked for: the request the plan hands to
@@ -1828,8 +2006,13 @@ impl ConcatPlan<'_> {
     /// Generates the document and returns it with its [`Report`]. See
     /// [`Concat::run`].
     pub fn run(self) -> Result<Concatenation, CoreError> {
-        let (document, report) = self.generate(|request, cancellation, on_file| {
-            let document = FileHandler::generate(request, cancellation, on_file)?;
+        let (document, report) = self.generate(|request, read, cancellation, on_file| {
+            let document = match read {
+                Some(bodies) => {
+                    FileHandler::generate_preloaded(request, bodies, cancellation, on_file)?
+                }
+                None => FileHandler::generate(request, cancellation, on_file)?,
+            };
             let bytes = document.len() as u64;
             Ok((document, bytes))
         })?;
@@ -1839,8 +2022,13 @@ impl ConcatPlan<'_> {
     /// Generates the document into `writer` and returns the [`Report`]. See
     /// [`Concat::write_to`].
     pub fn write_to(self, writer: impl io::Write) -> Result<Report, CoreError> {
-        let ((), report) = self.generate(|request, cancellation, on_file| {
-            let bytes = FileHandler::write(request, writer, cancellation, on_file)?;
+        let ((), report) = self.generate(|request, read, cancellation, on_file| {
+            let bytes = match read {
+                Some(bodies) => {
+                    FileHandler::write_preloaded(request, bodies, writer, cancellation, on_file)?
+                }
+                None => FileHandler::write(request, writer, cancellation, on_file)?,
+            };
             Ok(((), bytes))
         })?;
         Ok(report)
@@ -1848,11 +2036,13 @@ impl ConcatPlan<'_> {
 
     /// Lets `generate` build the document (it returns what it built, and the size
     /// of the document), and puts together the report from what the generation
-    /// tells about its files.
+    /// tells about its files. `generate` is handed what the plan has read of the
+    /// files already, if it has read them (a plan with a budget of tokens).
     fn generate<T>(
         self,
         generate: impl FnOnce(
             GenerationRequest,
+            Option<Vec<Option<Body>>>,
             &CancellationToken,
             &mut dyn FnMut(&AppendedFile<'_>),
         ) -> Result<(T, u64), CoreError>,
@@ -1862,6 +2052,7 @@ impl ConcatPlan<'_> {
             selected_sizes,
             changes,
             diff,
+            fitted,
             left_out: mut files,
             excluded: _,
             hidden_by_ignore_files_above,
@@ -1918,7 +2109,15 @@ impl ConcatPlan<'_> {
             }
         };
 
-        let (output, bytes) = generate(request, &cancellation, &mut |file| {
+        let (token_budget, tokens, read) = match fitted {
+            Some(fitted) => (
+                Some(fitted.budget),
+                Some(fitted.tokens),
+                Some(fitted.bodies),
+            ),
+            None => (None, None, None),
+        };
+        let (output, bytes) = generate(request, read, &cancellation, &mut |file| {
             // The generation reports in the order of the selection: what lies
             // before this file and was not reported has no block.
             let position = selection[appended..]
@@ -1968,6 +2167,8 @@ impl ConcatPlan<'_> {
                 root,
                 format,
                 bytes,
+                tokens,
+                token_budget,
                 files,
                 hidden_by_ignore_files_above,
             },
@@ -2006,6 +2207,21 @@ pub struct Report {
     pub format: Format,
     /// The size of the document, in bytes.
     pub bytes: u64,
+    /// The tokens of the document, for a run with a budget of tokens
+    /// ([`Concat::token_budget`]), which has counted them to fit the files; `None`
+    /// for any other run (see [`Concatenation`] for how to count them).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub tokens: Option<u64>,
+    /// The most tokens the document was allowed to hold
+    /// ([`Concat::token_budget`]); `None` for a run without a budget.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub token_budget: Option<u64>,
     /// Every file that passed the filters, sorted by path: those in the document
     /// (in its order), and those that were left out of it.
     pub files: Vec<ReportedFile>,
