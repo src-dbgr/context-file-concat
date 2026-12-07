@@ -103,10 +103,14 @@ pub enum CoreError {
         message: String,
     },
 
-    /// The revision the changes of a project were to be told from names no commit
-    /// of its repository, or is nothing that could name one (it is empty, or would
-    /// be read as an option).
-    #[error("Not a revision of the repository: `{revision}`")]
+    /// The revision the changes of a project were to be told from is none they can
+    /// be told from: it names no commit of the repository, or one whose history
+    /// has nothing in common with that of the working tree, or it is nothing that
+    /// could name a commit (it is empty, or would be read as an option).
+    #[error(
+        "Not a revision the changes can be told from: `{revision}` (it names no commit of \
+         the repository, or one without a common history)"
+    )]
     InvalidRevision {
         /// The revision as it was written.
         revision: String,

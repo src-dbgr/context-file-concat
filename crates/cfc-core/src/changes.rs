@@ -4,12 +4,13 @@
 //! Nothing here asks a version control system anything, and nothing here reads a
 //! file: this is the vocabulary ([`ChangeKind`], [`Change`]), what a caller asks
 //! for ([`ChangedFiles`]), and the answer as the facade works with it
-//! ([`ChangeSet`]). Who gives the answer is another module (`git`, behind the
+//! ([`ChangeSet`], and the diff of the files a document is to show it for). Who
+//! gives the answer is another module (`git`, behind the
 //! feature of that name: the only code of the crate that starts a process). The
 //! facade knows a source of changes, not git.
 
 use crate::{Boundary, CancellationToken, CoreError};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// What became of a file that has changed.
@@ -127,6 +128,19 @@ impl ChangedFiles {
     }
 }
 
+/// Where a source of changes may look.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(feature = "git"), allow(dead_code))]
+pub(crate) enum KeepWithin<'a> {
+    /// Wherever it is led: the run reads what its caller names.
+    Anywhere,
+    /// The run keeps to its project and reads nothing above it.
+    Project,
+    /// The run keeps to its project and may read above it inside these
+    /// directories.
+    Directories(&'a Boundary),
+}
+
 /// What a source of changes is asked: the changes of one project, for one run.
 // Read by the sources of changes, of which a build without features has none.
 #[cfg_attr(not(feature = "git"), allow(dead_code))]
@@ -135,33 +149,51 @@ pub(crate) struct ChangeQuery<'a> {
     pub root: &'a Path,
     /// Whether the ignore files decide which new files are none of the project's.
     pub ignore_files: bool,
-    /// For a run that keeps to its project: where it may read above the project
-    /// (`None` inside: nowhere). `None`: the run reads wherever it is led.
-    pub keep_within: Option<Option<&'a Boundary>>,
+    /// Where the source may look.
+    pub keep_within: KeepWithin<'a>,
     /// Cancels the question.
     pub cancel: &'a CancellationToken,
 }
 
 /// Answers a [`ChangeQuery`]. Run once, where the run begins.
 pub(crate) type ChangeSource =
-    Box<dyn FnOnce(&ChangeQuery<'_>) -> Result<ChangeSet, CoreError> + Send>;
+    Box<dyn FnOnce(&ChangeQuery<'_>) -> Result<Changes, CoreError> + Send>;
 
-/// A changed file as its source describes it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ChangedFile {
-    /// What became of it.
-    pub change: Change,
-    /// How it has changed, as a unified diff of this file alone; `None` if that
-    /// was not asked for, or if there is nothing to compare it with (a file that
-    /// was not tracked).
-    pub diff: Option<String>,
+/// What a source of changes answers: the changed files, and, if the diff of them
+/// was asked for, the way to it. The diff is fetched when a document is built, for
+/// the files the document shows it for: a plan has no use for it.
+pub(crate) struct Changes {
+    /// The changed files.
+    pub set: ChangeSet,
+    /// Fetches the diff; `None` if none was asked for, or there is nothing the
+    /// files could be compared with.
+    pub diff: Option<DiffSource>,
 }
+
+/// What the diff of changed files is asked for.
+// Read by the sources of changes, of which a build without features has none.
+#[cfg_attr(not(feature = "git"), allow(dead_code))]
+pub(crate) struct DiffQuery<'a> {
+    /// The files whose parts are wanted, as the [`ChangeSet`] named them. The
+    /// parts of other files are not kept.
+    pub wanted: &'a HashSet<PathBuf>,
+    /// The most the wanted parts may weigh together, in bytes: beyond it the
+    /// question ends with [`CoreError::OutputTooLarge`], and nothing more is read.
+    pub limit: u64,
+    /// Cancels the question.
+    pub cancel: &'a CancellationToken,
+}
+
+/// Answers a [`DiffQuery`]: the unified diff of each wanted file that has one, by
+/// its path.
+pub(crate) type DiffSource =
+    Box<dyn FnOnce(&DiffQuery<'_>) -> Result<HashMap<PathBuf, String>, CoreError> + Send>;
 
 /// The changed files of a project, by their paths (absolute, in the order of a
 /// document).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ChangeSet {
-    files: BTreeMap<PathBuf, ChangedFile>,
+    files: BTreeMap<PathBuf, Change>,
 }
 
 // Made by the sources of changes, of which a build without features has none.
@@ -174,22 +206,31 @@ impl ChangeSet {
 
     /// Records the change of `path`. A file is one change: what is recorded later
     /// replaces what was.
-    pub fn insert(&mut self, path: PathBuf, file: ChangedFile) {
-        self.files.insert(path, file);
+    pub fn insert(&mut self, path: PathBuf, change: Change) {
+        self.files.insert(path, change);
     }
 }
 
 impl ChangeSet {
     /// The change of `path`, if it has changed.
-    pub fn get(&self, path: &Path) -> Option<&ChangedFile> {
+    pub fn get(&self, path: &Path) -> Option<&Change> {
         self.files.get(path)
+    }
+
+    /// The file a source named `named` is `spelled` on disk (in another case, or
+    /// with its characters composed otherwise, where the file system takes the
+    /// two for one name): its change is that of the file as the disk names it.
+    pub fn respell(&mut self, named: &Path, spelled: PathBuf) {
+        if let Some(change) = self.files.remove(named) {
+            self.files.entry(spelled).or_insert(change);
+        }
     }
 
     /// `true` if `path` has changed and is still there: a file that can be
     /// embedded.
     pub fn has_present(&self, path: &Path) -> bool {
         self.get(path)
-            .is_some_and(|file| file.change.kind != ChangeKind::Deleted)
+            .is_some_and(|change| change.kind != ChangeKind::Deleted)
     }
 
     /// The changed files that are still there, sorted by path.
@@ -205,7 +246,7 @@ impl ChangeSet {
     fn of_kind(&self, wanted: impl Fn(ChangeKind) -> bool) -> impl Iterator<Item = &PathBuf> {
         self.files
             .iter()
-            .filter(move |(_, file)| wanted(file.change.kind))
+            .filter(move |(_, change)| wanted(change.kind))
             .map(|(path, _)| path)
     }
 }
@@ -225,6 +266,8 @@ pub(crate) struct ChangeLine {
 /// What a document says about the changes of its files: the list of them, and how
 /// they have changed if that was asked for. Made by a run that was asked for the
 /// changed files; see [`GenerationRequest::changes`](crate::GenerationRequest).
+/// The diff is fetched when the document is built: the section of a plan has
+/// none yet.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ChangesSection {
     /// One entry per changed file, in the order of the document.
@@ -243,24 +286,16 @@ impl ChangesSection {
     pub fn is_empty(&self) -> bool {
         self.lines.is_empty()
     }
-
-    /// The unified diff the document shows, if it shows one.
-    pub fn diff(&self) -> Option<&str> {
-        self.diff.as_deref()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn file(kind: ChangeKind) -> ChangedFile {
-        ChangedFile {
-            change: Change {
-                kind,
-                renamed_from: None,
-            },
-            diff: None,
+    fn file(kind: ChangeKind) -> Change {
+        Change {
+            kind,
+            renamed_from: None,
         }
     }
 
@@ -307,5 +342,12 @@ mod tests {
         assert!(!changes.has_present(Path::new("/p/a.txt")));
         assert!(!changes.has_present(Path::new("/p/z.txt")));
         assert!(changes.get(Path::new("/p/a.txt")).is_some());
+
+        // A file under the name the disk has for it keeps its change.
+        changes.respell(Path::new("/p/b.txt"), "/p/B.txt".into());
+        assert!(changes.has_present(Path::new("/p/B.txt")));
+        assert!(changes.get(Path::new("/p/b.txt")).is_none());
+        changes.respell(Path::new("/p/nothing"), "/p/else".into());
+        assert!(changes.get(Path::new("/p/else")).is_none());
     }
 }

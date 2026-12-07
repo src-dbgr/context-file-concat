@@ -7,7 +7,9 @@
 //! and adds what a caller wants to know afterwards ([`Report`]).
 
 use crate::boundary::Boundary;
-use crate::changes::{Change, ChangeLine, ChangeQuery, ChangeSet, ChangeSource};
+use crate::changes::{
+    Change, ChangeLine, ChangeQuery, ChangeSet, ChangeSource, DiffQuery, DiffSource, KeepWithin,
+};
 use crate::confinement::{Entry, Project};
 use crate::file_handler::display_path;
 use crate::scanner::{linked_directory_above, path_below};
@@ -409,16 +411,25 @@ impl<'a> Concat<'a> {
     ///   it had ([`Change::renamed_from`](crate::Change::renamed_from)).
     /// - **With [`ChangedFiles::diff`](crate::ChangedFiles::diff)** the document
     ///   also shows how the files have changed: the unified diff of the changed
-    ///   files that pass the filters, the deleted ones included. A file git does
-    ///   not track has nothing to be compared with, and no part in it.
+    ///   files it has a block for, and of the deleted ones. A changed file that
+    ///   was left out (too large, binary) has a line in the place of its part
+    ///   that says so. A file git does not track has nothing to be compared
+    ///   with, and no part in it; in a repository without a commit that goes for
+    ///   every file. The diff is fetched when the document is built, not for a
+    ///   plan (whose estimate does not count it), and is held to
+    ///   [`max_output_size`](Self::max_output_size) while it is read.
+    /// - **A file whose name git has recorded in another spelling** than the disk
+    ///   has for it (another case, characters composed otherwise, where the file
+    ///   system takes the two for one name) is the file on disk.
     ///
     /// The project may be a directory below the root of its repository: the
     /// changes are those below the project. The directories of other repositories
-    /// inside the project (submodules) are not entered.
+    /// inside the project (submodules) are not entered, and a submodule that has
+    /// changed is not among the changes.
     ///
     /// # What such a run costs
     ///
-    /// Git is asked once, with a fixed number of processes whatever the number of
+    /// Git is asked with a fixed number of processes whatever the number of
     /// files. The scan then walks the changed files and the directories that lead
     /// to them, and nothing else of the project, unless the document shows the
     /// project ([`tree_scope`](Self::tree_scope)): as for a run that names its
@@ -427,7 +438,8 @@ impl<'a> Concat<'a> {
     /// # Failures
     ///
     /// The run fails with [`CoreError::InvalidRevision`] if the revision names no
-    /// commit, and with [`CoreError::Git`] if git cannot be started, the project
+    /// commit, or one whose history has nothing in common with that of the working
+    /// tree, and with [`CoreError::Git`] if git cannot be started, the project
     /// lies in no repository, or git fails.
     ///
     /// # A run that keeps to its project
@@ -436,8 +448,9 @@ impl<'a> Concat<'a> {
     /// only if the repository begins where the run may read (the project, or a
     /// directory above it inside
     /// [`parent_ignore_files_within`](Self::parent_ignore_files_within)) and is
-    /// kept there, and git reads no configuration and no ignore rules of the user:
-    /// see docs/mcp.md.
+    /// kept there; git reads no configuration and no ignore rules of the user and
+    /// runs no filter the repository configures; and it has to be git 2.45 or
+    /// newer. See docs/mcp.md.
     #[cfg(feature = "git")]
     pub fn changed(mut self, changes: crate::ChangedFiles) -> Self {
         self.changed = Some(Box::new(move |query| crate::git::changes(query, &changes)));
@@ -725,18 +738,22 @@ impl<'a> Concat<'a> {
 
         // What has changed, for a run that is about that: asked once, before the
         // scan, which then has to list no more than the changed files.
-        let changes: Option<ChangeSet> = match changed {
+        let (mut changes, diff_source): (Option<ChangeSet>, Option<DiffSource>) = match changed {
             Some(source) => {
                 let changes = source(&ChangeQuery {
                     root: &root,
                     ignore_files,
-                    keep_within: keep_to_project.then_some(parent_ignore_files_within.as_ref()),
+                    keep_within: match (keep_to_project, &parent_ignore_files_within) {
+                        (false, _) => KeepWithin::Anywhere,
+                        (true, None) => KeepWithin::Project,
+                        (true, Some(readable)) => KeepWithin::Directories(readable),
+                    },
                     cancel: &cancellation,
                 })?;
                 cancelled()?;
-                Some(changes)
+                (Some(changes.set), changes.diff)
             }
-            None => None,
+            None => (None, None),
         };
 
         // 1. Scan. A scan that is cancelled returns what it has; a document of a
@@ -772,6 +789,7 @@ impl<'a> Concat<'a> {
             }
             _ => None,
         };
+        let scanned_entries_alone = entries_alone.is_some();
         let mut listing = match entries_alone {
             // With what is to be left aside, to tell whether it is a file of the
             // project. (A directory is not left aside, and would be walked.)
@@ -812,6 +830,43 @@ impl<'a> Concat<'a> {
             files.retain(|file| !excluded_files.contains(file));
             files
         });
+        // The same goes for a changed file whose name was recorded in another
+        // spelling than the disk has for it (another case, or characters that are
+        // composed otherwise, where the file system takes the two for one name):
+        // it is the file the scan lists, or has yet to list. What the source of
+        // the changes names must not get lost for being spelled its way.
+        // (The source knows a file by the name it gave it: kept, to ask for its
+        // diff.)
+        let mut named_by_the_source: HashMap<PathBuf, PathBuf> = HashMap::new();
+        if let Some(changes) = changes.as_mut() {
+            let respelled: Vec<(PathBuf, PathBuf)> = {
+                let listed: HashSet<&Path> = listing
+                    .items
+                    .iter()
+                    .map(|item| item.path.as_path())
+                    .collect();
+                let spelling = DiskSpelling::of_project(&root);
+                changes
+                    .present()
+                    .filter(|named| !listed.contains(named.as_path()))
+                    .filter_map(|named| {
+                        let spelled = spelling.of(named)?;
+                        (&spelled != named).then(|| (named.clone(), spelled))
+                    })
+                    .collect()
+            };
+            if !respelled.is_empty() {
+                if scanned_entries_alone {
+                    let spelled = respelled.iter().map(|(_, spelled)| spelled);
+                    let more = scan(&ScanRequest::entries(&root, spelled)?)?;
+                    add_to_listing(&mut listing, more);
+                }
+                for (named, spelled) in respelled {
+                    changes.respell(&named, spelled.clone());
+                    named_by_the_source.insert(spelled, named);
+                }
+            }
+        }
 
         // A scan that lists nothing because the ignore files above the project
         // hide every entry of it is one its caller cannot make sense of by looking
@@ -1095,7 +1150,7 @@ impl<'a> Concat<'a> {
             Some(changes) => selected_files
                 .iter()
                 .chain(left_out.iter().map(|file| &file.path))
-                .filter_map(|path| Some((path.clone(), changes.get(path)?.change.clone())))
+                .filter_map(|path| Some((path.clone(), changes.get(path)?.clone())))
                 .collect(),
             None => HashMap::new(),
         };
@@ -1103,34 +1158,70 @@ impl<'a> Concat<'a> {
             file.change = changes_of_the_run.get(&file.path).cloned();
         }
         // And what the document says about them: the list, in the order of the
-        // paths, and the diff of these files if the changes come with one.
+        // paths. (The diff is fetched when the document is built.)
         let section = match &changes {
-            Some(changes) => {
+            Some(_) => {
                 let mut paths: Vec<&PathBuf> = changes_of_the_run.keys().collect();
                 paths.sort();
                 let mut section = ChangesSection::default();
-                let mut diff = String::new();
                 for path in paths {
-                    let Some(file) = changes.get(path) else {
-                        continue;
-                    };
+                    let change = &changes_of_the_run[path];
                     section.lines.push(ChangeLine {
-                        kind: file.change.kind,
+                        kind: change.kind,
                         display_path: display_path(path, &root, relative_paths)?,
-                        renamed_from: match &file.change.renamed_from {
+                        renamed_from: match &change.renamed_from {
                             Some(from) => Some(display_path(from, &root, relative_paths)?),
                             None => None,
                         },
                     });
-                    if let Some(part) = &file.diff {
-                        diff += part;
-                        if !part.ends_with('\n') {
-                            diff.push('\n');
+                }
+                Some(section)
+            }
+            None => None,
+        };
+        // The diff follows the selection: it has a part for every changed file
+        // the document has a block for and for every file that is gone, and a
+        // line in the place of the part of a changed file that was left out, so
+        // that what is missing is missed.
+        let diff = match diff_source {
+            Some(source) => {
+                let mut wanted: HashSet<PathBuf> = selected_files
+                    .iter()
+                    .filter(|path| changes_of_the_run.contains_key(*path))
+                    .cloned()
+                    .collect();
+                let mut left_out_of_it = Vec::new();
+                for file in left_out.iter().filter(|file| file.change.is_some()) {
+                    match &file.skipped {
+                        Some(SkipReason::Deleted) => {
+                            wanted.insert(file.path.clone());
                         }
+                        reason => left_out_of_it.push((
+                            file.path.clone(),
+                            format!(
+                                "# no diff for {}: left out ({})\n",
+                                file.display_path,
+                                reason.as_ref().map_or("not embedded", SkipReason::name)
+                            ),
+                        )),
                     }
                 }
-                section.diff = (!diff.is_empty()).then_some(diff);
-                Some(section)
+                // Asked for by the names the source has for the files.
+                let spelled: HashMap<PathBuf, PathBuf> = named_by_the_source
+                    .into_iter()
+                    .filter(|(spelled, _)| wanted.contains(spelled))
+                    .map(|(spelled, named)| (named, spelled))
+                    .collect();
+                for (named, on_disk) in &spelled {
+                    wanted.remove(on_disk);
+                    wanted.insert(named.clone());
+                }
+                Some(PlannedDiff {
+                    source,
+                    wanted,
+                    spelled,
+                    left_out_of_it,
+                })
             }
             None => None,
         };
@@ -1162,6 +1253,7 @@ impl<'a> Concat<'a> {
             request,
             selected_sizes,
             changes: changes_of_the_run,
+            diff,
             left_out,
             excluded,
             hidden_by_ignore_files_above,
@@ -1272,10 +1364,40 @@ fn as_the_disk_spells_them(
     if named.iter().all(|path| listed.contains(path.as_path())) {
         return named;
     }
-    let resolved_root = root.canonicalize().ok();
-    let spelled = |path: &Path| -> Option<PathBuf> {
-        let resolved_root = resolved_root.as_deref()?;
-        if linked_directory_above(root, path).is_some() {
+    let spelling = DiskSpelling::of_project(root);
+    named
+        .into_iter()
+        .map(|path| match listed.contains(path.as_path()) {
+            true => path,
+            false => spelling.of(&path).unwrap_or(path),
+        })
+        .collect()
+}
+
+/// The names the disk has for the paths of a project: the one rule for a path
+/// that somebody wrote (a caller who names a file, git that has recorded one) and
+/// that the file system takes for an entry it spells otherwise.
+struct DiskSpelling<'a> {
+    root: &'a Path,
+    /// The root as the file system resolves it, if it does.
+    resolved_root: Option<PathBuf>,
+}
+
+impl<'a> DiskSpelling<'a> {
+    /// The spelling of the paths of the project at `root`.
+    fn of_project(root: &'a Path) -> Self {
+        Self {
+            root,
+            resolved_root: root.canonicalize().ok(),
+        }
+    }
+
+    /// `path`, a path of the project, under the name the disk has for it. `None`
+    /// for what is not there, what lies behind a linked directory and what does
+    /// not resolve to a path of the project.
+    fn of(&self, path: &Path) -> Option<PathBuf> {
+        let resolved_root = self.resolved_root.as_deref()?;
+        if linked_directory_above(self.root, path).is_some() {
             return None;
         }
         let resolved = match path.symlink_metadata().ok()?.file_type().is_symlink() {
@@ -1283,15 +1405,8 @@ fn as_the_disk_spells_them(
             false => path.canonicalize().ok()?,
         };
         let below = resolved.strip_prefix(resolved_root).ok()?;
-        (!below.as_os_str().is_empty()).then(|| root.join(below))
-    };
-    named
-        .into_iter()
-        .map(|path| match listed.contains(path.as_path()) {
-            true => path,
-            false => spelled(&path).unwrap_or(path),
-        })
-        .collect()
+        (!below.as_os_str().is_empty()).then(|| self.root.join(below))
+    }
 }
 
 /// What the estimate of a document counts for a named file that cannot be looked
@@ -1532,6 +1647,8 @@ pub struct ConcatPlan<'a> {
     /// What became of the files of the run that have changed, for a run over the
     /// changed files; empty otherwise.
     changes: HashMap<PathBuf, Change>,
+    /// The diff the document is to show, yet to be fetched.
+    diff: Option<PlannedDiff>,
     /// The files that pass the filters and get no block in the document.
     left_out: Vec<ReportedFile>,
     /// The files of the project that were left aside ([`Concat::exclude_files`]).
@@ -1540,6 +1657,59 @@ pub struct ConcatPlan<'a> {
     hidden_by_ignore_files_above: Vec<PathBuf>,
     cancellation: CancellationToken,
     on_progress: Option<ProgressCallback<'a>>,
+}
+
+/// The diff of a run over the changed files that was asked for one: what it will
+/// be made of when the document is built. A plan does not fetch it.
+struct PlannedDiff {
+    /// Fetches the parts of the wanted files.
+    source: DiffSource,
+    /// The changed files the diff has a part for, if there is something to
+    /// compare them with: those the document has a block for, and those that are
+    /// gone.
+    wanted: HashSet<PathBuf>,
+    /// Of the wanted files, those the disk spells otherwise than the source of
+    /// the changes names them: by the name of the source, the name on disk,
+    /// which is where the file stands in the order of the document.
+    spelled: HashMap<PathBuf, PathBuf>,
+    /// The changed files that were left out of the document, each with the line
+    /// that stands in the diff for its part.
+    left_out_of_it: Vec<(PathBuf, String)>,
+}
+
+impl PlannedDiff {
+    /// Fetches the diff: the parts and the lines that stand for parts, in the
+    /// order of the paths. `None` if there is nothing to show. The parts together
+    /// weigh at most `limit` bytes, or the diff is refused
+    /// ([`CoreError::OutputTooLarge`]): a document that may weigh no more could
+    /// not hold them.
+    fn fetch(self, limit: u64, cancel: &CancellationToken) -> Result<Option<String>, CoreError> {
+        let parts = (self.source)(&DiffQuery {
+            wanted: &self.wanted,
+            limit,
+            cancel,
+        })?;
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let mut pieces: Vec<(PathBuf, String)> = parts
+            .into_iter()
+            .map(|(named, part)| match self.spelled.get(&named) {
+                Some(on_disk) => (on_disk.clone(), part),
+                None => (named, part),
+            })
+            .chain(self.left_out_of_it)
+            .collect();
+        pieces.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut diff = String::with_capacity(pieces.iter().map(|(_, piece)| piece.len() + 1).sum());
+        for (_, piece) in &pieces {
+            diff += piece;
+            if !piece.ends_with('\n') {
+                diff.push('\n');
+            }
+        }
+        Ok((!diff.is_empty()).then_some(diff))
+    }
 }
 
 impl ConcatPlan<'_> {
@@ -1587,7 +1757,9 @@ impl ConcatPlan<'_> {
 
     /// What the document will say about the changes of its files, for a run over
     /// the changed files (`Concat::changed`, with the feature `git`): the list of
-    /// them, and their diff if it was asked for. `None` for any other run.
+    /// them. `None` for any other run. The diff, if the run was asked for one, is
+    /// not fetched for a plan: it is no part of this, and none of
+    /// [`estimated_size`](Self::estimated_size).
     pub fn changes(&self) -> Option<&ChangesSection> {
         self.request.changes.as_ref()
     }
@@ -1684,15 +1856,21 @@ impl ConcatPlan<'_> {
         ) -> Result<(T, u64), CoreError>,
     ) -> Result<(T, Report), CoreError> {
         let Self {
-            request,
+            mut request,
             selected_sizes,
             changes,
+            diff,
             left_out: mut files,
             excluded: _,
             hidden_by_ignore_files_above,
             cancellation,
             mut on_progress,
         } = self;
+        // The diff, for the files it turned out to be of: fetched now that a
+        // document is built, and held to the limit of that document.
+        if let (Some(diff), Some(section)) = (diff, request.changes.as_mut()) {
+            section.diff = diff.fetch(request.max_output_size, &cancellation)?;
+        }
         let (root, format) = (request.root_path.clone(), request.format);
         let relative_paths = request.use_relative_paths;
         // The selection, to account for each of its entries: the generation reports
