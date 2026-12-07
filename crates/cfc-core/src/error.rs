@@ -91,6 +91,31 @@ pub enum CoreError {
         message: String,
     },
 
+    /// What has changed in a project could not be told: git, which is asked
+    /// (`Concat::changed`, with the feature `git`), could not be started, the
+    /// project lies in no repository (for a run that keeps to its project: in none
+    /// that begins where the run may read), or git failed. The message says which.
+    #[error("{message}")]
+    Git {
+        /// The project that was asked about.
+        path: PathBuf,
+        /// What went wrong, with what git said about it.
+        message: String,
+    },
+
+    /// The revision the changes of a project were to be told from is none they can
+    /// be told from: it names no commit of the repository, or one whose history
+    /// has nothing in common with that of the working tree, or it is nothing that
+    /// could name a commit (it is empty, or would be read as an option).
+    #[error(
+        "Not a revision the changes can be told from: `{revision}` (it names no commit of \
+         the repository, or one without a common history)"
+    )]
+    InvalidRevision {
+        /// The revision as it was written.
+        revision: String,
+    },
+
     /// The operation was cancelled (see [`CancellationToken`](crate::CancellationToken)).
     #[error("Operation was cancelled by the user")]
     Cancelled,

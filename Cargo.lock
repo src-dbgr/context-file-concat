@@ -529,6 +529,7 @@ version = "0.7.0"
 dependencies = [
  "cfc-core",
  "cfc-interface",
+ "cfc-test-support",
  "clap",
  "ctrlc",
  "insta",
@@ -569,6 +570,7 @@ name = "cfc-interface"
 version = "0.7.0"
 dependencies = [
  "cfc-core",
+ "cfc-test-support",
  "schemars",
  "serde",
  "serde_json",
@@ -581,6 +583,7 @@ version = "0.7.0"
 dependencies = [
  "cfc-core",
  "cfc-interface",
+ "cfc-test-support",
  "clap",
  "dunce",
  "insta",

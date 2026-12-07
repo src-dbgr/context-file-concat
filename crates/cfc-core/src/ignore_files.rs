@@ -566,7 +566,7 @@ impl Spelling<'_> {
 /// On Windows that is `C:\dir` for `\\?\C:\dir` and `\\server\share\dir` for
 /// `\\?\UNC\server\share\dir` (the verbatim form, which resolving produces);
 /// everywhere else it is the path.
-fn usual_form(path: &Path) -> PathBuf {
+pub(crate) fn usual_form(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};

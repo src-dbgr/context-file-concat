@@ -2,6 +2,7 @@
 //! CDATA sections. The rules are spelled out at the format.
 
 use super::{Overhead, Part, Renderer, Summary};
+use crate::changes::ChangeLine;
 use crate::SkipReason;
 use memchr::memmem;
 use std::borrow::Cow;
@@ -11,6 +12,10 @@ const ROOT_END: &str = "</cfc_output>\n";
 const TREE_START: &str = "<directory_tree><![CDATA[";
 const TREE_END: &str = "]]></directory_tree>\n";
 const FILE_END: &str = "]]></file>\n";
+const CHANGES_START: &str = "<changes>\n";
+const CHANGES_END: &str = "</changes>\n";
+const DIFF_START: &str = "<diff><![CDATA[";
+const DIFF_END: &str = "]]></diff>\n";
 /// What ends a CDATA section, and so cannot be inside of one.
 const CDATA_END: &str = "]]>";
 /// [`CDATA_END`] spread over two sections: `]]` ends the first, `>` begins the next.
@@ -47,6 +52,30 @@ impl Renderer for Xml {
             .with(TREE_END)
     }
 
+    /// An empty element per file, which says what became of it in attributes.
+    fn changes<'a>(&self, changes: &'a [ChangeLine]) -> Part<'a> {
+        let mut list = String::new();
+        for change in changes {
+            list += &format!(
+                "<change kind=\"{}\" path=\"{}\"",
+                change.kind.name(),
+                attribute(&change.display_path)
+            );
+            if let Some(from) = &change.renamed_from {
+                list += &format!(" from=\"{}\"", attribute(from));
+            }
+            list += "/>\n";
+        }
+        Part::new().with(CHANGES_START).with(list).with(CHANGES_END)
+    }
+
+    fn diff<'a>(&self, diff: &'a str) -> Part<'a> {
+        Part::new()
+            .with(DIFF_START)
+            .with(cdata(diff))
+            .with(DIFF_END)
+    }
+
     /// A file that was skipped is an empty element that names the reason in
     /// attributes; the marker other formats show is not written.
     fn file<'a>(
@@ -71,7 +100,8 @@ impl Renderer for Xml {
             | SkipReason::LinkOutOfProject
             | SkipReason::SpecialFile
             | SkipReason::Ignored
-            | SkipReason::VcsMetadata => String::new(),
+            | SkipReason::VcsMetadata
+            | SkipReason::Deleted => String::new(),
             SkipReason::TooLarge { size } => format!(" size=\"{size}\""),
             SkipReason::Unreadable { message } => {
                 format!(" reason=\"{}\"", attribute(message))

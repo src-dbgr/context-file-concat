@@ -134,6 +134,19 @@ pub fn hint(kind: ErrorKind, roots: &str) -> Option<String> {
              the directory of the project."
                 .to_string(),
         ),
+        ErrorKind::InvalidRevision => Some(
+            "`since` takes what git reads as one commit of the repository of the project: a \
+             tag, a branch or a commit (`v1.2.0`, `main`, `HEAD~3`). Leave it out to get the \
+             changes since the last commit."
+                .to_string(),
+        ),
+        ErrorKind::Git => Some(format!(
+            "`changed` asks git (2.32 or newer), which has to be installed where the server runs, about the \
+             repository the project lies in. The repository has to begin inside {roots} (the \
+             project, or a directory above it that the server serves) and to be kept there: \
+             the server follows no worktree or submodule to a repository elsewhere. Without \
+             `changed` the call needs no repository."
+        )),
         _ => None,
     }
 }

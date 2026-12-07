@@ -16,6 +16,7 @@ use cfc_core::token_counter::count_tokens_async;
 use cfc_core::{CancellationToken, Concat, CoreError};
 use cfc_interface::error::Failure;
 use cfc_interface::json::{ConcatOutput, PlanOutput, TokensOutput, TOKEN_ENCODING};
+use cfc_interface::options::RunOptions;
 use cfc_interface::summary;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::model::{
@@ -34,6 +35,8 @@ pub struct Server {
     roots: AllowedRoots,
     /// The most a document, or the JSON of a plan, may weigh, in bytes.
     max_output: u64,
+    /// Whether a call may ask for the changed files, which git is run for.
+    git: bool,
     /// Tells when the client is gone.
     closed: Closed,
     /// The tools, as a client lists and calls them: made once, with their schemas.
@@ -42,11 +45,15 @@ pub struct Server {
 
 impl Server {
     /// A server that reads below `roots` and answers with at most `max_output`
-    /// bytes of document, for the client `closed` tells the leaving of.
-    pub fn new(roots: AllowedRoots, max_output: u64, closed: Closed) -> Self {
+    /// bytes of document, for the client `closed` tells the leaving of. With
+    /// `git` a call may ask for the changed files, which git is run for; without
+    /// it, which is how a server is started unless it is told otherwise, the
+    /// server starts no process at all.
+    pub fn new(roots: AllowedRoots, max_output: u64, git: bool, closed: Closed) -> Self {
         Self {
             roots,
             max_output,
+            git,
             closed,
             tools: Self::tool_router(),
         }
@@ -59,6 +66,21 @@ impl Server {
             context,
             closed: self.closed.clone(),
             cancel: CancellationToken::new(),
+        }
+    }
+
+    /// `options` if this server runs what they ask for. A run over the changed
+    /// files asks git, which a server that was told not to run it refuses: said
+    /// before anything is looked at.
+    fn permitted(&self, options: RunOptions) -> Result<RunOptions, Failure> {
+        match options.changed.is_some() && !self.git {
+            true => Err(Failure::usage(
+                "This server does not run git, so it cannot tell which files have changed: \
+                 `changed` is available only on a server that was started with --git \
+                 (`cfc-mcp --git`), which whoever set the server up decides. Call the tool \
+                 without `changed`, `since` and `diff`.",
+            )),
+            false => Ok(options),
         }
     }
 
@@ -190,8 +212,10 @@ impl Server {
         description = "Lists what a `concat` call with the same arguments would do, without \
             generating the document: every file of the project directory that passes the filters \
             (path, size, whether it would be in the document, and if not why: binary, too_large, \
-            link_out_of_project, special_file, ignored, vcs_metadata), and the size the document would have \
-            (`estimated_bytes`). Respects .gitignore. The scan looks at the beginning of each \
+            link_out_of_project, special_file, ignored, vcs_metadata, deleted), and the size the document would have \
+            (`estimated_bytes`). Respects .gitignore. With `changed` (on a server started with \
+            --git) only the files git reports as changed (in the working tree, or since a \
+            revision: `since`), each with what became of it (`change`). The scan looks at the beginning of each \
             file to tell text from binary; files are read in full only if `content_contains` is \
             set. Call this first: check `estimated_bytes` against the output limit of the \
             server, and narrow the selection (include, extensions, ignore, files) until the \
@@ -213,7 +237,7 @@ impl Server {
         let call = self.call("plan", context);
         let planned = async {
             let params: PlanParams = params::read(arguments)?;
-            let options = params.run_options(&self.roots)?;
+            let options = self.permitted(params.run_options(&self.roots)?)?;
             let (run, watched) = call.watched(options.to_concat(&call.cancel));
             let plan = call.until_done(run.plan_async(), watched).await?;
             let limit = self.max_output;
@@ -255,6 +279,10 @@ impl Server {
             selected file under its path. The second text block of the result is a JSON summary \
             of the run: the files in the document, the files left out and why, its size, and its \
             token count if `count_tokens` is set. Respects .gitignore, leaves out binary files. \
+            With `changed` (on a server started with --git) the document holds only the files \
+            that have changed (in the working tree, or since a revision: `since`) and lists the \
+            changes; with `diff` it shows their unified diff as well: for a review of the work \
+            at hand. \
             Fails with the error kind `output_too_large` if the answer (the document and the \
             summary with its list of files) would be larger than the output limit of the server \
             (or `max_output_bytes`): call `plan` with the same arguments first to see the size \
@@ -276,7 +304,7 @@ impl Server {
         let call = self.call("concat", context);
         let concatenated = async {
             let params: ConcatParams = params::read(arguments)?;
-            let mut options = params.run_options(&self.roots)?;
+            let mut options = self.permitted(params.run_options(&self.roots)?)?;
             // The caller may ask for less than the server returns, never for more.
             let limit = params
                 .max_output_bytes
@@ -347,12 +375,24 @@ impl Server {
 #[tool_handler(router = self.tools)]
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
+        let changed = match self.git {
+            true => {
+                "To review or explain the work at hand, pass `changed` (and `since`, `diff`): \
+                 the files that have changed, as git tells them (this server was started with \
+                 --git and runs git for that, read-only). "
+            }
+            false => {
+                "This server was not started with --git and runs no program: the argument \
+                 `changed` (the files that have changed) is refused. "
+            }
+        };
         let instructions = format!(
             "cfc (Context File Concatenator) turns the files of a project directory into one \
              document for a language model. Call `plan` first to see which files a document \
              would hold and how large it would be, narrow the selection with its filters, then \
              call `concat` with the same arguments to get the document. `count_tokens` counts \
-             the tokens of any text. The tools only read: nothing is written or changed. \
+             the tokens of any text. {changed}The tools only read: nothing is written or \
+             changed. \
              This server reads only what lies inside {roots}; a relative `root` is relative to \
              the first of them. An answer of `plan` or `concat` may be at most {limit} bytes: \
              the document or the summary, and the list of the files, which is sent twice.",

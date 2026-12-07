@@ -5,7 +5,8 @@
 //! those become a run of the facade.
 
 use cfc_core::{Format, Header, TreeScope};
-use cfc_interface::options::RunOptions;
+use cfc_interface::error::Failure;
+use cfc_interface::options::{changed_files, tree_scope, RunOptions};
 use cfc_interface::size::parse_size;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use std::ffi::OsString;
@@ -235,6 +236,23 @@ pub struct ProjectArgs {
     #[arg(short = '0', long, requires = "files_from", help_heading = "Selection")]
     pub null: bool,
 
+    /// Embed only files that have changed, as git tells them: what differs from
+    /// the last commit in the working tree (staged or not), and the files git has
+    /// not been told about and does not ignore. Deleted files are reported
+    #[arg(long, help_heading = "Selection")]
+    pub changed: bool,
+
+    /// With --changed: tell the changes from this revision instead of the last
+    /// commit (a commit, a tag, a branch): what the work has changed since it
+    /// left that revision, committed or not
+    #[arg(
+        long,
+        value_name = "REVISION",
+        requires = "changed",
+        help_heading = "Selection"
+    )]
+    pub since: Option<String>,
+
     /// Embed only files with this extension
     #[arg(long, value_name = "EXTENSION", help_heading = "Selection")]
     pub ext: Vec<String>,
@@ -259,22 +277,27 @@ pub struct ProjectArgs {
     #[arg(long, help_heading = "Document")]
     pub binary_markers: bool,
 
+    /// With --changed: show how the files have changed as well, as a unified diff
+    /// after the list of the changes
+    #[arg(long, requires = "changed", help_heading = "Document")]
+    pub diff: bool,
+
     /// No directory tree
     #[arg(long, help_heading = "Document")]
     pub no_tree: bool,
 
     /// What the directory tree shows: project (every entry of the project,
     /// whatever is selected) or selection (the files of the document and the
-    /// directories that lead to them)
+    /// directories that lead to them) [default: project; with --changed:
+    /// selection]
     #[arg(
         long,
         value_name = "SCOPE",
-        default_value_t,
         value_parser = parse_tree_scope,
         conflicts_with = "no_tree",
         help_heading = "Document"
     )]
-    pub tree: TreeScope,
+    pub tree: Option<TreeScope>,
 
     /// Hide what the pattern matches from the tree, and from the tree only
     #[arg(long, value_name = "PATTERN", help_heading = "Document")]
@@ -316,7 +339,7 @@ impl ProjectArgs {
     /// The run these arguments describe. `listed_files` is what `--files-from`
     /// named (`None` without the option): reading it is for the caller, as it may
     /// be standard input.
-    pub fn run_options(&self, listed_files: Option<Vec<PathBuf>>) -> RunOptions {
+    pub fn run_options(&self, listed_files: Option<Vec<PathBuf>>) -> Result<RunOptions, Failure> {
         // No file named: all of them are candidates, which is not "none of them".
         // A list that names none is a list: none of them is a candidate.
         let files = match (self.file.is_empty(), listed_files) {
@@ -340,6 +363,7 @@ impl ProjectArgs {
         options.ignore_files = !self.no_ignore_files;
         options.include = self.include.clone();
         options.files = files;
+        options.changed = changed_files(self.changed, self.since.as_deref(), self.diff)?;
         options.extensions = self.ext.clone();
         options.name_contains = self.name.clone();
         options.content_contains = self.grep.clone();
@@ -347,13 +371,13 @@ impl ProjectArgs {
         options.max_file_size = self.max_file_size;
         options.binary_markers = self.binary_markers;
         options.tree = !self.no_tree;
-        options.tree_scope = self.tree;
+        options.tree_scope = tree_scope(self.tree, self.changed);
         options.tree_ignore = self.tree_ignore.clone();
         options.prune_empty_dirs = self.prune_empty_dirs;
         options.relative_paths = !self.absolute;
         options.header = header;
         options.max_output = self.max_output;
-        options
+        Ok(options)
     }
 }
 
@@ -536,7 +560,7 @@ mod tests {
             Command::Concat(concat) => concat.project,
             _ => panic!("{args:?} is concat"),
         };
-        let plain = project(&["p"]).run_options(None);
+        let plain = project(&["p"]).run_options(None).unwrap();
         assert_eq!(plain, RunOptions::new("p"));
         assert_eq!(plain.header, Header::Now);
 
@@ -571,7 +595,8 @@ mod tests {
             "--max-output",
             "2M",
         ])
-        .run_options(Some(vec![PathBuf::from("b.txt")]));
+        .run_options(Some(vec![PathBuf::from("b.txt")]))
+        .unwrap();
         assert_eq!(options, {
             let mut options = RunOptions::new("p");
             options.format = Format::Xml;
@@ -596,28 +621,88 @@ mod tests {
         });
 
         assert_eq!(
-            project(&["p", "--no-header"]).run_options(None).header,
+            project(&["p", "--no-header"])
+                .run_options(None)
+                .unwrap()
+                .header,
             Header::None
         );
         // What the tree shows: the project, unless the selection is asked for. A
         // tree cannot be asked for and left out.
         assert_eq!(
-            project(&["p"]).run_options(None).tree_scope,
+            project(&["p"]).run_options(None).unwrap().tree_scope,
             TreeScope::Project
         );
-        let selection = project(&["p", "--tree", "selection"]).run_options(None);
+        let selection = project(&["p", "--tree", "selection"])
+            .run_options(None)
+            .unwrap();
         assert!(selection.tree && selection.tree_scope == TreeScope::Selection);
-        assert!(project(&["p", "--tree=project"]).run_options(None).tree);
+        assert!(
+            project(&["p", "--tree=project"])
+                .run_options(None)
+                .unwrap()
+                .tree
+        );
         assert!(parse(&["p", "--tree", "selection", "--no-tree"]).is_err());
         assert!(parse(&["p", "--tree", "files"]).is_err());
         // A list that names no file is a list.
         assert_eq!(
-            project(&["p"]).run_options(Some(Vec::new())).files,
+            project(&["p"]).run_options(Some(Vec::new())).unwrap().files,
             Some(Vec::new())
         );
         assert_eq!(
-            project(&["p", "--file", "a"]).run_options(None).files,
+            project(&["p", "--file", "a"])
+                .run_options(None)
+                .unwrap()
+                .files,
             Some(vec![PathBuf::from("a")])
+        );
+    }
+
+    #[test]
+    fn the_changed_files_are_one_option_of_a_run() {
+        use cfc_core::ChangedFiles;
+        let project = |args: &[&str]| match parse(args).unwrap().0 {
+            Command::Concat(concat) => concat.project,
+            _ => panic!("{args:?} is concat"),
+        };
+        assert_eq!(project(&["p"]).run_options(None).unwrap().changed, None);
+        assert_eq!(
+            project(&["p", "--changed"])
+                .run_options(None)
+                .unwrap()
+                .changed,
+            Some(ChangedFiles::in_working_tree())
+        );
+        assert_eq!(
+            project(&["p", "--changed", "--since", "v1", "--diff"])
+                .run_options(None)
+                .unwrap()
+                .changed,
+            Some(ChangedFiles::in_working_tree().since("v1").with_diff(true))
+        );
+        // The tree of such a run is that of the selection, unless another is
+        // asked for.
+        let scope = |args: &[&str]| project(args).run_options(None).unwrap().tree_scope;
+        assert_eq!(scope(&["p"]), TreeScope::Project);
+        assert_eq!(scope(&["p", "--changed"]), TreeScope::Selection);
+        assert_eq!(
+            scope(&["p", "--changed", "--tree", "project"]),
+            TreeScope::Project
+        );
+        assert_eq!(scope(&["p", "--tree", "selection"]), TreeScope::Selection);
+        // What says something about the changed files needs them.
+        assert!(parse(&["p", "--since", "v1"]).is_err());
+        assert!(parse(&["p", "--diff"]).is_err());
+        // What looks like an option is none of a revision: it is not read as one
+        // here, and where it is written as a value the core refuses it.
+        assert!(parse(&["p", "--changed", "--since", "-x"]).is_err());
+        assert_eq!(
+            project(&["p", "--changed", "--since=-x"])
+                .run_options(None)
+                .unwrap()
+                .changed,
+            Some(ChangedFiles::in_working_tree().since("-x"))
         );
     }
 

@@ -40,7 +40,7 @@ path = "src/main.rs"
 # like (`schema`: the output schemas of the tools).
 [dependencies]
 cfc-core = { workspace = true, features = ["tokio"] }
-cfc-interface = { workspace = true, features = ["schema"] }
+cfc-interface = { workspace = true, features = ["schema", "git"] }
 # The protocol: the server side, the macros that make tools of methods, and
 # standard input and output as the transport.
 rmcp = { workspace = true, features = ["server", "macros", "transport-io"] }
@@ -52,6 +52,8 @@ serde_json.workspace = true
 dunce.workspace = true
 
 [dev-dependencies]
+# The repositories of the tests of a run over the changed files.
+cfc-test-support.workspace = true
 insta.workspace = true
 tempfile.workspace = true
 # Reads an input to its end, in the tests of the connection.

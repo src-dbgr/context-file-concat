@@ -22,6 +22,11 @@ pub enum ErrorKind {
     /// The directory that was named as a project lies in what a version control
     /// system keeps for itself (`.git`), for a front end that does not read that.
     VcsMetadata,
+    /// The revision the changed files were to be told from names no commit.
+    InvalidRevision,
+    /// What has changed could not be told: git is missing, the project lies in no
+    /// repository (or in none the front end may read), or git failed.
+    Git,
     /// The document, or the answer as a whole, would exceed the limit it was given.
     OutputTooLarge,
     /// The run was interrupted.
@@ -41,12 +46,14 @@ pub enum ErrorKind {
 
 impl ErrorKind {
     /// Every kind.
-    pub const ALL: [ErrorKind; 12] = [
+    pub const ALL: [ErrorKind; 14] = [
         ErrorKind::Usage,
         ErrorKind::InvalidPattern,
         ErrorKind::OutsideProject,
         ErrorKind::NotAFile,
         ErrorKind::VcsMetadata,
+        ErrorKind::InvalidRevision,
+        ErrorKind::Git,
         ErrorKind::OutputTooLarge,
         ErrorKind::Cancelled,
         ErrorKind::Io,
@@ -64,6 +71,8 @@ impl ErrorKind {
             ErrorKind::OutsideProject => "outside_project",
             ErrorKind::NotAFile => "not_a_file",
             ErrorKind::VcsMetadata => "vcs_metadata",
+            ErrorKind::InvalidRevision => "invalid_revision",
+            ErrorKind::Git => "git",
             ErrorKind::OutputTooLarge => "output_too_large",
             ErrorKind::Cancelled => "cancelled",
             ErrorKind::Io => "io",
@@ -169,6 +178,8 @@ impl From<CoreError> for Failure {
             CoreError::InvalidPattern { pattern, .. } => {
                 (ErrorKind::InvalidPattern, None, Some(pattern), None)
             }
+            CoreError::InvalidRevision { .. } => (ErrorKind::InvalidRevision, None, None, None),
+            CoreError::Git { path, .. } => (ErrorKind::Git, Some(path), None, None),
             CoreError::Cancelled => (ErrorKind::Cancelled, None, None, None),
             CoreError::OutputTooLarge { limit } => {
                 (ErrorKind::OutputTooLarge, None, None, Some(limit))

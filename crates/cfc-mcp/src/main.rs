@@ -43,7 +43,9 @@ use std::time::Duration;
     long_about = "MCP server of the Context File Concatenator.\n\n\
         Speaks the Model Context Protocol on standard input and output; it is started by an MCP \
         client (Claude Code, Claude Desktop, an IDE), not by hand. Its tools `plan`, `concat` \
-        and `count_tokens` only read, and only below the directories named with --root.",
+        and `count_tokens` only read, and only below the directories named with --root. With \
+        --git the server may run git, read-only, in the project of a call, to tell which \
+        files have changed (the argument `changed`); without it, it starts no process.",
     after_help = "The tools and the configuration of the clients are described in docs/mcp.md."
 )]
 struct Args {
@@ -56,6 +58,13 @@ struct Args {
     /// with K, M, G as powers of 1024)
     #[arg(long, value_name = "SIZE", value_parser = parse_size, default_value = "4M")]
     max_output: u64,
+
+    /// Let the tools run git, read-only, to tell which files have changed (the
+    /// argument `changed`). Without it the server starts no process at all and
+    /// refuses that argument. See docs/mcp.md before you switch it on for
+    /// directories whose repositories you have not made yourself
+    #[arg(long)]
+    git: bool,
 }
 
 /// How long the server waits, once its client is gone, for work that was cancelled
@@ -86,7 +95,7 @@ fn serve(args: &Args) -> Result<(), String> {
         .map_err(|error| format!("the runtime could not be started: {error}"))?;
     let served = runtime.block_on(async {
         let (transport, closed) = connection::stdio();
-        let running = Server::new(roots, args.max_output, closed)
+        let running = Server::new(roots, args.max_output, args.git, closed)
             .serve(transport)
             .await
             .map_err(|error| format!("the connection could not be set up: {error}"))?;
@@ -116,6 +125,8 @@ mod tests {
         let args = Args::try_parse_from(["cfc-mcp"]).unwrap();
         assert!(args.roots.is_empty());
         assert_eq!(args.max_output, 4 << 20);
+        assert!(!args.git);
+        assert!(Args::try_parse_from(["cfc-mcp", "--git"]).unwrap().git);
 
         let args = Args::try_parse_from([
             "cfc-mcp",

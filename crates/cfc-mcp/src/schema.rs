@@ -124,7 +124,7 @@ mod tests {
         assert_eq!(concat["type"], "object");
         assert_eq!(concat["additionalProperties"], false);
         let properties = concat["properties"].as_object().unwrap();
-        assert_eq!(properties.len(), 20);
+        assert_eq!(properties.len(), 23);
         for (name, property) in properties {
             let description = property["description"].as_str().unwrap_or_default();
             assert!(!description.is_empty(), "{name} is described");
@@ -149,11 +149,12 @@ mod tests {
             properties["tree_scope"]["enum"],
             json!(["project", "selection"])
         );
-        assert_eq!(properties["tree_scope"]["default"], "project");
+        // What the tree shows by default depends on the call: the description says.
+        assert!(properties["tree_scope"].get("default").is_none());
         assert!(concat.get("required").is_none(), "{concat:?}");
 
         let plan = arguments::<PlanParams>();
-        assert_eq!(plan["properties"].as_object().unwrap().len(), 18);
+        assert_eq!(plan["properties"].as_object().unwrap().len(), 21);
         let count = arguments::<CountTokensParams>();
         assert_eq!(count["required"], json!(["text"]));
     }

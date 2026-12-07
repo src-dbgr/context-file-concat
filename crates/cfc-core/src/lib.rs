@@ -52,7 +52,8 @@
 //!
 //! The same builder narrows the selection down ([`Concat::include`],
 //! [`Concat::only_files`], [`Concat::extension`], [`Concat::name_contains`],
-//! [`Concat::content_contains`]), shapes the document
+//! [`Concat::content_contains`]; with the feature `git` also `Concat::changed`, the
+//! files that have changed), shapes the document
 //! ([`Concat::tree`], [`Concat::relative_paths`], [`Concat::format`],
 //! [`Concat::header`]), limits it ([`Concat::max_file_size`],
 //! [`Concat::max_output_size`]) and makes the run cancellable and observable
@@ -161,9 +162,10 @@
 //! | `tokio`      | The same operations as futures, run on Tokio's blocking pool: the finishers of the facade (`Concat::run_async`, `Concat::write_to_async`, `Concat::plan_async`, and `run_async` and `write_to_async` of a `ConcatPlan`), `DirectoryScanner::scan_async`, `DirectoryScanner::scan_in_batches_async`, `FileHandler::generate_async` and `token_counter::count_tokens_async`. A panic of the work becomes [`CoreError::WorkerFailed`], and a future that is dropped cancels its work, as if its token had been cancelled. |
 //! | `serde`      | `Serialize` and `Deserialize` for the values a caller passes on: [`Report`], [`ReportedFile`], [`SkipReason`], [`Format`], [`FileItem`], [`ScanProgress`]. |
 //! | `local-time` | `Header::local_now`: the header with the local time, as the desktop application shows it. Without it the crate knows UTC only. |
+//! | `git`        | `Concat::changed`: a run over the files that have changed ([`ChangedFiles`]: in the working tree, or since a revision), with what became of each ([`Change`]) and, on request, the diff in the document. Git is asked, as a process: the program `git` has to be on the `PATH`. This is the only code of the crate that starts a process (`src/git.rs`). |
 //!
 //! Without features the crate depends on neither Tokio nor chrono, and on serde not
-//! by itself (the tokenizer `bpe` brings it along).
+//! by itself (the tokenizer `bpe` brings it along), and it starts no process.
 //!
 //! # Stability
 //!
@@ -179,12 +181,15 @@
 
 mod boundary;
 mod cancellation;
+mod changes;
 mod concat;
 mod confinement;
 mod error;
 pub mod file_detection;
 mod file_handler;
 mod format;
+#[cfg(feature = "git")]
+mod git;
 mod header;
 mod ignore_files;
 mod ignore_rules;
@@ -231,6 +236,7 @@ pub struct FileItem {
 // callers do not depend on its file layout and every item has one path.
 pub use boundary::{Boundary, Place};
 pub use cancellation::CancellationToken;
+pub use changes::{Change, ChangeKind, ChangedFiles, ChangesSection};
 pub use concat::{Concat, ConcatPlan, Concatenation, Progress, Report, ReportedFile};
 pub use error::CoreError;
 pub use file_handler::{AppendedFile, FileHandler, GenerationRequest, SkipReason};
