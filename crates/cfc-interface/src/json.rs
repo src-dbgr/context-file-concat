@@ -432,10 +432,10 @@ impl<'a> From<&'a Failure> for ErrorBody<'a> {
                 let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
                 exact_path(&absolute)
             }),
-            pattern: error.pattern.as_deref(),
-            limit: error.limit,
-            token_budget: error.tokens.map(|tokens| tokens.budget),
-            tokens_needed: error.tokens.map(|tokens| tokens.needed),
+            pattern: error.pattern(),
+            limit: error.limit(),
+            token_budget: error.tokens().map(|tokens| tokens.budget),
+            tokens_needed: error.tokens().map(|tokens| tokens.needed),
         }
     }
 }
@@ -615,13 +615,12 @@ mod tests {
             json!(absolute)
         );
 
-        let mut error = Failure::new(ErrorKind::OutputTooLarge, "too large");
-        error.limit = Some(10);
+        let error = Failure::from(cfc_core::CoreError::OutputTooLarge { limit: 10 });
         assert_eq!(
             to_value(ErrorOutput::from(&error)).unwrap(),
             json!({
                 "schema_version": 1,
-                "error": {"kind": "output_too_large", "message": "too large", "path": null, "limit": 10}
+                "error": {"kind": "output_too_large", "message": error.message, "path": null, "limit": 10}
             })
         );
     }

@@ -220,7 +220,7 @@ mod tests {
         assert!(answer().within(u64::MAX).is_ok());
         let too_large = answer().within(size - 1).unwrap_err();
         assert_eq!(too_large.kind, ErrorKind::OutputTooLarge);
-        assert_eq!(too_large.limit, Some(size - 1));
+        assert_eq!(too_large.limit(), Some(size - 1));
         // The text alone would have fitted, and so would the object.
         assert!(size - 1 > "2 tokens".len() as u64 + line.len() as u64);
         assert_eq!(
