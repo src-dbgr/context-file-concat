@@ -90,6 +90,10 @@ impl ErrorKind {
 }
 
 /// A failure of a front end.
+///
+/// It is what every function of a front end returns in its `Err`, so it is kept
+/// small: what only one kind has to say lies behind a pointer, and
+/// a test holds the size (a `PathBuf` is larger on Windows than elsewhere).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
     /// What went wrong, for a program.
@@ -98,13 +102,21 @@ pub struct Failure {
     pub message: String,
     /// The path the failure is about, if it is about one.
     pub path: Option<PathBuf>,
+    /// What the kind has to say beyond that, if it is one of those that do. Read
+    /// with [`Failure::pattern`], [`Failure::limit`] and [`Failure::tokens`].
+    detail: Option<Box<Detail>>,
+}
+
+/// What a failure of one kind says beyond its message and its path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Detail {
     /// The pattern, for [`ErrorKind::InvalidPattern`].
-    pub pattern: Option<String>,
+    Pattern(String),
     /// The limit in bytes, for [`ErrorKind::OutputTooLarge`].
-    pub limit: Option<u64>,
+    Limit(u64),
     /// The budget and what the document takes without a file, in tokens, for
     /// [`ErrorKind::TokenBudgetTooSmall`].
-    pub tokens: Option<TokenShortfall>,
+    Tokens(TokenShortfall),
 }
 
 /// A budget of tokens that a document does not fit even without a file.
@@ -123,9 +135,7 @@ impl Failure {
             kind,
             message: message.into(),
             path: None,
-            pattern: None,
-            limit: None,
-            tokens: None,
+            detail: None,
         }
     }
 
@@ -178,6 +188,31 @@ impl Failure {
         self.path = Some(path.to_path_buf());
         self
     }
+
+    /// The pattern, for [`ErrorKind::InvalidPattern`].
+    pub fn pattern(&self) -> Option<&str> {
+        match self.detail.as_deref() {
+            Some(Detail::Pattern(pattern)) => Some(pattern),
+            _ => None,
+        }
+    }
+
+    /// The limit in bytes, for [`ErrorKind::OutputTooLarge`].
+    pub fn limit(&self) -> Option<u64> {
+        match self.detail.as_deref() {
+            Some(Detail::Limit(limit)) => Some(*limit),
+            _ => None,
+        }
+    }
+
+    /// The budget and what the document takes without a file, in tokens, for
+    /// [`ErrorKind::TokenBudgetTooSmall`].
+    pub fn tokens(&self) -> Option<TokenShortfall> {
+        match self.detail.as_deref() {
+            Some(Detail::Tokens(tokens)) => Some(*tokens),
+            _ => None,
+        }
+    }
 }
 
 /// An error of the core: its kind for the tool, its text for the person. The text
@@ -185,43 +220,37 @@ impl Failure {
 impl From<CoreError> for Failure {
     fn from(error: CoreError) -> Self {
         let message = error.to_string();
-        let tokens = match error {
-            CoreError::TokenBudgetTooSmall { budget, needed } => {
-                Some(TokenShortfall { budget, needed })
-            }
-            _ => None,
-        };
-        let (kind, path, pattern, limit) = match error {
-            CoreError::Io { path, .. } => (ErrorKind::Io, Some(path), None, None),
-            CoreError::Write { .. } => (ErrorKind::Write, None, None, None),
-            CoreError::OutsideProject { path } => {
-                (ErrorKind::OutsideProject, Some(path), None, None)
-            }
-            CoreError::NotAFile { path } => (ErrorKind::NotAFile, Some(path), None, None),
-            CoreError::VcsMetadata { path } => (ErrorKind::VcsMetadata, Some(path), None, None),
-            CoreError::InvalidPattern { pattern, .. } => {
-                (ErrorKind::InvalidPattern, None, Some(pattern), None)
-            }
-            CoreError::InvalidRevision { .. } => (ErrorKind::InvalidRevision, None, None, None),
-            CoreError::Git { path, .. } => (ErrorKind::Git, Some(path), None, None),
-            CoreError::Cancelled => (ErrorKind::Cancelled, None, None, None),
+        let (kind, path, detail) = match error {
+            CoreError::Io { path, .. } => (ErrorKind::Io, Some(path), None),
+            CoreError::Write { .. } => (ErrorKind::Write, None, None),
+            CoreError::OutsideProject { path } => (ErrorKind::OutsideProject, Some(path), None),
+            CoreError::NotAFile { path } => (ErrorKind::NotAFile, Some(path), None),
+            CoreError::VcsMetadata { path } => (ErrorKind::VcsMetadata, Some(path), None),
+            CoreError::InvalidPattern { pattern, .. } => (
+                ErrorKind::InvalidPattern,
+                None,
+                Some(Detail::Pattern(pattern)),
+            ),
+            CoreError::InvalidRevision { .. } => (ErrorKind::InvalidRevision, None, None),
+            CoreError::Git { path, .. } => (ErrorKind::Git, Some(path), None),
+            CoreError::Cancelled => (ErrorKind::Cancelled, None, None),
             CoreError::OutputTooLarge { limit } => {
-                (ErrorKind::OutputTooLarge, None, None, Some(limit))
+                (ErrorKind::OutputTooLarge, None, Some(Detail::Limit(limit)))
             }
-            CoreError::TokenBudgetTooSmall { .. } => {
-                (ErrorKind::TokenBudgetTooSmall, None, None, None)
-            }
+            CoreError::TokenBudgetTooSmall { budget, needed } => (
+                ErrorKind::TokenBudgetTooSmall,
+                None,
+                Some(Detail::Tokens(TokenShortfall { budget, needed })),
+            ),
             // A thread that failed, a path that could not be shown, and whatever the
             // core learns to fail with later.
-            _ => (ErrorKind::Internal, None, None, None),
+            _ => (ErrorKind::Internal, None, None),
         };
         Self {
             kind,
             message,
             path,
-            pattern,
-            limit,
-            tokens,
+            detail: detail.map(Box::new),
         }
     }
 }
@@ -235,6 +264,18 @@ mod tests {
     fn the_kinds_have_names_of_their_own() {
         let names: HashSet<&str> = ErrorKind::ALL.iter().map(|kind| kind.name()).collect();
         assert_eq!(names.len(), ErrorKind::ALL.len());
+    }
+
+    /// Every function of a front end returns a `Failure` in its `Err`, and Clippy
+    /// refuses one of 128 bytes or more (`result_large_err`). The size depends on
+    /// the platform: a `PathBuf` takes 24 bytes on Unix and 32 on Windows, which
+    /// is how a `Failure` that passed here once failed the build there. The bound
+    /// is that of Windows with a field to spare, so that a field too many is
+    /// noticed on every platform.
+    #[test]
+    fn a_failure_stays_small_on_every_platform() {
+        let size = std::mem::size_of::<Failure>();
+        assert!(size <= 80, "a Failure takes {size} bytes");
     }
 
     #[test]
@@ -258,7 +299,7 @@ mod tests {
 
         let too_large: Failure = CoreError::OutputTooLarge { limit: 1536 }.into();
         assert_eq!(too_large.kind, ErrorKind::OutputTooLarge);
-        assert_eq!(too_large.limit, Some(1536));
+        assert_eq!(too_large.limit(), Some(1536));
         assert!(too_large.message.contains("1.5 KiB"));
 
         let pattern: Failure = CoreError::InvalidPattern {
@@ -267,7 +308,22 @@ mod tests {
         }
         .into();
         assert_eq!(pattern.kind, ErrorKind::InvalidPattern);
-        assert_eq!(pattern.pattern.as_deref(), Some("a["));
+        assert_eq!(pattern.pattern(), Some("a["));
+        assert_eq!(pattern.limit(), None);
+
+        let budget: Failure = CoreError::TokenBudgetTooSmall {
+            budget: 10,
+            needed: 25,
+        }
+        .into();
+        assert_eq!(budget.kind, ErrorKind::TokenBudgetTooSmall);
+        assert_eq!(
+            budget.tokens(),
+            Some(TokenShortfall {
+                budget: 10,
+                needed: 25
+            })
+        );
 
         assert_eq!(Failure::cancelled().kind, ErrorKind::Cancelled);
 
