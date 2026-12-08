@@ -3461,3 +3461,207 @@ fn a_run_that_keeps_to_its_project_writes_through_no_link_out_of_it() {
     cfc(at(&root, &["-o", path.to_str().unwrap()])).succeeded();
     assert_eq!(names_in(&outside), ["new.txt", "profile"]);
 }
+
+/// Whether an output file is one of the project is not read off its spelling:
+/// a project is spelled through a link, in another case, by the name the file
+/// system resolves it to, or from the working directory with `..`, and the
+/// project a run is given need not be spelled as its output file is. However
+/// the two are written, a file behind a link of the project that leads out of
+/// it is refused and nothing is created; a file that only passes the project on
+/// its way elsewhere, or stays in it, is written.
+#[cfg(unix)]
+#[test]
+fn an_output_file_enters_the_project_however_the_two_are_spelled() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    // The directory as it is named and as the file system resolves it, which
+    // differ where the temporary directory lies behind a link (macOS).
+    let named = dir.path().to_path_buf();
+    let resolved = named.canonicalize().unwrap();
+    let repo = named.join("repo");
+    let outside = named.join("outside");
+    fs::create_dir_all(repo.join("sub")).unwrap();
+    fs::create_dir_all(outside.join("dir")).unwrap();
+    fs::write(repo.join("a.txt"), "a\n").unwrap();
+    symlink("../outside/dir", repo.join("l_dir")).unwrap();
+    symlink("repo", named.join("alias")).unwrap();
+
+    let run = |directory: &Path, root: &str, output: &str| {
+        at_no_home(env!("CARGO_BIN_EXE_cfc"))
+            .current_dir(directory)
+            .args([root, "--keep-to-project", "--no-header", "--json"])
+            .args(["-o", output])
+            .output()
+            .unwrap()
+    };
+    let in_named = |path: &str| named.join(path).to_str().unwrap().to_string();
+    let in_resolved = |path: &str| resolved.join(path).to_str().unwrap().to_string();
+
+    let mut refused: Vec<(&str, PathBuf, String, String)> = vec![
+        (
+            "back out of a directory and through the link",
+            named.clone(),
+            "repo".into(),
+            "repo/sub/../l_dir/new.txt".into(),
+        ),
+        (
+            "from a directory of the project, both relative",
+            repo.join("sub"),
+            "..".into(),
+            "../l_dir/new.txt".into(),
+        ),
+        (
+            "the project through a link, the file not",
+            named.clone(),
+            "alias".into(),
+            "repo/l_dir/new.txt".into(),
+        ),
+        (
+            "the file through a link, the project not",
+            named.clone(),
+            "repo".into(),
+            "alias/l_dir/new.txt".into(),
+        ),
+        (
+            "the project as it is named, the file as it is resolved",
+            named.clone(),
+            in_named("repo"),
+            in_resolved("repo/l_dir/new.txt"),
+        ),
+        (
+            "the project as it is resolved, the file as it is named",
+            named.clone(),
+            in_resolved("repo"),
+            in_named("repo/l_dir/new.txt"),
+        ),
+        (
+            "the project relative, the file absolute",
+            repo.clone(),
+            ".".into(),
+            in_named("repo/l_dir/new.txt"),
+        ),
+        (
+            "the project relative, the file absolute and resolved",
+            repo.clone(),
+            ".".into(),
+            in_resolved("repo/l_dir/new.txt"),
+        ),
+        (
+            "through the link and a step back from where it leads",
+            named.clone(),
+            "repo".into(),
+            "repo/l_dir/../new.txt".into(),
+        ),
+    ];
+    // In another case, where the file system takes the two for one name.
+    if named.join("REPO").exists() {
+        refused.push((
+            "the file in another case",
+            named.clone(),
+            "repo".into(),
+            "REPO/l_dir/new.txt".into(),
+        ));
+        refused.push((
+            "the link in another case",
+            named.clone(),
+            "repo".into(),
+            "repo/L_DIR/new.txt".into(),
+        ));
+    }
+    for (case, directory, root, output) in &refused {
+        let run = run(directory, root, output);
+        assert_eq!(run.status.code(), Some(2), "{case}: {run:?}");
+        let error: Value = serde_json::from_slice(&run.stdout).unwrap();
+        assert_eq!(error["error"]["kind"], "outside_project", "{case}");
+        assert_eq!(names_in(&outside), ["dir"], "{case}");
+        assert!(names_in(&outside.join("dir")).is_empty(), "{case}");
+    }
+
+    // A file that is not one of the project, though its path passes it, and a
+    // file of the project, however it is spelled.
+    let written = [
+        (repo.clone(), ".", "../beside.txt".to_string(), "beside.txt"),
+        (
+            repo.join("sub"),
+            "..",
+            "../../beside.txt".into(),
+            "beside.txt",
+        ),
+        (
+            named.clone(),
+            "repo",
+            "repo/../beside.txt".into(),
+            "beside.txt",
+        ),
+        (
+            named.clone(),
+            "alias",
+            in_resolved("repo/in.txt"),
+            "repo/in.txt",
+        ),
+        (
+            named.clone(),
+            "repo",
+            "alias/sub/../in.txt".into(),
+            "repo/in.txt",
+        ),
+        (repo.join("sub"), "..", "in.txt".into(), "repo/sub/in.txt"),
+    ];
+    for (directory, root, output, file) in &written {
+        let run = run(directory, root, output);
+        assert_eq!(run.status.code(), Some(0), "{output}: {run:?}");
+        let file = named.join(file);
+        assert!(
+            fs::read_to_string(&file).unwrap().contains("a.txt"),
+            "{output}"
+        );
+        fs::remove_file(file).unwrap();
+    }
+    assert!(names_in(&outside.join("dir")).is_empty());
+}
+
+/// Git gives up on a comparison where a FIFO lies in the place of a file it
+/// tracks. A run that keeps to its project does not fail for it: the file has
+/// changed, and the run says that it is none.
+#[cfg(unix)]
+#[test]
+fn a_fifo_in_the_place_of_a_tracked_file_does_not_fail_the_changed_files() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let Some(repository) =
+        cfc_test_support::repository::Repository::init(&dir.path().join("project"))
+    else {
+        return;
+    };
+    let root = repository.root();
+    repository.write("a.txt", "one\n");
+    repository.write("b.txt", "one\n");
+    repository.commit_all("first");
+    if git_is_too_old_to_keep_to_a_project(root) {
+        return;
+    }
+    fs::remove_file(root.join("a.txt")).unwrap();
+    let name = std::ffi::CString::new(root.join("a.txt").as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o644) }, 0);
+    repository.write("b.txt", "two\n");
+
+    let options = ["--changed", "--diff", "--json", "--include-document"];
+    let result = cfc(kept_at(root, &options)).succeeded().json();
+    assert_eq!(changes(&result), ["modified a.txt", "modified b.txt"]);
+    assert_eq!(left_out_for(root, &result, "special_file"), ["a.txt"]);
+    assert_eq!(embedded(root, &result), ["b.txt"]);
+    assert!(result["document"]
+        .as_str()
+        .unwrap()
+        .contains("-one\n+two\n"));
+    // A run that reads wherever it is led would open it: git says what it is.
+    let run = cfc(at(root, &["--changed", "--json"]));
+    let error = run.json_error(1, "git");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported file type"),
+        "{error}"
+    );
+}
