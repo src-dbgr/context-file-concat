@@ -13,7 +13,9 @@
 //! After an intentional change, regenerate the fixture with
 //! `UPDATE_CONTRACT_FIXTURES=1 cargo test contract_fixture` and adapt the UI schema.
 
-use super::events::{IgnorePathRefusal, OutputSizeNotice, SaveResult, UserEvent};
+use super::events::{
+    GenerationSummary, IgnorePathRefusal, OutputSizeNotice, OverBudgetFile, SaveResult, UserEvent,
+};
 use super::script_for;
 use super::state::GeneratedDocument;
 use super::tasks::{LARGE_OUTPUT_SIZE, MAX_OUTPUT_SIZE};
@@ -79,17 +81,63 @@ fn example_events() -> Vec<UserEvent> {
         }
     }
 
-    let documents = vec![
+    let documents =
+        vec![
         UserEvent::ShowGeneratedContent {
             document: GeneratedDocument::for_test(
                 7,
                 "# CFC Output\n\nsrc/a.rs\n===FILE-START===\nlet s = \"ä\";\n---FILE-END-----\n\n",
             ),
             token_count: 21,
+            summary: None,
         },
         UserEvent::ShowGeneratedContent {
             document: GeneratedDocument::for_test(8, ""),
             token_count: 0,
+            summary: None,
+        },
+        // Within a budget of tokens: what fit, and what was left out.
+        UserEvent::ShowGeneratedContent {
+            document: GeneratedDocument::for_test(
+                9,
+                "# CFC Output
+
+src/a.rs
+===FILE-START===
+fn a() {}
+---FILE-END-----
+
+",
+            ),
+            token_count: 18,
+            summary: Some(GenerationSummary {
+                token_budget: 20,
+                embedded_files: 1,
+                over_budget_files: 2,
+                over_budget_bytes: 4096,
+                over_budget: vec![
+                    OverBudgetFile {
+                        path: "project/src/large.rs".to_string(),
+                        size: Some(4096),
+                    },
+                    OverBudgetFile {
+                        path: "project/src/gone.rs".to_string(),
+                        size: None,
+                    },
+                ],
+            }),
+        },
+        UserEvent::ShowGeneratedContent {
+            document: GeneratedDocument::for_test(10, "all of it
+"),
+            token_count: 3,
+            summary: Some(GenerationSummary {
+                token_budget: 100_000,
+                embedded_files: 4,
+                over_budget_files: 0,
+                over_budget_bytes: 0,
+                over_budget: Vec::new(),
+            }),
         },
     ];
 

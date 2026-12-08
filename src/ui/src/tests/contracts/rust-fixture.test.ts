@@ -15,6 +15,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   AnyCommandMessageSchema,
+  ChangeKindSchema,
   CommandSchemas,
   ConfigOptionSchema,
   OutputSizeNoticeSchema,
@@ -89,12 +90,56 @@ describe("[IPC Contracts] UiState serialized by the Rust backend", () => {
 
   it("sends exactly the fields of a row the schema knows", () => {
     // TreeRowSchema is passthrough as well; compare the key sets explicitly.
+    // `change` is the one field the host leaves out where it has nothing to
+    // say; every other field is always sent.
     const known = Object.keys(TreeRowSchema.shape).sort();
+    const always = known.filter((key) => key !== "change");
     const { rows } = fixture as { rows: Record<string, unknown>[] };
     expect(rows.length).toBeGreaterThan(0);
     for (const row of rows) {
-      expect(Object.keys(row).sort(), String(row.path)).toEqual(known);
+      const sent = Object.keys(row).sort();
+      expect(sent, String(row.path)).toEqual("change" in row ? known : always);
     }
+  });
+
+  it("says what became of the changed files, on their rows and in numbers", () => {
+    const state = UiStateSchema.parse(fixture);
+    const changes = Object.fromEntries(
+      state.rows.map((row) => [row.name, row.change ?? null]),
+    );
+
+    expect(changes).toMatchObject({
+      "main.rs": { kind: "modified", renamed_from: null },
+      "lib.rs": { kind: "renamed", renamed_from: "src/library.rs" },
+      "README.md": { kind: "untracked", renamed_from: null },
+      "logo.png": { kind: "added", renamed_from: null },
+      // Not changed, and a directory: the host says nothing.
+      src: null,
+      vendor: null,
+    });
+    expect(state.changed_files).toEqual({
+      enabled: true,
+      since: "main",
+      include_diff: true,
+      is_pending: false,
+      error: null,
+      summary: {
+        added: 1,
+        modified: 1,
+        renamed: 1,
+        untracked: 1,
+        deleted: 1,
+        deleted_files: ["docs/old.md"],
+        left_out: 0,
+      },
+    });
+    // Every kind of change the schema knows is in the fixture, and no other:
+    // the kinds are those of the core (the host test holds them against it).
+    const kinds = new Set([
+      "deleted",
+      ...state.rows.flatMap((row) => (row.change ? [row.change.kind] : [])),
+    ]);
+    expect(kinds).toEqual(new Set(ChangeKindSchema.options));
   });
 
   it("is a window of the list of rows, not the list", () => {

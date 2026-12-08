@@ -11,7 +11,7 @@
 //!   well as a complete configuration file (what earlier versions exported, or a copy
 //!   of the application's own `config.json`).
 
-use super::{deserialize_max_file_size_mb, AppConfig};
+use super::{deserialize_max_file_size_mb, deserialize_token_budget, AppConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -34,6 +34,9 @@ pub struct SharedConfig {
     /// See [`AppConfig::max_file_size_mb`]; raised to the minimum when read, too.
     #[serde(deserialize_with = "deserialize_max_file_size_mb")]
     pub max_file_size_mb: u64,
+    /// See [`AppConfig::token_budget`]; a budget of 0 is none when read, too.
+    #[serde(deserialize_with = "deserialize_token_budget")]
+    pub token_budget: Option<u64>,
 }
 
 impl Default for SharedConfig {
@@ -54,6 +57,7 @@ impl From<&AppConfig> for SharedConfig {
             use_relative_paths: config.use_relative_paths,
             remove_empty_directories: config.remove_empty_directories,
             max_file_size_mb: config.max_file_size_mb,
+            token_budget: config.token_budget,
         }
     }
 }
@@ -72,6 +76,7 @@ impl SharedConfig {
             use_relative_paths,
             remove_empty_directories,
             max_file_size_mb,
+            token_budget,
         } = self;
         config.ignore_patterns = ignore_patterns.into_iter().collect();
         config.tree_ignore_patterns = tree_ignore_patterns.into_iter().collect();
@@ -81,6 +86,7 @@ impl SharedConfig {
         config.use_relative_paths = use_relative_paths;
         config.remove_empty_directories = remove_empty_directories;
         config.max_file_size_mb = max_file_size_mb;
+        config.token_budget = token_budget;
     }
 }
 
@@ -121,6 +127,7 @@ mod tests {
             use_relative_paths: false,
             remove_empty_directories: true,
             max_file_size_mb: 7,
+            token_budget: Some(7_000),
         }
     }
 
@@ -178,6 +185,7 @@ mod tests {
                 "use_relative_paths": false,
                 "remove_empty_directories": true,
                 "max_file_size_mb": 7,
+                "token_budget": 7000,
             })
         );
     }

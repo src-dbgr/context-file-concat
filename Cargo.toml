@@ -118,9 +118,10 @@ default-run = "context-file-concat"
 # The core: scanning, ignore rules, search, generation, token count. It knows nothing
 # of this package (see docs/architecture.md). The application runs on Tokio, so it
 # takes the async variants of the scan and the generation along (`tokio`); it sends
-# items and progress of a scan to the UI (`serde`) and heads a document with the
-# local time (`local-time`).
-cfc-core = { workspace = true, features = ["tokio", "serde", "local-time"] }
+# items and progress of a scan to the UI (`serde`), heads a document with the
+# local time (`local-time`) and offers the files that have changed (`git`: git is run
+# as a process, for the directory the user has opened and for nothing else).
+cfc-core = { workspace = true, features = ["tokio", "serde", "local-time", "git"] }
 
 # Web-View Architecture
 wry.workspace = true

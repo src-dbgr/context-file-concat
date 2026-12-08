@@ -414,6 +414,99 @@ fn test_save_file_payload_is_strict() {
 }
 
 /// The timestamped default name a generation assigns is a change like any other.
+/// With a budget of tokens the command starts a run of the facade of the core: the
+/// document holds what fits, and the UI is told what was left out, with the
+/// document and in the status line.
+#[tokio::test]
+async fn test_generate_preview_with_a_token_budget_tells_what_was_left_out() {
+    let mut harness = TestHarness::new();
+    harness.create_file("small.txt", "a few words\n");
+    harness.create_file("large.txt", &"many words of a large file\n".repeat(400));
+    harness.set_initial_files(&["large.txt", "small.txt"]);
+    {
+        let mut state = harness.state.lock();
+        for file in ["large.txt", "small.txt"] {
+            let path = harness.root_path.join(file);
+            state.selected_files.insert(path);
+        }
+    }
+    set_option(&harness, ConfigOption::TokenBudget(Some(200))).await;
+    harness.drain_events();
+
+    generate_preview(harness.proxy.clone(), harness.state.clone());
+
+    let (document, token_count, summary) = loop {
+        match harness.get_next_event().await {
+            Some(UserEvent::ShowGeneratedContent {
+                document,
+                token_count,
+                summary,
+            }) => break (document, token_count, summary),
+            Some(UserEvent::ShowError(error)) => panic!("the generation failed: {error}"),
+            Some(_) => {}
+            None => panic!("Timed out waiting for the generated content"),
+        }
+    };
+    assert!(document.text().contains("a few words"));
+    assert!(!document.text().contains("many words"));
+    assert!(token_count <= 200, "{token_count} tokens");
+    let summary = summary.expect("a document within a budget has a summary");
+    assert_eq!(summary.token_budget, 200);
+    assert_eq!((summary.embedded_files, summary.over_budget_files), (1, 1));
+    assert!(summary.over_budget[0].path.ends_with("large.txt"));
+    let state = harness.wait_for_state(|state| !state.is_generating).await;
+    assert_eq!(
+        state.status_message,
+        "Token budget 200: 1 of 2 selected files left out."
+    );
+
+    // A budget the document does not fit without any file: a message, no document.
+    set_option(&harness, ConfigOption::TokenBudget(Some(1))).await;
+    generate_preview(harness.proxy.clone(), harness.state.clone());
+    let error = loop {
+        match harness.get_next_event().await {
+            Some(UserEvent::ShowError(error)) => break error,
+            Some(UserEvent::ShowGeneratedContent { .. }) => panic!("a document was shown"),
+            Some(_) => {}
+            None => panic!("Timed out waiting for the outcome of the generation"),
+        }
+    };
+    assert!(
+        error.starts_with("The token budget of 1 tokens is too small"),
+        "{error}"
+    );
+    assert!(!harness.state.lock().is_generating());
+}
+
+/// The size of a selection says nothing about a document that holds what fits a
+/// budget: such a selection is neither refused nor announced as large.
+#[tokio::test]
+async fn test_generate_preview_with_a_token_budget_does_not_judge_the_size_of_the_selection() {
+    let mut harness = TestHarness::new();
+    let path = harness.root_path.join("huge.txt");
+    {
+        let mut state = harness.state.lock();
+        let mut item = file_item(path.clone(), false);
+        item.size = tasks::MAX_OUTPUT_SIZE + 1;
+        state.set_full_file_list(vec![item.clone()]);
+        state.set_filtered_file_list(vec![item]);
+        state.selected_files.insert(path);
+        state.config_mut().token_budget = Some(1000);
+    }
+
+    generate_preview(harness.proxy.clone(), harness.state.clone());
+
+    let events = harness.drain_events();
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, UserEvent::OutputSize(_))),
+        "{events:?}"
+    );
+    assert!(harness.state.lock().is_generating());
+    harness.state.lock().cancel_current_generation();
+}
+
 #[tokio::test]
 async fn test_generate_preview_persists_the_filename_it_assigns() {
     let (harness, store) = TestHarness::with_config_file();
@@ -772,6 +865,7 @@ async fn test_generated_output_is_saved_as_it_was_shown() {
             Some(UserEvent::ShowGeneratedContent {
                 document,
                 token_count,
+                ..
             }) => break (document, token_count),
             Some(_) => {}
             None => panic!("Timed out waiting for the generated content"),
@@ -904,6 +998,7 @@ async fn large_output_benchmark() {
     let UserEvent::ShowGeneratedContent {
         document,
         token_count,
+        ..
     } = event
     else {
         unreachable!()

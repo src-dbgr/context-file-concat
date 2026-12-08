@@ -22,6 +22,21 @@ export function makeValidConfig(): z.input<typeof UiConfigSchema> {
     include_tree_by_default: false,
     use_relative_paths: false,
     remove_empty_directories: false,
+    token_budget: null,
+  };
+}
+
+/** "Only changed files" switched off, as every snapshot states it by default. */
+export function makeNoChangedFiles(): z.input<
+  typeof UiStateSchema
+>["changed_files"] {
+  return {
+    enabled: false,
+    since: "",
+    include_diff: false,
+    is_pending: false,
+    error: null,
+    summary: null,
   };
 }
 
@@ -113,6 +128,7 @@ export function makeValidUiState(): z.input<typeof UiStateSchema> {
     },
     active_ignore_patterns: [],
     patterns_need_rescan: false,
+    changed_files: makeNoChangedFiles(),
   };
 }
 
@@ -167,5 +183,8 @@ export function makeValidPayloadForCommand(name: CommandName): unknown {
 
     case "setConfigOption":
       return { option: "case_sensitive_search", value: true };
+
+    case "setChangedFiles":
+      return { since: "main" };
   }
 }

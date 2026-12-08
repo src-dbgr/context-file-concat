@@ -28,6 +28,7 @@ async fn generation_task_happy_path_sends_content_and_resets_state() {
     if let UserEvent::ShowGeneratedContent {
         document,
         token_count,
+        summary: None,
     } = &events[0]
     {
         assert_eq!(document.text(), "Generated Content");

@@ -270,9 +270,14 @@ test("Search matches are highlighted once and follow the content search", async 
   await page.evaluate(() => {
     (
       window as unknown as {
-        showGeneratedContent: (c: string, t: number, id: number) => void;
+        showGeneratedContent: (
+          c: string,
+          t: number,
+          id: number,
+          summary: null,
+        ) => void;
       }
-    ).showGeneratedContent("alpha alpha\n", 2, 1);
+    ).showGeneratedContent("alpha alpha\n", 2, 1, null);
   });
   await expect(page.locator("#preview-title")).toContainText(
     /Preview generated/i,
