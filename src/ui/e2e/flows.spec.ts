@@ -294,9 +294,14 @@ test("Happy path: Select → Filter → Preview → Generate → Save", async ({
   await page.evaluate(() => {
     (
       window as unknown as {
-        showGeneratedContent: (c: string, t: number, id: number) => void;
+        showGeneratedContent: (
+          c: string,
+          t: number,
+          id: number,
+          summary: null,
+        ) => void;
       }
-    ).showGeneratedContent("// generated output\n", 1234, 7);
+    ).showGeneratedContent("// generated output\n", 1234, 7, null);
   });
   await expect(previewTitle).toContainText(/Preview generated/i);
   await expect(page.locator("#preview-panel")).toContainText("1.2K tokens");
@@ -350,9 +355,14 @@ test.describe("Saving the generated output", () => {
     await page.evaluate((content) => {
       (
         window as unknown as {
-          showGeneratedContent: (c: string, t: number, id: number) => void;
+          showGeneratedContent: (
+            c: string,
+            t: number,
+            id: number,
+            summary: null,
+          ) => void;
         }
-      ).showGeneratedContent(content, 12, 7);
+      ).showGeneratedContent(content, 12, 7, null);
     }, GENERATED);
     await expect(page.locator("#preview-title")).toContainText(
       /Preview generated/i,
@@ -447,9 +457,14 @@ test.describe("Saving the generated output", () => {
     await page.evaluate(() => {
       (
         window as unknown as {
-          showGeneratedContent: (c: string, t: number, id: number) => void;
+          showGeneratedContent: (
+            c: string,
+            t: number,
+            id: number,
+            summary: null,
+          ) => void;
         }
-      ).showGeneratedContent("// second output\n", 3, 8);
+      ).showGeneratedContent("// second output\n", 3, 8, null);
     });
     await expect(page.locator("#editor-container .view-lines")).toContainText(
       "second output",
@@ -535,9 +550,14 @@ test.describe("Saving the generated output", () => {
     await page.evaluate((content) => {
       (
         window as unknown as {
-          showGeneratedContent: (c: string, t: number, id: number) => void;
+          showGeneratedContent: (
+            c: string,
+            t: number,
+            id: number,
+            summary: null,
+          ) => void;
         }
-      ).showGeneratedContent(content, 30, 9);
+      ).showGeneratedContent(content, 30, 9, null);
     }, mixed);
     await expect(page.locator("#editor-container .view-lines")).toContainText(
       "win.txt",
@@ -589,9 +609,14 @@ test.describe("Saving the generated output", () => {
     await page.evaluate(() => {
       (
         window as unknown as {
-          showGeneratedContent: (c: string, t: number, id: number) => void;
+          showGeneratedContent: (
+            c: string,
+            t: number,
+            id: number,
+            summary: null,
+          ) => void;
         }
-      ).showGeneratedContent("// second output\n", 3, 8);
+      ).showGeneratedContent("// second output\n", 3, 8, null);
     });
     await expect(page.locator("#editor-container .view-lines")).toContainText(
       "second output",

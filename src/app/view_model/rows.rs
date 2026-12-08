@@ -11,6 +11,7 @@
 //! the window, not on the size of the project or on how much of it is expanded.
 
 use super::lossy_path;
+use crate::app::changed_files::{row_change, ChangedFilesAnswer, RowChange};
 use crate::app::selection::{DirectorySelection, SelectionState};
 use crate::app::state::AppState;
 use crate::app::tree_index::TreeIndex;
@@ -48,6 +49,11 @@ pub struct TreeRow {
     /// `false` for a directory whose content has not been scanned yet (lazy loading).
     /// Always `true` for files.
     pub children_loaded: bool,
+    /// What became of the file, while the tree is that of the changed files; left
+    /// out for a file that has not changed, for a directory and for any other
+    /// tree, so that a row costs nothing for it then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change: Option<RowChange>,
 }
 
 /// The part of the rows the UI asks for: `count` rows from row `start` on.
@@ -385,6 +391,11 @@ fn rows_in(state: &AppState, rows: &VisibleRows, window: Range<usize>) -> Vec<Tr
         content_search_matches: state.content_search_results(),
         name_matcher: &state.file_name_matcher(),
         previewed_path: state.previewed_file_path.as_deref(),
+        changed_files: state
+            .changed_files_answer()
+            .filter(|_| state.changed_files_settings().enabled)
+            .map(|answer| &**answer),
+        root: Path::new(&state.current_path),
     };
     rows.rows[window].iter().map(|row| view.row(*row)).collect()
 }
@@ -417,6 +428,9 @@ struct RowView<'a> {
     /// Decides which names are pointed out as matches of the query or extension filter.
     name_matcher: &'a FileNameMatcher,
     previewed_path: Option<&'a Path>,
+    /// What git answered, while the tree is that of the changed files.
+    changed_files: Option<&'a ChangedFilesAnswer>,
+    root: &'a Path,
 }
 
 impl RowView<'_> {
@@ -442,6 +456,10 @@ impl RowView<'_> {
                 || self.content_search_matches.contains(&item.path),
             is_previewed: self.previewed_path == Some(item.path.as_path()),
             children_loaded: !item.is_directory || self.loaded_dirs.contains(&item.path),
+            change: self
+                .changed_files
+                .filter(|_| !item.is_directory)
+                .and_then(|answer| row_change(answer, self.root, &item.path)),
         }
     }
 }

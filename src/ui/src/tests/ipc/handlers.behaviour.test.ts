@@ -110,8 +110,33 @@ describe("ipc/handlers – behavior of installed window handlers", () => {
   });
 
   it("showGeneratedContent validates and forwards to editor", () => {
-    window.showGeneratedContent("output", 42, 7);
-    expect(showGeneratedContentImpl).toHaveBeenCalledWith("output", 42, 7);
+    window.showGeneratedContent("output", 42, 7, null);
+    expect(showGeneratedContentImpl).toHaveBeenCalledWith(
+      "output",
+      42,
+      7,
+      null,
+    );
+  });
+
+  it("showGeneratedContent hands on what a token budget has left out", () => {
+    const summary = {
+      token_budget: 100_000,
+      embedded_files: 12,
+      over_budget_files: 2,
+      over_budget_bytes: 4096,
+      over_budget: [
+        { path: "repo/large.rs", size: 4096 },
+        { path: "repo/gone.rs", size: null },
+      ],
+    };
+    window.showGeneratedContent("output", 99_000, 8, summary);
+    expect(showGeneratedContentImpl).toHaveBeenLastCalledWith(
+      "output",
+      99_000,
+      8,
+      summary,
+    );
   });
 
   it("showError updates status and emits toast.error", () => {
@@ -149,7 +174,7 @@ describe("ipc/handlers – behavior of installed window handlers", () => {
 
     vi.mocked(showGeneratedContentImpl).mockRejectedValueOnce(new Error("x"));
     const silent = vi.spyOn(console, "error").mockImplementation(() => {});
-    window.showGeneratedContent("output", 42, 7);
+    window.showGeneratedContent("output", 42, 7, null);
     await vi.waitFor(() => expect(toast.error).toHaveBeenCalledTimes(2));
     silent.mockRestore();
   });

@@ -47,6 +47,22 @@ pub struct AppConfig {
     /// [`MIN_MAX_FILE_SIZE_MB`]: smaller values are raised when the file is loaded.
     #[serde(deserialize_with = "deserialize_max_file_size_mb")]
     pub max_file_size_mb: u64,
+    /// The most tokens a generated document may hold; `None` for no budget. With a
+    /// budget the document is made of as many of the selected files as fit (the
+    /// rule is the core's, `cfc_core::Concat::token_budget`).
+    ///
+    /// A configuration that is read never holds a budget of 0, which no document
+    /// fits: it is read as no budget.
+    #[serde(deserialize_with = "deserialize_token_budget")]
+    pub token_budget: Option<u64>,
+}
+
+/// Reads [`AppConfig::token_budget`]: a budget of 0 is none.
+fn deserialize_token_budget<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<u64>::deserialize(deserializer)?.filter(|budget| *budget > 0))
 }
 
 /// The smallest file size limit a stored configuration can ask for, in MiB.
@@ -156,6 +172,7 @@ impl Default for AppConfig {
             use_relative_paths: true,
             remove_empty_directories: false,
             max_file_size_mb: 20,
+            token_budget: None,
         }
     }
 }
@@ -165,6 +182,29 @@ fn desktop_dir() -> Option<PathBuf> {
     directories::UserDirs::new()?
         .desktop_dir()
         .map(PathBuf::from)
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A file written before the budget existed has none, and a budget of 0, which
+    /// no document fits, is read as none, in a configuration as in an exported file.
+    #[test]
+    fn a_stored_budget_is_a_number_of_tokens_or_none() {
+        let budget_of = |stored: serde_json::Value| {
+            let config: AppConfig = serde_json::from_value(stored.clone()).unwrap();
+            let shared: SharedConfig = serde_json::from_value(stored).unwrap();
+            assert_eq!(config.token_budget, shared.token_budget);
+            config.token_budget
+        };
+        assert_eq!(budget_of(json!({})), None);
+        assert_eq!(budget_of(json!({ "token_budget": null })), None);
+        assert_eq!(budget_of(json!({ "token_budget": 0 })), None);
+        assert_eq!(budget_of(json!({ "token_budget": 100000 })), Some(100_000));
+        assert_eq!(AppConfig::default().token_budget, None);
+    }
 }
 
 #[cfg(test)]
@@ -246,6 +286,7 @@ mod tests {
             use_relative_paths: false,
             remove_empty_directories: true,
             max_file_size_mb: 3,
+            token_budget: Some(3_000),
             last_directory: Some(PathBuf::from("/somebody/elses/project")),
         }
     }

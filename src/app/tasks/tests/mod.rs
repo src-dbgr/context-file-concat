@@ -13,6 +13,7 @@ use tokio::sync::oneshot;
 
 mod content_search;
 mod deep_scan;
+mod facade;
 mod generation;
 mod lazy_load;
 mod preview;

@@ -764,7 +764,62 @@ exports[`[IPC Contracts] JSON schema snapshots > AnyCommandMessage schema snapsh
               ],
               "type": "object",
             },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "option": {
+                  "const": "token_budget",
+                  "type": "string",
+                },
+                "value": {
+                  "anyOf": [
+                    {
+                      "exclusiveMinimum": 0,
+                      "maximum": 9007199254740991,
+                      "type": "integer",
+                    },
+                    {
+                      "type": "null",
+                    },
+                  ],
+                },
+              },
+              "required": [
+                "option",
+                "value",
+              ],
+              "type": "object",
+            },
           ],
+        },
+      },
+      "required": [
+        "command",
+        "payload",
+      ],
+      "type": "object",
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "const": "setChangedFiles",
+          "type": "string",
+        },
+        "payload": {
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+            },
+            "includeDiff": {
+              "type": "boolean",
+            },
+            "since": {
+              "type": "string",
+            },
+          },
+          "type": "object",
         },
       },
       "required": [
@@ -806,6 +861,18 @@ exports[`[IPC Contracts] JSON schema snapshots > Config schema snapshot 1`] = `
     "remove_empty_directories": {
       "type": "boolean",
     },
+    "token_budget": {
+      "anyOf": [
+        {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer",
+        },
+        {
+          "type": "null",
+        },
+      ],
+    },
     "use_relative_paths": {
       "type": "boolean",
     },
@@ -818,6 +885,7 @@ exports[`[IPC Contracts] JSON schema snapshots > Config schema snapshot 1`] = `
     "use_relative_paths",
     "output_directory",
     "output_filename",
+    "token_budget",
   ],
   "type": "object",
 }
@@ -833,6 +901,118 @@ exports[`[IPC Contracts] JSON schema snapshots > UiState schema snapshot 1`] = `
         "type": "string",
       },
       "type": "array",
+    },
+    "changed_files": {
+      "additionalProperties": {},
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+        },
+        "error": {
+          "anyOf": [
+            {
+              "additionalProperties": {},
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "invalid_revision",
+                    "git",
+                    "other",
+                  ],
+                  "type": "string",
+                },
+                "message": {
+                  "type": "string",
+                },
+              },
+              "required": [
+                "kind",
+                "message",
+              ],
+              "type": "object",
+            },
+            {
+              "type": "null",
+            },
+          ],
+        },
+        "include_diff": {
+          "type": "boolean",
+        },
+        "is_pending": {
+          "type": "boolean",
+        },
+        "since": {
+          "type": "string",
+        },
+        "summary": {
+          "anyOf": [
+            {
+              "additionalProperties": {},
+              "properties": {
+                "added": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer",
+                },
+                "deleted": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer",
+                },
+                "deleted_files": {
+                  "items": {
+                    "type": "string",
+                  },
+                  "type": "array",
+                },
+                "left_out": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer",
+                },
+                "modified": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer",
+                },
+                "renamed": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer",
+                },
+                "untracked": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer",
+                },
+              },
+              "required": [
+                "added",
+                "modified",
+                "renamed",
+                "untracked",
+                "deleted",
+                "deleted_files",
+                "left_out",
+              ],
+              "type": "object",
+            },
+            {
+              "type": "null",
+            },
+          ],
+        },
+      },
+      "required": [
+        "enabled",
+        "since",
+        "include_diff",
+        "is_pending",
+        "error",
+        "summary",
+      ],
+      "type": "object",
     },
     "config": {
       "additionalProperties": false,
@@ -861,6 +1041,18 @@ exports[`[IPC Contracts] JSON schema snapshots > UiState schema snapshot 1`] = `
         "remove_empty_directories": {
           "type": "boolean",
         },
+        "token_budget": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer",
+            },
+            {
+              "type": "null",
+            },
+          ],
+        },
         "use_relative_paths": {
           "type": "boolean",
         },
@@ -873,6 +1065,7 @@ exports[`[IPC Contracts] JSON schema snapshots > UiState schema snapshot 1`] = `
         "use_relative_paths",
         "output_directory",
         "output_filename",
+        "token_budget",
       ],
       "type": "object",
     },
@@ -951,6 +1144,32 @@ exports[`[IPC Contracts] JSON schema snapshots > UiState schema snapshot 1`] = `
       "items": {
         "additionalProperties": {},
         "properties": {
+          "change": {
+            "additionalProperties": {},
+            "properties": {
+              "kind": {
+                "enum": [
+                  "added",
+                  "modified",
+                  "deleted",
+                  "renamed",
+                  "untracked",
+                ],
+                "type": "string",
+              },
+              "renamed_from": {
+                "type": [
+                  "string",
+                  "null",
+                ],
+              },
+            },
+            "required": [
+              "kind",
+              "renamed_from",
+            ],
+            "type": "object",
+          },
           "children_loaded": {
             "type": "boolean",
           },
@@ -1102,6 +1321,7 @@ exports[`[IPC Contracts] JSON schema snapshots > UiState schema snapshot 1`] = `
     "scan_progress",
     "active_ignore_patterns",
     "patterns_need_rescan",
+    "changed_files",
     "last_processed_session",
     "last_processed_seq",
   ],

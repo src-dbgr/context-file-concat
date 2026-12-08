@@ -275,6 +275,44 @@ register("en", {
   "sidebar.addCommonPattern": 'Click to add "{pattern}" to ignore patterns',
   "sidebar.patternActive":
     "This pattern was active and matched one or more files/directories.",
+  // ===== Only changed files =====
+  "sidebar.changed.only": "Only changed files",
+  "sidebar.changed.sinceInvalid":
+    "Not a revision: at most 256 characters, no control characters.",
+  "sidebar.changed.onlyTitle":
+    "Asks git, which is run in the opened directory, which files have changed",
+  "sidebar.changed.leftOut": "({count} more too large to embed)",
+  "sidebar.changed.deletedNote":
+    "Always part of the document, whatever is selected or filtered.",
+  "status.tokenBudgetTitle":
+    "The most tokens of the generated document. With a budget its tree shows the files of the document, not the whole project.",
+  "preview.budget.tree":
+    "The tree shows the files of the document, not the whole project.",
+  "sidebar.changed.since": "since",
+  "sidebar.changed.sincePlaceholder":
+    "Branch, tag or commit (empty: last commit)",
+  "sidebar.changed.includeDiff": "Include diff in the output",
+  "sidebar.changed.asking": "Asking git for the changed files",
+  "sidebar.changed.unavailable": "Changed files are not available.",
+  "sidebar.changed.none": "No changed files.",
+  "sidebar.changed.total": "{count} changed:",
+  "sidebar.changed.deleted": "{count} deleted (no longer in the tree)",
+  "change.added": "added",
+  "change.modified": "modified",
+  "change.deleted": "deleted",
+  "change.renamed": "renamed",
+  "change.untracked": "untracked",
+  "change.renamedFrom": "renamed from {path}",
+  "common.andMore": "and {count} more",
+
+  // ===== Token budget =====
+  "status.tokenBudget": "Token budget",
+  "status.tokenBudgetPlaceholder": "e.g. 100k (empty: no budget)",
+  "status.tokenBudgetInvalid": "Not a number of tokens, e.g. 100k",
+  "preview.budget.fit":
+    "Token budget {budget}: all {count} selected files fit.",
+  "preview.budget.over":
+    "Token budget {budget}: {omitted} of {total} selected files left out ({size}).",
   "theme.switchToDark": "Switch to dark mode",
   "theme.switchToLight": "Switch to light mode",
   "locale.current": "Language: English",
@@ -461,6 +499,44 @@ register("de", {
     'Klicken, um "{pattern}" zu den Ignore-Mustern hinzuzufügen',
   "sidebar.patternActive":
     "Dieses Muster war aktiv und traf auf mindestens eine Datei oder ein Verzeichnis zu.",
+  // ===== Only changed files =====
+  "sidebar.changed.only": "Nur geänderte Dateien",
+  "sidebar.changed.sinceInvalid":
+    "Keine Revision: höchstens 256 Zeichen, keine Steuerzeichen.",
+  "sidebar.changed.onlyTitle":
+    "Fragt git, das im geöffneten Verzeichnis läuft, welche Dateien geändert sind",
+  "sidebar.changed.leftOut": "({count} weitere zu gross zum Einbetten)",
+  "sidebar.changed.deletedNote":
+    "Immer Teil des Dokuments, unabhängig von Auswahl und Filtern.",
+  "status.tokenBudgetTitle":
+    "Die maximale Anzahl Tokens des erzeugten Dokuments. Mit Budget zeigt der Baum die Dateien des Dokuments, nicht das ganze Projekt.",
+  "preview.budget.tree":
+    "Der Baum zeigt die Dateien des Dokuments, nicht das ganze Projekt.",
+  "sidebar.changed.since": "seit",
+  "sidebar.changed.sincePlaceholder":
+    "Branch, Tag oder Commit (leer: letzter Commit)",
+  "sidebar.changed.includeDiff": "Diff in die Ausgabe aufnehmen",
+  "sidebar.changed.asking": "Git wird nach den geänderten Dateien gefragt",
+  "sidebar.changed.unavailable": "Geänderte Dateien sind nicht verfügbar.",
+  "sidebar.changed.none": "Keine geänderten Dateien.",
+  "sidebar.changed.total": "{count} geändert:",
+  "sidebar.changed.deleted": "{count} gelöscht (nicht mehr im Baum)",
+  "change.added": "hinzugefügt",
+  "change.modified": "geändert",
+  "change.deleted": "gelöscht",
+  "change.renamed": "umbenannt",
+  "change.untracked": "neu, nicht versioniert",
+  "change.renamedFrom": "umbenannt von {path}",
+  "common.andMore": "und {count} weitere",
+
+  // ===== Token budget =====
+  "status.tokenBudget": "Token-Budget",
+  "status.tokenBudgetPlaceholder": "z. B. 100k (leer: kein Budget)",
+  "status.tokenBudgetInvalid": "Keine Anzahl Tokens, z. B. 100k",
+  "preview.budget.fit":
+    "Token-Budget {budget}: alle {count} ausgewählten Dateien passen.",
+  "preview.budget.over":
+    "Token-Budget {budget}: {omitted} von {total} ausgewählten Dateien weggelassen ({size}).",
   "theme.switchToDark": "Zum dunklen Design wechseln",
   "theme.switchToLight": "Zum hellen Design wechseln",
   "locale.current": "Sprache: Deutsch",

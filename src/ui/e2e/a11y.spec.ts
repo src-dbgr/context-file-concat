@@ -151,12 +151,18 @@ async function showGenerated(page: Page): Promise<void> {
   await page.evaluate(() => {
     (
       window as unknown as {
-        showGeneratedContent: (c: string, tokens: number, id: number) => void;
+        showGeneratedContent: (
+          c: string,
+          tokens: number,
+          id: number,
+          summary: null,
+        ) => void;
       }
     ).showGeneratedContent(
       "# CFC Output\n\n// generated output\nexport const answer = 42;\n",
       1234,
       7,
+      null,
     );
   });
   await expect(page.locator("#save-btn")).toBeEnabled();
@@ -393,6 +399,88 @@ for (const theme of THEMES) {
     test("generated output", async ({ page }) => {
       await setAppState(page, withRepo());
       await showGenerated(page);
+      await expectAccessible(page);
+    });
+
+    test("only changed files, and a document within a token budget", async ({
+      page,
+    }) => {
+      const state = withRepo();
+      const [src] = state.tree;
+      src.children[0].change = { kind: "modified", renamed_from: null };
+      src.children[1].change = {
+        kind: "renamed",
+        renamed_from: "src/helpers.ts",
+      };
+      src.children[2].change = { kind: "added", renamed_from: null };
+      src.children[3].change = { kind: "untracked", renamed_from: null };
+      state.config.token_budget = 100_000;
+      state.changed_files = {
+        enabled: true,
+        since: "main",
+        include_diff: true,
+        is_pending: false,
+        error: null,
+        summary: {
+          added: 1,
+          modified: 1,
+          renamed: 1,
+          untracked: 1,
+          deleted: 2,
+          deleted_files: ["docs/old.md"],
+          left_out: 1,
+        },
+      };
+      await setAppState(page, state);
+      await expect(page.locator(".tree .change-badge")).toHaveCount(4);
+      await page.locator(".changed-deleted summary").click();
+      await page.evaluate(() => {
+        (
+          window as unknown as {
+            showGeneratedContent: (
+              c: string,
+              tokens: number,
+              id: number,
+              summary: unknown,
+            ) => void;
+          }
+        ).showGeneratedContent("# CFC Output\n\n// what fit\n", 987, 7, {
+          token_budget: 100_000,
+          embedded_files: 3,
+          over_budget_files: 2,
+          over_budget_bytes: 2_097_152,
+          over_budget: [{ path: "repo/src/logo.png", size: 1_048_576 }],
+        });
+      });
+      await page.locator("#budget-notice summary").click();
+      await expect(page.locator("#over-budget-list li")).toHaveCount(2);
+      await page.locator(".status-output-settings summary").click();
+      await expect(page.locator("#token-budget")).toHaveValue("100k");
+      await expectAccessible(page);
+    });
+
+    test("only changed files: git has no answer, a budget that is none", async ({
+      page,
+    }) => {
+      const state = withRepo();
+      state.changed_files = {
+        enabled: true,
+        since: "nope",
+        include_diff: false,
+        is_pending: false,
+        error: {
+          kind: "invalid_revision",
+          message:
+            "Not a revision the changes can be told from: `nope` (it names no commit of the repository, or one without a common history)",
+        },
+        summary: null,
+      };
+      await setAppState(page, state);
+      await expect(page.locator("#changed-error")).toBeVisible();
+      await page.locator(".status-output-settings summary").click();
+      await page.locator("#token-budget").fill("a lot");
+      await page.locator("#token-budget").press("Enter");
+      await expect(page.locator("#token-budget-error")).toBeVisible();
       await expectAccessible(page);
     });
 

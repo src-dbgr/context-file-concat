@@ -9,12 +9,14 @@
 //! `UPDATE_CONTRACT_FIXTURES=1 cargo test contract_fixture` and adapt the UI schema.
 
 use super::{generate_ui_state, LocatedRow, UiState, Viewport};
+use crate::app::changed_files::{ChangedFilesAnswer, ChangedFilesSettings};
 use crate::app::selection::SelectionState;
 use crate::app::state::{AppState, StatusNotice};
 use crate::config::AppConfig;
-use cfc_core::FileItem;
+use cfc_core::{ChangeKind, FileItem};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const FIXTURE_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -53,6 +55,7 @@ fn representative_state() -> AppState {
         use_relative_paths: true,
         remove_empty_directories: false,
         max_file_size_mb: 20,
+        token_budget: Some(100_000),
     };
     state.current_path = "/project".to_string();
     state.set_full_file_list(vec![
@@ -104,6 +107,27 @@ fn representative_state() -> AppState {
     state.scan_progress.files_scanned = 12;
     state.scan_progress.large_files_skipped = 1;
     state.status = StatusNotice::IndexingComplete { visible_items: 12 };
+    // "Only changed files", with every kind of change a row can show and a file
+    // that is gone. (The list above is set as it is; the filters are not applied.)
+    state.set_changed_files_settings(ChangedFilesSettings {
+        enabled: true,
+        since: "main".to_string(),
+        include_diff: true,
+    });
+    let question = state.begin_changed_files_query();
+    let path = Path::new;
+    let answer = ChangedFilesAnswer::for_test(&[
+        (path("/project/src/main.rs"), ChangeKind::Modified, None),
+        (
+            path("/project/src/lib.rs"),
+            ChangeKind::Renamed,
+            Some(path("/project/src/library.rs")),
+        ),
+        (path("/project/README.md"), ChangeKind::Untracked, None),
+        (path("/project/logo.png"), ChangeKind::Added, None),
+        (path("/project/docs/old.md"), ChangeKind::Deleted, None),
+    ]);
+    assert!(state.finish_changed_files_query(&question, Ok(Arc::new(answer))));
     state
 }
 
@@ -186,6 +210,50 @@ fn contract_fixture_state_covers_the_shapes_of_rows_and_window() {
     assert!(!vendor.children_loaded && !vendor.has_children);
     assert!(!row("empty").has_children && row("empty").children_loaded);
     assert!(row("logo.png").is_binary);
+
+    // What became of a file is on its row; a file that has not changed, and a
+    // directory, say nothing.
+    let change = |name: &str| row(name).change.clone().map(|change| change.kind);
+    assert_eq!(change("main.rs"), Some("modified"));
+    assert_eq!(change("lib.rs"), Some("renamed"));
+    assert_eq!(
+        row("lib.rs")
+            .change
+            .as_ref()
+            .unwrap()
+            .renamed_from
+            .as_deref(),
+        Some("src/library.rs")
+    );
+    assert_eq!(change("README.md"), Some("untracked"));
+    assert_eq!(change("logo.png"), Some("added"));
+    assert_eq!((change("src"), change("core")), (None, None));
+    let summary = ui_state.changed_files.summary.as_ref().expect("an answer");
+    assert_eq!(
+        (
+            summary.added,
+            summary.modified,
+            summary.renamed,
+            summary.untracked
+        ),
+        (1, 1, 1, 1)
+    );
+    assert_eq!(summary.deleted_files, ["docs/old.md"]);
+    // Every kind of change the core knows is in the fixture.
+    let kinds: HashSet<&str> = ["deleted"]
+        .into_iter()
+        .chain(
+            ui_state
+                .rows
+                .iter()
+                .filter_map(|row| row.change.as_ref())
+                .map(|c| c.kind),
+        )
+        .collect();
+    assert_eq!(
+        kinds,
+        ChangeKind::ALL.iter().map(|kind| kind.name()).collect()
+    );
 
     assert_eq!(ui_state.tree_files_count, 7);
     assert_eq!(ui_state.tree_dirs_count, 5);

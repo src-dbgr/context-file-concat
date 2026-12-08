@@ -52,6 +52,7 @@ export function makeWireConfig(
     include_tree_by_default: false,
     use_relative_paths: false,
     remove_empty_directories: false,
+    token_budget: null,
     ...overrides,
   };
 }
@@ -105,5 +106,13 @@ export function makeWireUiState(): z.input<typeof UiStateSchema> {
     },
     active_ignore_patterns: [],
     patterns_need_rescan: false,
+    changed_files: {
+      enabled: false,
+      since: "",
+      include_diff: false,
+      is_pending: false,
+      error: null,
+      summary: null,
+    },
   };
 }

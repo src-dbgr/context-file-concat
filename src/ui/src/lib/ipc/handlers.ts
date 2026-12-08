@@ -23,6 +23,7 @@ import {
   IgnorePathRefusalSchema,
   DragStateSchema,
   type SaveResult,
+  type GenerationSummary,
   type OutputSizeNotice,
   type IgnorePathRefusal,
 } from "$lib/ipc/schema";
@@ -55,6 +56,7 @@ declare global {
       content: string,
       tokenCount: number,
       documentId: number,
+      summary: GenerationSummary | null,
     ) => void;
     outputSizeNotice: (notice: OutputSizeNotice) => void;
     ignorePathRefused: (refusal: IgnorePathRefusal) => void;
@@ -191,11 +193,13 @@ export function installWindowIPCHandlers(): void {
     content: string,
     tokenCount: number,
     documentId: number,
+    summary: GenerationSummary | null,
   ) => {
     const parsed = ShowGeneratedArgsSchema.safeParse([
       content,
       tokenCount,
       documentId,
+      summary,
     ]);
     if (!parsed.success) {
       console.warn(
@@ -204,8 +208,8 @@ export function installWindowIPCHandlers(): void {
       );
       return;
     }
-    const [c, t, id] = parsed.data;
-    void showInEditor(() => showGeneratedContentImpl(c, t, id));
+    const [c, t, id, s] = parsed.data;
+    void showInEditor(() => showGeneratedContentImpl(c, t, id, s));
   };
 
   window.outputSizeNotice = (notice: OutputSizeNotice) => {
