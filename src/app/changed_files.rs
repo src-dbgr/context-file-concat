@@ -504,8 +504,9 @@ pub fn apply_settings<P: EventProxy, L: ChangeLister + 'static>(
     let previous = state_guard.set_changed_files_settings(settings.clone());
     let answered_or_asked =
         state_guard.changed_files_answer().is_some() || state_guard.is_asking_for_changed_files();
-    if settings.enabled && settings.ask_the_same_as(&previous) && answered_or_asked {
-        // Only the diff has changed (or nothing): git has nothing new to say.
+    if settings.ask_the_same_as(&previous) && (!settings.enabled || answered_or_asked) {
+        // Only the diff has changed (or nothing): git has nothing new to say, and
+        // the list is the one it was, so the UI keeps its place in it.
         send_snapshot(&proxy, &state_guard);
         return;
     }

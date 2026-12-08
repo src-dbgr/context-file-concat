@@ -49,15 +49,19 @@ describe("the budget of tokens as text", () => {
     }
     expect(tokens("1.5k")).toBe(1500);
     expect(tokens("1,5k")).toBe(1500);
-    expect(tokens("1.500k")).toBe(1500);
-    expect(tokens("0.001k")).toBe(1);
+    expect(tokens("1.25M")).toBe(1_250_000);
+    expect(tokens("0.01k")).toBe(10);
     expect(tokens("1.234567M")).toBe(1_234_567);
     // A fraction that comes to no whole number of tokens is none.
     for (const text of ["1.2345k", "0.0001k", "1.2345678M"]) {
       expect(tokens(text), text).toBe("not a budget");
     }
-    // Groups and a unit do not go together: which is which?
-    expect(tokens("100,000k")).toBe(100_000);
+    // Exactly three digits behind the sign and a unit: a fraction (1500) or a
+    // group of thousands (1,500,000)? Refused rather than guessed.
+    for (const text of ["1.500k", "100,000k", "1.234M", "0.001k", "1,000 M"]) {
+      expect(tokens(text), text).toBe("not a budget");
+    }
+    // Groups divided by a space and a unit do not go together either.
     expect(tokens("1 000k")).toBe("not a budget");
   });
 
@@ -90,7 +94,8 @@ describe("the budget of tokens as text", () => {
     expect(formatTokenBudget(100_000)).toBe("100k");
     expect(formatTokenBudget(1_000_000)).toBe("1M");
     expect(formatTokenBudget(1_500_000)).toBe("1.5M");
-    expect(formatTokenBudget(1_234_000)).toBe("1.234M");
+    expect(formatTokenBudget(1_234_000)).toBe("1234k");
+    expect(formatTokenBudget(1_230_000)).toBe("1.23M");
     expect(formatTokenBudget(1_234_567)).toBe("1234567");
     expect(formatTokenBudget(1500)).toBe("1500");
     expect(formatTokenBudget(999)).toBe("999");

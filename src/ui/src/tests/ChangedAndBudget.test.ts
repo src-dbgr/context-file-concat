@@ -186,6 +186,40 @@ describe("Sidebar: only changed files", () => {
     expect(posted()).toEqual([["setChangedFiles", { since: "main" }]]);
   });
 
+  it("does not send a text that is no revision, and says so at the field", async () => {
+    render(Sidebar);
+    await hostAnswers({ changed_files: { enabled: true, since: "main" } });
+    const since = input("changed-since");
+
+    for (const text of ["x".repeat(257), "main\u0007"]) {
+      await typeAndLeave(since, text);
+      expect(posted()).toEqual([]);
+      expect(since.value).toBe(text);
+      expect(since.getAttribute("aria-invalid")).toBe("true");
+      expect(since.getAttribute("aria-describedby")).toBe(
+        "changed-since-error",
+      );
+      const error = document.getElementById("changed-since-error")!;
+      expect(error.getAttribute("role")).toBe("alert");
+      expect(error.textContent).toContain("at most 256 characters");
+    }
+
+    // Corrected: the message goes with the first key, the revision is sent.
+    await fireEvent.input(since, { target: { value: "v1" } });
+    expect(document.getElementById("changed-since-error")).toBeNull();
+    expect(since.getAttribute("aria-invalid")).toBeNull();
+    await fireEvent.change(since);
+    expect(posted()).toEqual([["setChangedFiles", { since: "v1" }]]);
+  });
+
+  it("keeps the place of the answer in the accessibility tree while it is empty", () => {
+    render(Sidebar);
+    const status = document.getElementById("changed-summary")!;
+    expect(status.classList.contains("blank")).toBe(true);
+    expect(getComputedStyle(status).display).not.toBe("none");
+    expect(status.hasAttribute("hidden")).toBe(false);
+  });
+
   it("shows that git is being asked", async () => {
     render(Sidebar);
     await hostAnswers({ changed_files: { enabled: true, is_pending: true } });

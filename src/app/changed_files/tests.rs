@@ -816,6 +816,119 @@ async fn an_edit_changes_what_it_names_and_nothing_else() {
     assert_eq!(harness.state_updates_sent(), 1);
 }
 
+/// An edit of nothing changes nothing: the UI keeps its place in the list.
+#[tokio::test]
+async fn an_edit_of_nothing_leaves_the_view_of_the_tree_alone() {
+    let mut harness = harness_with(&["a.txt", "b.txt", "c.txt"]);
+    let lister = HeldLister::default();
+    let scrolled = |harness: &TestHarness| {
+        let mut state = harness.state.lock();
+        state
+            .tree_view
+            .set_viewport(crate::app::view_model::Viewport::new(1, 2));
+    };
+    let edit_nothing = |harness: &mut TestHarness| {
+        apply_settings(
+            SettingsChange::default(),
+            harness.proxy.clone(),
+            harness.state.clone(),
+            lister.clone(),
+        );
+        harness.last_state_update().expect("an answer").rows_start
+    };
+
+    // With the switch off, ...
+    scrolled(&harness);
+    assert_eq!(edit_nothing(&mut harness), 1);
+    assert!(lister.asked.lock().unwrap().is_empty());
+
+    // ... and with an answer in force.
+    apply_settings(
+        changed("", false),
+        harness.proxy.clone(),
+        harness.state.clone(),
+        lister.clone(),
+    );
+    lister.question(0).await;
+    lister.answer(modified(&harness, &["a.txt", "b.txt", "c.txt"]));
+    outcome(&mut harness).await;
+    scrolled(&harness);
+    assert_eq!(edit_nothing(&mut harness), 1);
+    assert!(lister.asked.lock().unwrap().is_empty());
+}
+
+/// What comes back when the switch goes off is the selection the changed files
+/// took the place of. Where they never did (git has failed), the selection is the
+/// user's own and stays; and a list that is still being scanned takes nothing
+/// away from what is given back.
+#[tokio::test]
+async fn the_selection_from_before_comes_back_only_for_one_that_followed_an_answer() {
+    let mut harness = harness_with(&["a.txt", "b.txt", "c.txt"]);
+    let lister = HeldLister::default();
+    let path = |name: &str| harness.root_path.join(name);
+    let (a, b, c) = (path("a.txt"), path("b.txt"), path("c.txt"));
+    let (proxy, shared) = (harness.proxy.clone(), harness.state.clone());
+    let asked_of = lister.clone();
+    let set = move |settings: ChangedFilesSettings| {
+        apply_settings(settings, proxy.clone(), shared.clone(), asked_of.clone())
+    };
+    let selected = |harness: &TestHarness| {
+        let mut paths: Vec<PathBuf> = harness
+            .state
+            .lock()
+            .selected_files
+            .iter()
+            .cloned()
+            .collect();
+        paths.sort();
+        paths
+    };
+    harness.state.lock().is_fully_scanned = true;
+    harness.state.lock().selected_files.insert(a.clone());
+
+    // Git fails; the user selects by hand; the switch goes off.
+    set(changed("nope", false));
+    lister.question(0).await;
+    lister.answer(Err(CoreError::InvalidRevision {
+        revision: "nope".to_string(),
+    }));
+    outcome(&mut harness).await;
+    harness.state.lock().selected_files.insert(c.clone());
+    set(ChangedFilesSettings::default());
+    assert_eq!(selected(&harness), [a.clone(), c.clone()], "the user's own");
+
+    // With an answer the selection follows it, and what was there comes back.
+    set(changed("", false));
+    lister.question(0).await;
+    lister.answer(modified(&harness, &["b.txt"]));
+    outcome(&mut harness).await;
+    assert_eq!(selected(&harness), std::slice::from_ref(&b));
+    set(ChangedFilesSettings::default());
+    assert_eq!(selected(&harness), [a.clone(), c.clone()]);
+
+    // A complete list drops what it does not list any more; one that is being
+    // scanned says nothing about what is not there yet.
+    for (complete, expected) in [(false, vec![a.clone(), c.clone()]), (true, vec![a.clone()])] {
+        set(changed("", false));
+        lister.question(0).await;
+        lister.answer(modified(&harness, &["b.txt"]));
+        outcome(&mut harness).await;
+        {
+            let mut state = harness.state.lock();
+            state.is_fully_scanned = complete;
+            state.edit_full_file_list(|list| list.retain(|item| item.path != c));
+        }
+        set(ChangedFilesSettings::default());
+        assert_eq!(selected(&harness), expected, "complete: {complete}");
+        // For the next round: `c.txt` selected and listed again.
+        let mut state = harness.state.lock();
+        state.edit_full_file_list(|list| {
+            list.push(crate::app::test_support::file_item(c.clone(), false))
+        });
+        state.selected_files.insert(c.clone());
+    }
+}
+
 /// While git is asked, the selection is that of the answer before and the
 /// settings are those of the question: no document is made of the two.
 #[tokio::test]

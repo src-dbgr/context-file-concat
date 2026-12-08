@@ -1157,8 +1157,10 @@ impl AppState {
     /// Nothing is asked by this, see `changed_files::apply_settings`.
     ///
     /// The selection follows the switch: what is selected when it goes on is kept
-    /// and selected again when it goes off (as far as it is still listed), so that
-    /// a look at the changed files costs no selection.
+    /// and selected again when it goes off, so that a look at the changed files
+    /// costs no selection. Of a complete list only what is still listed; and only
+    /// if git has an answer in force, i.e. if the selection is one that followed
+    /// the changed files: after a failure it is the user's own, and stays.
     ///
     /// With the switch off, or another revision to tell the changes from, the
     /// files that were selected for the user are forgotten: the next answer
@@ -1180,18 +1182,29 @@ impl AppState {
                 self.selection_before_changed_files = Some((*self.selected_files).clone());
             }
             (true, false) => {
-                if let Some(before) = self.selection_before_changed_files.take() {
-                    let listed: HashSet<&Path> = self
-                        .full_file_list
-                        .iter()
-                        .map(|item| item.path.as_path())
-                        .collect();
-                    let still_listed: Vec<PathBuf> = before
-                        .into_iter()
-                        .filter(|path| listed.contains(path.as_path()))
-                        .collect();
+                let before = self.selection_before_changed_files.take();
+                // Only a selection that follows an answer is given back for the one
+                // from before. Without an answer (git has failed, or has not
+                // answered yet) the selection is what the user has made of it in
+                // the meantime, and stays.
+                if let (Some(before), true) = (before, self.changed_files_answer.is_some()) {
+                    // A list that is still being scanned does not say what is not
+                    // there: only a complete one drops what it does not list.
+                    let before: Vec<PathBuf> = if self.is_fully_scanned {
+                        let listed: HashSet<&Path> = self
+                            .full_file_list
+                            .iter()
+                            .map(|item| item.path.as_path())
+                            .collect();
+                        before
+                            .into_iter()
+                            .filter(|path| listed.contains(path.as_path()))
+                            .collect()
+                    } else {
+                        before.into_iter().collect()
+                    };
                     self.selected_files.clear();
-                    self.selected_files.extend(still_listed);
+                    self.selected_files.extend(before);
                 }
             }
             _ => {}

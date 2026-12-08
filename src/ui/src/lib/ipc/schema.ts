@@ -453,6 +453,11 @@ const RevisionText = z
     message: "a revision holds no control character",
   });
 
+/** Whether `text` is a revision the host takes (see `RevisionText`). */
+export function isRevisionText(text: string): boolean {
+  return RevisionText.safeParse(text).success;
+}
+
 /**
  * An edit of "only changed files" (`ChangedFilesPayload` in
  * `src/app/commands.rs`, which rejects unknown fields as well): what it names

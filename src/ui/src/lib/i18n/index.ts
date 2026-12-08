@@ -277,6 +277,8 @@ register("en", {
     "This pattern was active and matched one or more files/directories.",
   // ===== Only changed files =====
   "sidebar.changed.only": "Only changed files",
+  "sidebar.changed.sinceInvalid":
+    "Not a revision: at most 256 characters, no control characters.",
   "sidebar.changed.onlyTitle":
     "Asks git, which is run in the opened directory, which files have changed",
   "sidebar.changed.leftOut": "({count} more too large to embed)",
@@ -499,6 +501,8 @@ register("de", {
     "Dieses Muster war aktiv und traf auf mindestens eine Datei oder ein Verzeichnis zu.",
   // ===== Only changed files =====
   "sidebar.changed.only": "Nur geänderte Dateien",
+  "sidebar.changed.sinceInvalid":
+    "Keine Revision: höchstens 256 Zeichen, keine Steuerzeichen.",
   "sidebar.changed.onlyTitle":
     "Fragt git, das im geöffneten Verzeichnis läuft, welche Dateien geändert sind",
   "sidebar.changed.leftOut": "({count} weitere zu gross zum Einbetten)",
