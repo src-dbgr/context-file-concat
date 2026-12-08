@@ -321,7 +321,20 @@ mod tests {
             json!({ "seq": 7, "command": "loadFilePreview", "payload": { "path": "/a" } }),
             json!({ "seq": 7, "command": "expandCollapseAll", "payload": "yes" }),
             json!({ "seq": 7, "command": "setExpansion", "payload": { "path": "/a" } }),
-            json!({ "seq": 7, "command": "setChangedFiles", "payload": { "enabled": true } }),
+            json!({ "seq": 7, "command": "setChangedFiles", "payload": null }),
+            // A revision is short and holds no control character.
+            json!({
+                "seq": 7,
+                "command": "setChangedFiles",
+                "payload": { "since": "x".repeat(257) },
+            }),
+            json!({
+                "seq": 7,
+                "command": "setChangedFiles",
+                "payload": { "since": "main\n--upload-pack=x" },
+            }),
+            json!({ "seq": 7, "command": "setChangedFiles", "payload": { "since": "a\u{0}b" } }),
+            json!({ "seq": 7, "command": "setChangedFiles", "payload": { "since": 7 } }),
             json!({
                 "seq": 7,
                 "command": "setChangedFiles",

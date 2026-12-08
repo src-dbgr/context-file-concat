@@ -13,32 +13,53 @@ export type ParsedTokenBudget =
   /** Not a number of tokens. */
   | { ok: false };
 
-const MULTIPLIERS: Record<string, number> = { "": 1, k: 1_000, m: 1_000_000 };
+const MULTIPLIERS: Record<string, number> = { k: 1_000, m: 1_000_000 };
 
-/** A number with an optional fraction and an optional `k` or `M`. */
-const BUDGET = /^(\d+(?:[.,]\d+)?)\s*([km]?)$/i;
+/** Digits, or digits in groups of three: `100000`, `100 000`, `100'000`, `100,000`, `100.000`. */
+const PLAIN = /^(?:\d+|\d{1,3}(?:[ _'\u2019.,]\d{3})+)$/;
+
+/** A number with an optional fraction and `k` or `M`: `100k`, `1.5M`, `1,5 M`. */
+const SHORT = /^(\d+)(?:[.,](\d+))?\s*([km])$/i;
 
 /** The most tokens the field takes: what a JSON number holds exactly. */
 const MAX_TOKENS = Number.MAX_SAFE_INTEGER;
 
 /**
- * Reads a budget: a number of tokens, with `k` for thousands and `M` for
- * millions in either case (`100k`, `1.5M`, `100000`). Digits may be grouped
- * with spaces, underscores or apostrophes (`100 000`). An empty text is no
- * budget. Anything else, a budget of less than one token included, is not a
- * budget.
+ * Reads a budget. An empty text is no budget. A budget is written one of two
+ * ways, and what a point or a comma means follows from which:
+ *
+ * - **As its digits** (`100000`), which may stand in groups of three, divided
+ *   by a space, an underscore, an apostrophe, a comma or a point (`100 000`,
+ *   `100'000`, `100,000`, `100.000`). Without `k` or `M` a point or a comma can
+ *   only divide such groups: there is no fraction of a token, so `100,000` is
+ *   a hundred thousand in every notation, and `1.5` or `100,00` is nothing.
+ * - **With `k` or `M`** in either case (`100k`, `1.5M`), where a point or a
+ *   comma begins a fraction (`1,5M` is `1.5M`, and `1.500k` is 1500). The
+ *   number has to come to whole tokens: `1.5k` does, `0.0001k` does not.
+ *
+ * Anything else, a budget of less than one token included, is not a budget:
+ * the field says so instead of guessing.
  */
 export function parseTokenBudget(text: string): ParsedTokenBudget {
   const trimmed = text.trim();
   if (trimmed === "") return { ok: true, tokens: null };
 
-  // No lookbehind: the WebView of an older macOS does not know it.
-  const match = BUDGET.exec(trimmed.replace(/(\d)[ _'](?=\d)/g, "$1"));
-  if (!match) return { ok: false };
-
-  const number = Number(match[1].replace(",", "."));
-  const tokens = Math.round(number * MULTIPLIERS[match[2].toLowerCase()]);
-  if (!Number.isFinite(tokens) || tokens < 1 || tokens > MAX_TOKENS) {
+  let tokens: number;
+  const short = SHORT.exec(trimmed);
+  if (short) {
+    const [, whole, fraction = "", unit] = short;
+    // In whole tokens from the start: no rounding of a decimal fraction.
+    const digits = Math.log10(MULTIPLIERS[unit.toLowerCase()]);
+    if (fraction.length > digits && /[1-9]/.test(fraction.slice(digits))) {
+      return { ok: false };
+    }
+    tokens = Number(whole + fraction.padEnd(digits, "0").slice(0, digits));
+  } else if (PLAIN.test(trimmed)) {
+    tokens = Number(trimmed.replace(/\D/g, ""));
+  } else {
+    return { ok: false };
+  }
+  if (!Number.isSafeInteger(tokens) || tokens < 1 || tokens > MAX_TOKENS) {
     return { ok: false };
   }
   return { ok: true, tokens };

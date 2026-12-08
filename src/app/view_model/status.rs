@@ -35,6 +35,7 @@ pub(super) fn notice_text(notice: &StatusNotice) -> String {
             over_budget,
         } => {
             let selected = embedded + over_budget;
+            let budget = short_token_count(*budget);
             if *over_budget == 0 {
                 format!("Token budget {budget}: all {selected} selected files fit.")
             } else {
@@ -43,6 +44,30 @@ pub(super) fn notice_text(notice: &StatusNotice) -> String {
                 )
             }
         }
+    }
+}
+
+/// A number of tokens the short way where that is exact (`100k`, `1.5M`), as the
+/// field of the budget and the notice above a document write it
+/// (`formatTokenBudget` in the UI), so that the three say the same.
+fn short_token_count(tokens: u64) -> String {
+    let short = |unit: u64, name: &str| {
+        let (whole, rest) = (tokens / unit, tokens % unit);
+        if rest == 0 {
+            format!("{whole}{name}")
+        } else {
+            // The fraction without its trailing zeros: 1_500_000 is 1.5M.
+            let digits = unit.ilog10() as usize;
+            let fraction = format!("{rest:0digits$}");
+            format!("{whole}.{}{name}", fraction.trim_end_matches('0'))
+        }
+    };
+    if tokens >= 1_000_000 && tokens.is_multiple_of(1_000) {
+        short(1_000_000, "M")
+    } else if tokens >= 1_000 && tokens.is_multiple_of(1_000) {
+        short(1_000, "k")
+    } else {
+        tokens.to_string()
     }
 }
 
@@ -143,7 +168,7 @@ mod tests {
                     embedded: 12,
                     over_budget: 0,
                 },
-                "Token budget 100000: all 12 selected files fit.",
+                "Token budget 100k: all 12 selected files fit.",
             ),
             (
                 StatusNotice::GeneratedWithinBudget {
@@ -151,12 +176,31 @@ mod tests {
                     embedded: 12,
                     over_budget: 28,
                 },
-                "Token budget 100000: 28 of 40 selected files left out.",
+                "Token budget 100k: 28 of 40 selected files left out.",
             ),
         ];
 
         for (notice, expected) in cases {
             assert_eq!(notice_text(&notice), expected);
+        }
+    }
+
+    #[test]
+    fn a_budget_is_written_as_its_field_writes_it() {
+        for (tokens, written) in [
+            (1, "1"),
+            (999, "999"),
+            (1000, "1k"),
+            (1500, "1500"),
+            (100_000, "100k"),
+            (1_000_000, "1M"),
+            (1_500_000, "1.5M"),
+            (1_234_000, "1.234M"),
+            (1_050_000, "1.05M"),
+            (1_234_567, "1234567"),
+            (200_000_000, "200M"),
+        ] {
+            assert_eq!(short_token_count(tokens), written);
         }
     }
 

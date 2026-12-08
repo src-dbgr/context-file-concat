@@ -156,7 +156,18 @@ const ChangedFilesObject = z.object({
   since: z.string(),
   include_diff: z.boolean(),
   is_pending: z.boolean(),
-  error: z.string().nullable(),
+  /**
+   * Why the changed files are not known. `invalid_revision`: the revision
+   * names no commit, which is the one failure the field of the revision is
+   * marked for; `git`: git could not be asked (not installed, no repository).
+   */
+  error: z
+    .object({
+      kind: z.enum(["invalid_revision", "git", "other"]),
+      message: z.string(),
+    })
+    .passthrough()
+    .nullable(),
   summary: z
     .object({
       added: RowIndex,
@@ -167,6 +178,11 @@ const ChangedFilesObject = z.object({
       deleted: RowIndex,
       /** Their paths below the loaded directory; the host names at most 50. */
       deleted_files: z.array(z.string()),
+      /**
+       * Changed files that are there and have no row, because no document
+       * embeds them (beyond the size limit). Counted in none of the above.
+       */
+      left_out: RowIndex,
     })
     .passthrough()
     .nullable(),
@@ -268,10 +284,12 @@ export const GenerationSummarySchema = z
           path: z.string(),
           size: z.number().int().nonnegative().nullable(),
         })
-        .strict(),
+        .passthrough(),
     ),
   })
-  .strict();
+  // What the host may come to say about a document beyond this is no reason
+  // not to show the document.
+  .passthrough();
 export type GenerationSummary = z.infer<typeof GenerationSummarySchema>;
 
 export const ShowGeneratedArgsSchema = z.tuple([
@@ -421,15 +439,33 @@ const AddIgnorePatternPayload = z
 const RemoveIgnorePatternPayload = z.object({ pattern: z.string() }).strict();
 
 /**
- * "Only changed files" as the user has set it (`ChangedFilesPayload` in
- * `src/app/commands.rs`, which rejects unknown fields as well). `since` is a
- * branch, a tag or a commit; blank: the last commit.
+ * A revision as the user writes it: the name of a branch, a tag or a commit.
+ * Short, and without a control character (`Revision` on the host, which
+ * refuses anything else as well).
+ */
+export const MAX_REVISION_CHARS = 256;
+const RevisionText = z
+  .string()
+  .refine((text) => Array.from(text).length <= MAX_REVISION_CHARS, {
+    message: "a revision has at most 256 characters",
+  })
+  .refine((text) => !/\p{Cc}/u.test(text), {
+    message: "a revision holds no control character",
+  });
+
+/**
+ * An edit of "only changed files" (`ChangedFilesPayload` in
+ * `src/app/commands.rs`, which rejects unknown fields as well): what it names
+ * is set, what it leaves out stays as the host has it. The UI sends the one
+ * thing the user has changed, so an edit never carries a value of a snapshot
+ * that an edit before it has outdated. `since` is a branch, a tag or a
+ * commit; blank: the last commit.
  */
 const SetChangedFilesPayload = z
   .object({
-    enabled: z.boolean(),
-    since: z.string(),
-    includeDiff: z.boolean(),
+    enabled: z.boolean().optional(),
+    since: RevisionText.optional(),
+    includeDiff: z.boolean().optional(),
   })
   .strict();
 

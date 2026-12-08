@@ -100,14 +100,16 @@
   ],
   "setChangedFiles": [
     {
-      "enabled": true,
-      "includeDiff": false,
+      "enabled": true
+    },
+    {
+      "since": "main"
+    },
+    {
       "since": ""
     },
     {
-      "enabled": true,
-      "includeDiff": true,
-      "since": "main"
+      "includeDiff": true
     },
     {
       "enabled": false,

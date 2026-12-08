@@ -19,10 +19,46 @@ describe("the budget of tokens as text", () => {
     expect(tokens("1")).toBe(1);
   });
 
-  it("reads grouped digits", () => {
-    expect(tokens("100 000")).toBe(100_000);
-    expect(tokens("100_000")).toBe(100_000);
-    expect(tokens("100'000")).toBe(100_000);
+  it("reads digits in groups of three, whatever divides them", () => {
+    for (const text of [
+      "100 000",
+      "100_000",
+      "100'000",
+      "100\u2019000",
+      "100,000",
+      "100.000",
+    ]) {
+      expect(tokens(text), text).toBe(100_000);
+    }
+    expect(tokens("1'234'567")).toBe(1_234_567);
+    expect(tokens("1,234,567")).toBe(1_234_567);
+    expect(tokens("1.000")).toBe(1000);
+  });
+
+  it("takes a point or a comma for a fraction only before k or M", () => {
+    // Without a unit there is no fraction of a token: not rounded, refused.
+    for (const text of [
+      "1.5",
+      "1,5",
+      "100,00",
+      "100.0",
+      "1.0000",
+      "12,34,567",
+    ]) {
+      expect(tokens(text), text).toBe("not a budget");
+    }
+    expect(tokens("1.5k")).toBe(1500);
+    expect(tokens("1,5k")).toBe(1500);
+    expect(tokens("1.500k")).toBe(1500);
+    expect(tokens("0.001k")).toBe(1);
+    expect(tokens("1.234567M")).toBe(1_234_567);
+    // A fraction that comes to no whole number of tokens is none.
+    for (const text of ["1.2345k", "0.0001k", "1.2345678M"]) {
+      expect(tokens(text), text).toBe("not a budget");
+    }
+    // Groups and a unit do not go together: which is which?
+    expect(tokens("100,000k")).toBe(100_000);
+    expect(tokens("1 000k")).toBe("not a budget");
   });
 
   it("reads an empty text as no budget", () => {

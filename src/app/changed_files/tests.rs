@@ -4,14 +4,19 @@
 //! where the order of things matters.
 //!
 //! Git is asked by the core, in the process of the tests, so the configuration of
-//! the user of the machine is the one git reads. The tests assert nothing that
-//! depends on it: the files have plain names, and the repositories are made without
-//! it (`Repository::init`).
+//! the user of the machine is the one git reads: the core keeps it from its own
+//! tests (`#[cfg(test)]` where it builds the command), which is no seam another
+//! package can reach, and the environment of a test process is not one test's to
+//! change. The tests therefore assert nothing that configuration can touch. What
+//! decides about a tracked file is the repository alone, which is made without the
+//! machine's configuration (`Repository::init`); renames are found because the core
+//! asks for them by name; and the one thing a global ignore file decides, whether a
+//! new file is untracked or ignored, is asked of files no usual one names (`*.rs`).
 
 use super::*;
 use crate::app::commands::{
-    cancel_generation, clear_directory, generate_preview, rescan_directory, set_changed_files,
-    toggle_selection, ChangedFilesPayload,
+    add_ignore_pattern, cancel_generation, clear_directory, generate_preview, rescan_directory,
+    set_changed_files, toggle_selection, ChangedFilesPayload, IgnorePatternPayload,
 };
 use crate::app::events::{GenerationSummary, UserEvent};
 use crate::app::test_support::{TestHarness, QUIET_PERIOD};
@@ -36,7 +41,7 @@ fn changed(since: &str, include_diff: bool) -> ChangedFilesSettings {
 /// ```
 ///
 /// and then, not committed: `a.txt` has another content, `gone.txt` is deleted,
-/// `old.txt` is renamed to `new.txt`, and `sub/n.txt` is new and not added.
+/// `old.txt` is renamed to `new.txt`, and `sub/n.rs` is new and not added.
 /// `None` where there is no git.
 fn project_with_changes() -> Option<(TestHarness, Repository)> {
     let harness = TestHarness::new();
@@ -55,9 +60,9 @@ fn project_with_changes() -> Option<(TestHarness, Repository)> {
     repository.write("a.txt", "one\nand more\n");
     std::fs::remove_file(harness.root_path.join("gone.txt")).unwrap();
     repository.git(&["mv", "old.txt", "new.txt"]);
-    repository.write("sub/n.txt", "new\n");
+    repository.write("sub/n.rs", "new\n");
 
-    harness.set_initial_files(&["a.txt", "b.txt", "new.txt", "sub", "sub/c.txt", "sub/n.txt"]);
+    harness.set_initial_files(&["a.txt", "b.txt", "new.txt", "sub", "sub/c.txt", "sub/n.rs"]);
     Some((harness, repository))
 }
 
@@ -65,9 +70,9 @@ fn project_with_changes() -> Option<(TestHarness, Repository)> {
 fn ask(harness: &TestHarness, settings: ChangedFilesSettings) {
     set_changed_files(
         ChangedFilesPayload {
-            enabled: settings.enabled,
-            since: settings.since,
-            include_diff: settings.include_diff,
+            enabled: Some(settings.enabled),
+            since: Some(Revision::try_from(settings.since).expect("a revision")),
+            include_diff: Some(settings.include_diff),
         },
         harness.proxy.clone(),
         harness.state.clone(),
@@ -131,7 +136,7 @@ async fn the_tree_is_that_of_the_changed_files_and_the_selection_follows() {
         rows(&state),
         [
             "sub",
-            "n.txt (untracked)",
+            "n.rs (untracked)",
             "a.txt (modified)",
             "new.txt (renamed, old.txt)"
         ]
@@ -145,6 +150,7 @@ async fn the_tree_is_that_of_the_changed_files_and_the_selection_follows() {
             untracked: 1,
             deleted: 1,
             deleted_files: vec!["gone.txt".to_string()],
+            left_out: 0,
         })
     );
     assert_eq!(state.changed_files.error, None);
@@ -155,13 +161,17 @@ async fn the_tree_is_that_of_the_changed_files_and_the_selection_follows() {
     assert!(harness.state.lock().changed_files_filter().is_some());
 }
 
+/// A look at the changed files costs no selection: what was selected before is
+/// selected again when the switch goes off.
 #[tokio::test]
-async fn switching_it_off_brings_the_list_back_and_keeps_the_selection() {
+async fn switching_it_off_brings_the_list_and_the_selection_back() {
     let Some((mut harness, _repository)) = project_with_changes() else {
         return;
     };
+    let before = harness.root_path.join("b.txt");
+    harness.state.lock().selected_files.insert(before.clone());
     ask(&harness, changed("", false));
-    outcome(&mut harness).await;
+    assert_eq!(outcome(&mut harness).await.selected_files_count, 3);
 
     ask(
         &harness,
@@ -177,10 +187,17 @@ async fn switching_it_off_brings_the_list_back_and_keeps_the_selection() {
     // Everything again; `sub` stays open.
     assert_eq!(
         rows(&state),
-        ["sub", "c.txt", "n.txt", "a.txt", "b.txt", "new.txt"]
+        ["sub", "c.txt", "n.rs", "a.txt", "b.txt", "new.txt"]
     );
     assert!(state.rows.iter().all(|row| row.change.is_none()));
-    assert_eq!(state.selected_files_count, 3);
+    let selected: Vec<PathBuf> = harness
+        .state
+        .lock()
+        .selected_files
+        .iter()
+        .cloned()
+        .collect();
+    assert_eq!(selected, [before]);
     harness
         .expect_no_event_within(QUIET_PERIOD, "Git is not asked with the switch off")
         .await;
@@ -229,7 +246,9 @@ async fn a_revision_that_names_no_commit_is_said_and_leaves_the_list_as_it_is() 
     ask(&harness, changed("no-such-branch", true));
 
     let state = outcome(&mut harness).await;
-    let error = state.changed_files.error.as_deref().expect("a reason");
+    let failure = state.changed_files.error.clone().expect("a reason");
+    assert_eq!(failure.kind, FailureKind::InvalidRevision);
+    let error = failure.message.as_str();
     assert!(error.contains("`no-such-branch`"), "{error}");
     assert_eq!(state.changed_files.summary, None);
     // Not filtered: "git failed" is not "nothing has changed".
@@ -279,8 +298,9 @@ async fn a_directory_that_lies_in_no_repository_is_said() {
     ask(&harness, changed("", false));
 
     let state = outcome(&mut harness).await;
-    let error = state.changed_files.error.as_deref().expect("a reason");
-    assert!(error.contains("repository"), "{error}");
+    let failure = state.changed_files.error.clone().expect("a reason");
+    assert_eq!(failure.kind, FailureKind::Git);
+    assert!(failure.message.contains("repository"), "{failure:?}");
     assert_eq!(state.changed_files.summary, None);
     assert_eq!(rows(&state), ["a.txt"]);
 }
@@ -297,7 +317,7 @@ async fn a_scan_that_completes_asks_git_again() {
 
     // Since then: `b.txt` has changed, and there is a file the list did not have.
     repository.write("b.txt", "two\nand more\n");
-    repository.write("fresh.txt", "fresh\n");
+    repository.write("fresh.rs", "fresh\n");
     harness.drain_events();
     rescan_directory(harness.proxy.clone(), harness.state.clone());
 
@@ -316,10 +336,10 @@ async fn a_scan_that_completes_asks_git_again() {
         rows(&state),
         [
             "sub",
-            "n.txt (untracked)",
+            "n.rs (untracked)",
             "a.txt (modified)",
             "b.txt (modified)",
-            "fresh.txt (untracked)",
+            "fresh.rs (untracked)",
             "new.txt (renamed, old.txt)"
         ]
     );
@@ -354,6 +374,116 @@ async fn the_filters_know_when_the_answer_is_another_one() {
     let filtered = with_answer.apply(&state.shared_full_file_list());
     assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0].path, harness.root_path.join("a.txt"));
+}
+
+/// A changed file no document embeds (it is beyond the size limit, and a scan
+/// does not list it) is no row to expect: it is counted apart.
+#[tokio::test]
+async fn a_changed_file_beyond_the_size_limit_is_counted_apart() {
+    let Some((mut harness, repository)) = project_with_changes() else {
+        return;
+    };
+    harness.state.lock().config_mut().max_file_size_mb = 1;
+    repository.write("large.rs", "x".repeat(1024 * 1024 + 1));
+
+    ask(&harness, changed("", false));
+
+    let state = outcome(&mut harness).await;
+    let summary = state.changed_files.summary.clone().expect("an answer");
+    assert_eq!((summary.untracked, summary.left_out), (1, 1));
+    assert!(state.row_named("large.rs").is_none());
+    assert_eq!(state.selected_files_count, 3);
+    assert_eq!(state.status_message, "5 changed files, 1 of them deleted.");
+}
+
+/// What an ignore pattern hides is no changed file of the tree either: a pattern
+/// that is added asks git again.
+#[tokio::test]
+async fn an_added_ignore_pattern_asks_git_again() {
+    let Some((mut harness, _repository)) = project_with_changes() else {
+        return;
+    };
+    ask(&harness, changed("", false));
+    assert_eq!(
+        outcome(&mut harness)
+            .await
+            .changed_files
+            .summary
+            .unwrap()
+            .modified,
+        1
+    );
+
+    add_ignore_pattern(
+        IgnorePatternPayload {
+            pattern: "/a.txt".to_string(),
+        },
+        harness.proxy.clone(),
+        harness.state.clone(),
+    )
+    .await;
+
+    // The command is answered with the question under way.
+    let state = harness
+        .wait_for_state(|state| !state.changed_files.is_pending)
+        .await;
+    let summary = state.changed_files.summary.clone().expect("an answer");
+    assert_eq!(
+        (summary.modified, summary.renamed, summary.deleted),
+        (0, 1, 1)
+    );
+    assert_eq!(
+        rows(&state),
+        ["sub", "n.rs (untracked)", "new.txt (renamed, old.txt)"]
+    );
+}
+
+/// Only files that are gone: there is no row to select, and a document says what
+/// is gone all the same.
+#[tokio::test]
+async fn a_document_of_nothing_but_deleted_files_names_them() {
+    let harness = TestHarness::new();
+    let Some(repository) = Repository::init(&harness.root_path) else {
+        return;
+    };
+    let mut harness = harness;
+    repository.write("stays.txt", "one\n");
+    repository.write("gone.txt", "three\n");
+    repository.commit_all("first");
+    std::fs::remove_file(harness.root_path.join("gone.txt")).unwrap();
+    harness.set_initial_files(&["stays.txt"]);
+
+    ask(&harness, changed("", true));
+    let state = outcome(&mut harness).await;
+    assert!(state.rows.is_empty());
+    assert_eq!(state.selected_files_count, 0);
+    assert_eq!(state.changed_files.summary.clone().unwrap().deleted, 1);
+
+    let (document, _, _) = generated(&mut harness).await;
+    assert!(document.contains("gone.txt"), "{document}");
+    assert!(document.contains("-three"), "{document}");
+    assert!(!document.contains("one\n"), "{document}");
+}
+
+#[test]
+fn a_revision_is_short_text_without_control_characters() {
+    let revision = |text: &str| Revision::try_from(text.to_string());
+    for text in [
+        "",
+        "main",
+        " v1.2.0 ",
+        "HEAD~3",
+        "feature/über",
+        "@{upstream}",
+    ] {
+        assert!(revision(text).is_ok(), "{text:?}");
+    }
+    assert_eq!(revision(" main ").unwrap().trimmed(), "main");
+    assert!(revision(&"x".repeat(MAX_REVISION_CHARS)).is_ok());
+    assert!(revision(&"x".repeat(MAX_REVISION_CHARS + 1)).is_err());
+    for text in ["main\n", "a\tb", "a\u{0}b", "a\u{7f}", "a\u{85}b"] {
+        assert!(revision(text).is_err(), "{text:?}");
+    }
 }
 
 // --- A lister that answers what the test tells it to --------------------------------
@@ -439,8 +569,11 @@ async fn git_that_cannot_be_started_is_said_like_any_failure() {
 
     let state = outcome(&mut harness).await;
     assert_eq!(
-        state.changed_files.error.as_deref(),
-        Some("git could not be started: No such file or directory")
+        state.changed_files.error,
+        Some(ChangedFilesFailure {
+            kind: FailureKind::Git,
+            message: "git could not be started: No such file or directory".to_string(),
+        })
     );
     assert_eq!(rows(&state), ["a.txt"]);
 }
@@ -623,6 +756,134 @@ async fn a_file_the_user_has_deselected_stays_deselected_when_git_is_asked_again
         .cloned()
         .collect();
     assert_eq!(selected, [harness.root_path.join("c.txt")]);
+}
+
+/// An edit names what the user has changed; everything else stays as the host
+/// has it. An edit that is based on a snapshot from before another edit therefore
+/// cannot take that one back.
+#[tokio::test]
+async fn an_edit_changes_what_it_names_and_nothing_else() {
+    let mut harness = harness_with(&["a.txt"]);
+    let lister = HeldLister::default();
+    let (proxy, shared) = (harness.proxy.clone(), harness.state.clone());
+    let asked_of = lister.clone();
+    let edit = move |change: SettingsChange| {
+        apply_settings(change, proxy.clone(), shared.clone(), asked_of.clone())
+    };
+    let settings = |harness: &TestHarness| harness.state.lock().changed_files_settings().clone();
+
+    edit(SettingsChange {
+        enabled: Some(true),
+        ..Default::default()
+    });
+    lister.question(0).await;
+    edit(SettingsChange {
+        since: Some("main".to_string()),
+        ..Default::default()
+    });
+    // The click on the checkbox right after the revision was typed: it says
+    // nothing about the revision.
+    edit(SettingsChange {
+        include_diff: Some(true),
+        ..Default::default()
+    });
+
+    assert_eq!(settings(&harness), changed("main", true));
+    assert_eq!(
+        lister.question(1).await.changes.since.as_deref(),
+        Some("main")
+    );
+    assert_eq!(
+        lister.asked.lock().unwrap().len(),
+        2,
+        "the diff asks nothing"
+    );
+
+    edit(SettingsChange {
+        enabled: Some(false),
+        ..Default::default()
+    });
+    assert_eq!(
+        settings(&harness),
+        ChangedFilesSettings {
+            enabled: false,
+            ..changed("main", true)
+        }
+    );
+    // An edit of nothing is answered like any other.
+    harness.drain_events();
+    edit(SettingsChange::default());
+    assert_eq!(harness.state_updates_sent(), 1);
+}
+
+/// While git is asked, the selection is that of the answer before and the
+/// settings are those of the question: no document is made of the two.
+#[tokio::test]
+async fn nothing_is_generated_while_git_is_asked() {
+    let mut harness = harness_with(&["a.txt", "b.txt"]);
+    let lister = HeldLister::default();
+    apply_settings(
+        changed("", false),
+        harness.proxy.clone(),
+        harness.state.clone(),
+        lister.clone(),
+    );
+    lister.question(0).await;
+    lister.answer(modified(&harness, &["a.txt"]));
+    outcome(&mut harness).await;
+    // Another revision: the question is open.
+    apply_settings(
+        changed("main", false),
+        harness.proxy.clone(),
+        harness.state.clone(),
+        lister.clone(),
+    );
+    lister.question(0).await;
+    harness.drain_events();
+
+    generate_preview(harness.proxy.clone(), harness.state.clone());
+
+    assert_eq!(
+        harness.state_updates_sent(),
+        1,
+        "answered, and nothing else"
+    );
+    assert!(!harness.state.lock().is_generating());
+    harness
+        .expect_no_event_within(QUIET_PERIOD, "No generation was started")
+        .await;
+
+    // With the answer there, a generation starts.
+    lister.answer(modified(&harness, &["b.txt"]));
+    outcome(&mut harness).await;
+    generate_preview(harness.proxy.clone(), harness.state.clone());
+    assert!(harness.state.lock().is_generating());
+    harness.state.lock().cancel_current_generation();
+}
+
+/// The selection is made of the file list, not of what the other filters show of
+/// it at the moment: a document of the changed files holds them all.
+#[tokio::test]
+async fn the_changed_files_are_selected_whatever_the_other_filters_show() {
+    let mut harness = harness_with(&["a.txt", "b.txt", "c.txt"]);
+    let lister = HeldLister::default();
+    {
+        let mut state = harness.state.lock();
+        state.set_filter_texts("a.t".to_string(), String::new(), String::new());
+        filtering::apply_filter_texts(&mut state);
+    }
+    apply_settings(
+        changed("", false),
+        harness.proxy.clone(),
+        harness.state.clone(),
+        lister.clone(),
+    );
+    lister.question(0).await;
+    lister.answer(modified(&harness, &["a.txt", "b.txt"]));
+
+    let state = outcome(&mut harness).await;
+    assert_eq!(rows(&state), ["a.txt (modified)"], "both filters apply");
+    assert_eq!(state.selected_files_count, 2);
 }
 
 #[tokio::test]

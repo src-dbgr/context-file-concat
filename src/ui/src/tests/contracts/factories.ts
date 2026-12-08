@@ -185,6 +185,6 @@ export function makeValidPayloadForCommand(name: CommandName): unknown {
       return { option: "case_sensitive_search", value: true };
 
     case "setChangedFiles":
-      return { enabled: true, since: "main", includeDiff: false };
+      return { since: "main" };
   }
 }

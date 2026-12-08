@@ -6,9 +6,9 @@
    * The host owns all of it (`changed_files` of the snapshot): the settings,
    * whether git is being asked, its answer in numbers and, if there is none,
    * the reason. Every edit is one intent (`setChangedFiles`) that names the
-   * settings as they are to be; the host asks git when they ask another
-   * question, never per keystroke: the revision is sent when its field is
-   * left or Enter is pressed.
+   * one setting that has changed; the host asks git when the settings ask
+   * another question, never per keystroke: the revision is sent when its
+   * field is left or Enter is pressed.
    */
   import { appState } from "$lib/stores/app";
   import { post } from "$lib/services/backend";
@@ -33,35 +33,37 @@
     summary ? summary.deleted - summary.deleted_files.length : 0
   );
 
-  function send(settings: {
-    enabled?: boolean;
-    since?: string;
-    includeDiff?: boolean;
-  }) {
-    return post("setChangedFiles", {
-      enabled: settings.enabled ?? changed.enabled,
-      since: settings.since ?? changed.since,
-      includeDiff: settings.includeDiff ?? changed.include_diff,
-    });
-  }
+  // An edit names the one thing that has changed, and the host puts it into
+  // its settings. The values of the other two in the last snapshot may be
+  // outdated by an edit that is still on its way (a revision that was typed a
+  // moment before a checkbox is clicked), so they are not sent along.
+  type Edit = { enabled?: boolean; since?: string; includeDiff?: boolean };
+  const send = (edit: Edit) => post("setChangedFiles", edit);
 
   const checked = (e: Event) => (e.currentTarget as HTMLInputElement).checked;
+
+  // Only a revision that names no commit is the fault of what the field
+  // holds; without a repository or without git the field is as good as any.
+  const invalidRevision = $derived(changed.error?.kind === "invalid_revision");
 </script>
 
 <div class="changed-files" aria-busy={changed.is_pending}>
-  <label class="changed-toggle">
-    <input
-      type="checkbox"
-      id="changed-only"
-      checked={changed.enabled}
-      disabled={!hasDirectory}
-      onchange={(e) => send({ enabled: checked(e) })}
-    />
-    {$t("sidebar.changed.only")}
+  <div class="changed-toggle">
+    <label title={$t("sidebar.changed.onlyTitle")}>
+      <input
+        type="checkbox"
+        id="changed-only"
+        checked={changed.enabled}
+        disabled={!hasDirectory}
+        onchange={(e) => send({ enabled: checked(e) })}
+      />
+      {$t("sidebar.changed.only")}
+    </label>
+    <!-- Beside the label, not in it: the name of the switch stays its name. -->
     {#if changed.is_pending}
       <Spinner size={14} ariaLabel={$t("sidebar.changed.asking")} />
     {/if}
-  </label>
+  </div>
 
   {#if changed.enabled}
     <div class="changed-options">
@@ -70,8 +72,8 @@
         id="changed-since"
         value={changed.since}
         placeholder={$t("sidebar.changed.sincePlaceholder")}
-        invalid={Boolean(changed.error)}
-        describedby={changed.error ? "changed-error" : undefined}
+        invalid={invalidRevision}
+        describedby={invalidRevision ? "changed-error" : undefined}
         oncommit={(text) => send({ since: text.trim() })}
       />
     </div>
@@ -84,41 +86,52 @@
       />
       {$t("sidebar.changed.includeDiff")}
     </label>
+  {/if}
 
-    {#if changed.error}
-      <p id="changed-error" class="changed-error" role="alert">
-        <strong>{$t("sidebar.changed.unavailable")}</strong>
-        {changed.error}
-      </p>
-    {:else if summary}
-      <p id="changed-summary" class="changed-summary" role="status">
-        {#if total === 0}
-          {$t("sidebar.changed.none")}
-        {:else}
-          {$t("sidebar.changed.total", { count: total })}
-          {counted
-            .map((kind) => `${summary[kind]} ${$t(`change.${kind}`)}`)
-            .join(", ")}
-        {/if}
-      </p>
-      {#if summary.deleted > 0}
-        <details class="changed-deleted">
-          <summary>
-            {$t("sidebar.changed.deleted", { count: summary.deleted })}
-          </summary>
-          <ul id="changed-deleted-list">
-            {#each summary.deleted_files as path (path)}
-              <li title={path}>{path}</li>
-            {/each}
-            {#if deletedNotNamed > 0}
-              <li class="more">
-                {$t("common.andMore", { count: deletedNotNamed })}
-              </li>
-            {/if}
-          </ul>
-        </details>
+  {#if changed.enabled && changed.error}
+    <p id="changed-error" class="changed-error" role="alert">
+      <strong>{$t("sidebar.changed.unavailable")}</strong>
+      {changed.error.message}
+    </p>
+  {/if}
+
+  <!--
+    Always there, so that what git answers is announced when it arrives: a
+    live region that appears together with its text is not read out.
+  -->
+  <p id="changed-summary" class="changed-summary" role="status">
+    {#if changed.enabled && !changed.error && summary}
+      {#if total === 0}
+        {$t("sidebar.changed.none")}
+      {:else}
+        {$t("sidebar.changed.total", { count: total })}
+        {counted
+          .map((kind) => `${summary[kind]} ${$t(`change.${kind}`)}`)
+          .join(", ")}
+      {/if}
+      {#if summary.left_out > 0}
+        {$t("sidebar.changed.leftOut", { count: summary.left_out })}
       {/if}
     {/if}
+  </p>
+
+  {#if changed.enabled && !changed.error && summary && summary.deleted > 0}
+    <details class="changed-deleted">
+      <summary>
+        {$t("sidebar.changed.deleted", { count: summary.deleted })}
+      </summary>
+      <p class="changed-deleted-note">{$t("sidebar.changed.deletedNote")}</p>
+      <ul id="changed-deleted-list">
+        {#each summary.deleted_files as path (path)}
+          <li title={path}>{path}</li>
+        {/each}
+        {#if deletedNotNamed > 0}
+          <li class="more">
+            {$t("common.andMore", { count: deletedNotNamed })}
+          </li>
+        {/if}
+      </ul>
+    </details>
   {/if}
 </div>
 
@@ -132,10 +145,18 @@
     border-top: 1px solid var(--color-border);
   }
   .changed-toggle,
+  .changed-toggle label,
   .changed-diff {
     display: flex;
     align-items: center;
     gap: var(--space-3);
+  }
+  .changed-summary:empty {
+    display: none;
+  }
+  .changed-deleted-note {
+    margin: var(--space-2) 0 0;
+    color: var(--color-muted);
   }
   .changed-options {
     display: flex;

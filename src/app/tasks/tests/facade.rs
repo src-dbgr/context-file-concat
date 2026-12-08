@@ -215,7 +215,7 @@ async fn a_document_within_a_budget_is_shown_with_what_was_left_out() {
     assert!(!state.is_generating);
     assert_eq!(
         state.status_message,
-        "Token budget 1000: 2 of 3 selected files left out."
+        "Token budget 1k: 2 of 3 selected files left out."
     );
     assert_eq!(
         harness.state.lock().generated_document(document.id()),
@@ -394,4 +394,67 @@ async fn the_core_fits_the_selection_into_the_budget() {
         matches!(error, CoreError::TokenBudgetTooSmall { budget: 1, .. }),
         "{error:?}"
     );
+}
+
+/// The one thing such a document says otherwise than a document of the selection
+/// as it is: its tree is that of the files it embeds, not that of the project
+/// (a tree of everything would take the budget before the first file, and the
+/// other front ends of the core draw it the same way). The blocks are the same.
+#[tokio::test]
+async fn the_tree_of_a_document_within_a_budget_is_that_of_its_files() {
+    let harness = TestHarness::new();
+    harness.create_file("chosen.txt", "the chosen content\n");
+    harness.create_file("other.txt", "the other content\n");
+    harness.set_initial_files(&["chosen.txt", "other.txt"]);
+    let chosen = harness.root_path.join("chosen.txt");
+    harness.state.lock().selected_files.insert(chosen);
+    assert!(harness.state.lock().config().include_tree_by_default);
+    let cancellation = CancellationToken::new();
+
+    // The document of the selection, as every generation without the two options.
+    let plan = harness.plan();
+    let tree = plan.tree.expect("the document has a tree");
+    let of_the_selection = RealContentGenerator {
+        cancellation: cancellation.clone(),
+        max_file_size: DEFAULT_MAX_FILE_SIZE,
+        max_output_size: MAX_OUTPUT_SIZE,
+        expected_output_size: plan.estimated_size,
+    }
+    .generate(
+        &plan.selected_files,
+        &plan.root,
+        true,
+        tree.items,
+        tree.ignore_patterns,
+        plan.use_relative_paths,
+    )
+    .await
+    .unwrap();
+
+    // The same selection within a budget everything fits.
+    harness.state.lock().config_mut().token_budget = Some(100_000);
+    let run = FacadeRun::of(&harness.state.lock()).unwrap();
+    let within_a_budget = RealDocumentRunner {
+        cancellation,
+        max_output_size: MAX_OUTPUT_SIZE,
+    }
+    .run(run)
+    .await
+    .unwrap()
+    .document;
+
+    for document in [&of_the_selection, &within_a_budget] {
+        assert!(document.contains("chosen.txt"), "{document}");
+        assert!(document.contains("the chosen content\n"), "{document}");
+        assert!(!document.contains("the other content"), "{document}");
+    }
+    // The file that is not selected: in the tree of the project, not in the other.
+    assert!(of_the_selection.contains("other.txt"), "{of_the_selection}");
+    assert!(!within_a_budget.contains("other.txt"), "{within_a_budget}");
+    // Apart from the time of the header and the tree, the two are one document.
+    let blocks = |document: &str| {
+        let start = document.find("chosen.txt\n===FILE-START===");
+        document[start.expect("the block of the file")..].to_string()
+    };
+    assert_eq!(blocks(&of_the_selection), blocks(&within_a_budget));
 }

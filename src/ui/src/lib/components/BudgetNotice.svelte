@@ -7,6 +7,7 @@
   import type { GenerationSummary } from "$lib/ipc/schema";
   import { formatFileSize } from "$lib/utils";
   import { formatTokenBudget } from "$lib/modules/tokenBudget";
+  import { appState } from "$lib/stores/app";
   import { t } from "$lib/i18n";
 
   type Props = { summary: GenerationSummary };
@@ -52,6 +53,10 @@
       </ul>
     </details>
   {/if}
+  <!-- The one thing such a document says otherwise than any other. -->
+  {#if $appState.config.include_tree_by_default}
+    <p id="budget-tree-note" class="tree-note">{$t("preview.budget.tree")}</p>
+  {/if}
 </div>
 
 <style>
@@ -88,6 +93,10 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .tree-note {
+    margin: var(--space-2) 0 0;
+    color: var(--color-muted);
   }
   .size,
   .more {

@@ -428,6 +428,7 @@ for (const theme of THEMES) {
           untracked: 1,
           deleted: 2,
           deleted_files: ["docs/old.md"],
+          left_out: 1,
         },
       };
       await setAppState(page, state);
@@ -467,8 +468,11 @@ for (const theme of THEMES) {
         since: "nope",
         include_diff: false,
         is_pending: false,
-        error:
-          "Not a revision the changes can be told from: `nope` (it names no commit of the repository, or one without a common history)",
+        error: {
+          kind: "invalid_revision",
+          message:
+            "Not a revision the changes can be told from: `nope` (it names no commit of the repository, or one without a common history)",
+        },
         summary: null,
       };
       await setAppState(page, state);

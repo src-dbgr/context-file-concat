@@ -1,6 +1,6 @@
 //! Defines the central, mutable state of the application.
 
-use crate::app::changed_files::{ChangedFilesAnswer, ChangedFilesSettings};
+use crate::app::changed_files::{ChangedFilesAnswer, ChangedFilesFailure, ChangedFilesSettings};
 use crate::app::filtering::FilterInputs;
 use crate::app::selection::{DirectorySelection, Rejected, SelectedFiles, SelectionCountsCache};
 use crate::app::tracked::Tracked;
@@ -587,7 +587,10 @@ pub struct AppState {
     /// What git answered last, see [`AppState::changed_files_filter`].
     changed_files_answer: Option<Arc<ChangedFilesAnswer>>,
     /// Why the last question for the changed files has no answer.
-    changed_files_error: Option<String>,
+    changed_files_error: Option<ChangedFilesFailure>,
+    /// What was selected when "only changed files" was switched on: it is
+    /// selected again when the switch goes off.
+    selection_before_changed_files: Option<HashSet<PathBuf>>,
     /// The changed files that were selected on behalf of an answer, see
     /// [`AppState::select_changed_files`].
     changed_files_offered: HashSet<PathBuf>,
@@ -661,6 +664,7 @@ impl AppState {
             changed_files_query: RunSlot::default(),
             changed_files_answer: None,
             changed_files_error: None,
+            selection_before_changed_files: None,
             changed_files_offered: HashSet::new(),
             config_store,
             filtered_revision: 0,
@@ -1152,6 +1156,10 @@ impl AppState {
     /// Replaces the settings of "only changed files" and returns the ones before.
     /// Nothing is asked by this, see `changed_files::apply_settings`.
     ///
+    /// The selection follows the switch: what is selected when it goes on is kept
+    /// and selected again when it goes off (as far as it is still listed), so that
+    /// a look at the changed files costs no selection.
+    ///
     /// With the switch off, or another revision to tell the changes from, the
     /// files that were selected for the user are forgotten: the next answer
     /// selects what it names ([`AppState::select_changed_files`]). And with the
@@ -1165,6 +1173,29 @@ impl AppState {
             self.changed_files_offered.clear();
         }
         let previous = std::mem::replace(&mut self.changed_files, settings);
+        match (previous.enabled, self.changed_files.enabled) {
+            // The selection is about to follow the changed files: what the user
+            // had selected is kept for when the switch goes off again.
+            (false, true) => {
+                self.selection_before_changed_files = Some((*self.selected_files).clone());
+            }
+            (true, false) => {
+                if let Some(before) = self.selection_before_changed_files.take() {
+                    let listed: HashSet<&Path> = self
+                        .full_file_list
+                        .iter()
+                        .map(|item| item.path.as_path())
+                        .collect();
+                    let still_listed: Vec<PathBuf> = before
+                        .into_iter()
+                        .filter(|path| listed.contains(path.as_path()))
+                        .collect();
+                    self.selected_files.clear();
+                    self.selected_files.extend(still_listed);
+                }
+            }
+            _ => {}
+        }
         if !self.has_active_filter() {
             self.collapsed_under_filter.clear();
         }
@@ -1200,7 +1231,7 @@ impl AppState {
     pub fn finish_changed_files_query(
         &mut self,
         token: &ChangedFilesToken,
-        outcome: Result<Arc<ChangedFilesAnswer>, String>,
+        outcome: Result<Arc<ChangedFilesAnswer>, ChangedFilesFailure>,
     ) -> bool {
         if !self.changed_files_query.finish(&token.0) {
             return false;
@@ -1234,8 +1265,8 @@ impl AppState {
     }
 
     /// Why the last question for the changed files has no answer, if it has none.
-    pub fn changed_files_error(&self) -> Option<&str> {
-        self.changed_files_error.as_deref()
+    pub fn changed_files_error(&self) -> Option<&ChangedFilesFailure> {
+        self.changed_files_error.as_ref()
     }
 
     /// The files the tree is narrowed down to while it is that of the changed
@@ -1262,7 +1293,7 @@ impl AppState {
     /// "Not before" is what keeps a file the user has deselected from coming back
     /// with every answer (git is asked again when a scan completes), while a file
     /// that has changed since, or that the scan has only listed since, is
-    /// selected. To be called after the filters have been applied to the answer.
+    /// selected.
     pub fn select_changed_files(&mut self) {
         let Some(changed) = self.changed_files_filter() else {
             return;
@@ -1270,8 +1301,10 @@ impl AppState {
         self.selected_files.retain(|path| changed.contains(path));
         self.changed_files_offered
             .retain(|path| changed.contains(path));
+        // The file list, not the filtered one: a document of the changed files holds
+        // them whatever the name and content filters show of them at the moment.
         let new: Vec<PathBuf> = self
-            .filtered_file_list
+            .full_file_list
             .iter()
             .filter(|item| !item.is_directory && changed.contains(&item.path))
             .filter(|item| !self.changed_files_offered.contains(&item.path))
@@ -1912,6 +1945,7 @@ impl AppState {
         self.content_search_query.clear();
         self.clear_content_search();
         self.changed_files = ChangedFilesSettings::default();
+        self.selection_before_changed_files = None;
         self.clear_changed_files();
         self.clear_preview();
         self.active_ignore_patterns.clear();
