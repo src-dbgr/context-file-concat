@@ -318,9 +318,7 @@
   {
     "command": "setChangedFiles",
     "payload": {
-      "enabled": true,
-      "includeDiff": false,
-      "since": ""
+      "enabled": true
     },
     "seq": 42,
     "session": 1234567
@@ -328,11 +326,25 @@
   {
     "command": "setChangedFiles",
     "payload": {
-      "enabled": true,
-      "includeDiff": true,
       "since": "main"
     },
     "seq": 43,
+    "session": 1234567
+  },
+  {
+    "command": "setChangedFiles",
+    "payload": {
+      "since": ""
+    },
+    "seq": 44,
+    "session": 1234567
+  },
+  {
+    "command": "setChangedFiles",
+    "payload": {
+      "includeDiff": true
+    },
+    "seq": 45,
     "session": 1234567
   },
   {
@@ -342,7 +354,7 @@
       "includeDiff": false,
       "since": "v1.2.0"
     },
-    "seq": 44,
+    "seq": 46,
     "session": 1234567
   }
 ]

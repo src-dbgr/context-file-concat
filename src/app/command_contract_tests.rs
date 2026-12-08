@@ -19,6 +19,7 @@
 //! After an intentional change, regenerate the fixtures with
 //! `UPDATE_CONTRACT_FIXTURES=1 cargo test contract_fixture` and adapt the UI schema.
 
+use super::changed_files::Revision;
 use super::commands::{
     ChangedFilesPayload, ConfigOption, IgnorePatternPayload, LocateRowPayload, RowTarget,
     SaveFilePayload, SetExpansionPayload, SetViewportPayload, UpdateFiltersPayload,
@@ -171,21 +172,29 @@ pub(super) fn example_commands() -> Vec<Command> {
     );
     examples.extend(save_file_examples().into_iter().map(C::SaveFile));
     examples.extend(config_option_examples().into_iter().map(C::SetConfigOption));
+    // An edit names what the user has changed, and nothing else.
+    let revision = |text: &str| Revision::try_from(text.to_string()).expect("a revision");
     examples.extend([
         C::SetChangedFiles(ChangedFilesPayload {
-            enabled: true,
-            since: String::new(),
-            include_diff: false,
+            enabled: Some(true),
+            ..Default::default()
         }),
         C::SetChangedFiles(ChangedFilesPayload {
-            enabled: true,
-            since: "main".to_string(),
-            include_diff: true,
+            since: Some(revision("main")),
+            ..Default::default()
         }),
         C::SetChangedFiles(ChangedFilesPayload {
-            enabled: false,
-            since: "v1.2.0".to_string(),
-            include_diff: false,
+            since: Some(revision("")),
+            ..Default::default()
+        }),
+        C::SetChangedFiles(ChangedFilesPayload {
+            include_diff: Some(true),
+            ..Default::default()
+        }),
+        C::SetChangedFiles(ChangedFilesPayload {
+            enabled: Some(false),
+            since: Some(revision("v1.2.0")),
+            include_diff: Some(false),
         }),
     ]);
 

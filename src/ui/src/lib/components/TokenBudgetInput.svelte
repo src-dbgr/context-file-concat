@@ -33,7 +33,7 @@
   }
 </script>
 
-<span class="token-budget" class:invalid>
+<span class="token-budget" class:invalid title={$t("status.tokenBudgetTitle")}>
   <HostTextInput
     {id}
     value={formatTokenBudget($appState.config.token_budget)}

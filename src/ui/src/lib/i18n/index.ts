@@ -277,6 +277,15 @@ register("en", {
     "This pattern was active and matched one or more files/directories.",
   // ===== Only changed files =====
   "sidebar.changed.only": "Only changed files",
+  "sidebar.changed.onlyTitle":
+    "Asks git, which is run in the opened directory, which files have changed",
+  "sidebar.changed.leftOut": "({count} more too large to embed)",
+  "sidebar.changed.deletedNote":
+    "Always part of the document, whatever is selected or filtered.",
+  "status.tokenBudgetTitle":
+    "The most tokens of the generated document. With a budget its tree shows the files of the document, not the whole project.",
+  "preview.budget.tree":
+    "The tree shows the files of the document, not the whole project.",
   "sidebar.changed.since": "since",
   "sidebar.changed.sincePlaceholder":
     "Branch, tag or commit (empty: last commit)",
@@ -490,6 +499,15 @@ register("de", {
     "Dieses Muster war aktiv und traf auf mindestens eine Datei oder ein Verzeichnis zu.",
   // ===== Only changed files =====
   "sidebar.changed.only": "Nur geänderte Dateien",
+  "sidebar.changed.onlyTitle":
+    "Fragt git, das im geöffneten Verzeichnis läuft, welche Dateien geändert sind",
+  "sidebar.changed.leftOut": "({count} weitere zu gross zum Einbetten)",
+  "sidebar.changed.deletedNote":
+    "Immer Teil des Dokuments, unabhängig von Auswahl und Filtern.",
+  "status.tokenBudgetTitle":
+    "Die maximale Anzahl Tokens des erzeugten Dokuments. Mit Budget zeigt der Baum die Dateien des Dokuments, nicht das ganze Projekt.",
+  "preview.budget.tree":
+    "Der Baum zeigt die Dateien des Dokuments, nicht das ganze Projekt.",
   "sidebar.changed.since": "seit",
   "sidebar.changed.sincePlaceholder":
     "Branch, Tag oder Commit (leer: letzter Commit)",

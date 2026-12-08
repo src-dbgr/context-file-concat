@@ -129,3 +129,43 @@ describe("[IPC Contracts] negatives", () => {
     expect(() => validateCommand("expandCollapseAll", "yes")).toThrowError();
   });
 });
+
+describe("[IPC Contracts] only changed files", () => {
+  it("accepts an edit of any of the settings, and of none", () => {
+    for (const payload of [
+      { enabled: true },
+      { since: "main" },
+      { since: "" },
+      { includeDiff: false },
+      { enabled: false, since: "v1.2.0", includeDiff: true },
+      { since: "x".repeat(256) },
+      { since: "feature/\u00fcber-\u{1f600}" },
+      {},
+    ]) {
+      expect(validateCommand("setChangedFiles", payload).payload).toEqual(
+        payload,
+      );
+    }
+  });
+
+  it("rejects what the host would: a revision that is none, anything else", () => {
+    for (const payload of [
+      null,
+      "main",
+      { enabled: "yes" },
+      { since: 7 },
+      { since: null },
+      { includeDiff: 1 },
+      { enabled: true, path: "/elsewhere" },
+      // A revision is short and holds no control character.
+      { since: "x".repeat(257) },
+      { since: "main\n--upload-pack=x" },
+      { since: "a\u0000b" },
+      { since: "a\tb" },
+      { since: "a\u007fb" },
+      { since: "a\u0085b" },
+    ]) {
+      rejects("setChangedFiles", payload);
+    }
+  });
+});

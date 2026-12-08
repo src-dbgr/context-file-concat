@@ -130,6 +130,7 @@ describe("[IPC Contracts] UiState serialized by the Rust backend", () => {
         untracked: 1,
         deleted: 1,
         deleted_files: ["docs/old.md"],
+        left_out: 0,
       },
     });
     // Every kind of change the schema knows is in the fixture, and no other:

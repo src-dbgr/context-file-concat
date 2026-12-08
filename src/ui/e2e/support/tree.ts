@@ -58,7 +58,7 @@ export type ChangedFiles = {
   since: string;
   include_diff: boolean;
   is_pending: boolean;
-  error: string | null;
+  error: { kind: "invalid_revision" | "git" | "other"; message: string } | null;
   summary: {
     added: number;
     modified: number;
@@ -66,6 +66,7 @@ export type ChangedFiles = {
     untracked: number;
     deleted: number;
     deleted_files: string[];
+    left_out: number;
   } | null;
 };
 

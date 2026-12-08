@@ -84,11 +84,17 @@ describe("ipc/handlers – validation paths with real Zod schemas", () => {
       "none",
       { ...summary, token_budget: 0 },
       { ...summary, over_budget: [{ path: "p/a.txt" }] },
-      { ...summary, extra: true },
     ]) {
       window.showGeneratedContent("text", 3, 1, invalid as unknown as Summary);
     }
-    expect(warn).toHaveBeenCalledTimes(9);
+    expect(warn).toHaveBeenCalledTimes(8);
+    // What the host comes to say beyond that is no reason not to show the
+    // document.
+    window.showGeneratedContent("text", 3, 1, {
+      ...summary,
+      extra: true,
+    } as unknown as Summary);
+    expect(warn).toHaveBeenCalledTimes(8);
   });
 
   it("showError/showStatus: non-string are ignored with a warning", () => {

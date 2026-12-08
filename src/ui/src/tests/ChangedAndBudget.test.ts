@@ -15,7 +15,9 @@ import Sidebar from "$lib/components/Sidebar.svelte";
 import StatusBar from "$lib/components/StatusBar.svelte";
 import TreeItem from "$lib/components/TreeItem.svelte";
 import BudgetNotice from "$lib/components/BudgetNotice.svelte";
+import { get } from "svelte/store";
 import { appState } from "$lib/stores/app";
+import { canGenerate } from "$lib/stores/uiStores";
 import {
   TreeRowSchema,
   UiStateSchema,
@@ -88,6 +90,7 @@ const SUMMARY = {
   untracked: 0,
   deleted: 3,
   deleted_files: ["docs/old.md", "src/gone.rs"],
+  left_out: 0,
 };
 
 beforeEach(() => {
@@ -118,13 +121,11 @@ describe("Sidebar: only changed files", () => {
     expect(input("changed-only").disabled).toBe(true);
   });
 
-  it("sends the settings as they are to be, one intent per edit", async () => {
+  it("sends the one setting that has changed, one intent per edit", async () => {
     render(Sidebar);
 
     await fireEvent.click(input("changed-only"));
-    expect(posted()).toEqual([
-      ["setChangedFiles", { enabled: true, since: "", includeDiff: false }],
-    ]);
+    expect(posted()).toEqual([["setChangedFiles", { enabled: true }]]);
 
     // Nothing is shown as on before the host says so.
     await hostAnswers({ changed_files: { enabled: true, is_pending: true } });
@@ -141,11 +142,34 @@ describe("Sidebar: only changed files", () => {
     await fireEvent.click(input("changed-only"));
 
     expect(posted().slice(1)).toEqual([
-      ["setChangedFiles", { enabled: true, since: "", includeDiff: true }],
-      ["setChangedFiles", { enabled: true, since: "main", includeDiff: true }],
-      ["setChangedFiles", { enabled: false, since: "main", includeDiff: true }],
+      ["setChangedFiles", { includeDiff: true }],
+      ["setChangedFiles", { since: "main" }],
+      ["setChangedFiles", { enabled: false }],
     ]);
     expectValidCommands();
+  });
+
+  it("does not send a revision of an outdated snapshot along with a click", async () => {
+    render(Sidebar);
+    await hostAnswers({ changed_files: { enabled: true, since: "v1" } });
+
+    // The revision is typed and committed, and before the host has answered
+    // (its snapshot still says `v1`) a checkbox is clicked.
+    const since = input("changed-since");
+    await fireEvent.input(since, { target: { value: "main" } });
+    await fireEvent.change(since);
+    await fireEvent.click(input("changed-diff"));
+    await fireEvent.click(input("changed-only"));
+
+    expect(posted()).toEqual([
+      ["setChangedFiles", { since: "main" }],
+      ["setChangedFiles", { includeDiff: true }],
+      ["setChangedFiles", { enabled: false }],
+    ]);
+    // None of them says anything about what it did not change.
+    for (const [, payload] of posted().slice(1)) {
+      expect(payload).not.toHaveProperty("since");
+    }
   });
 
   it("asks for a revision when its field is left, not per keystroke", async () => {
@@ -159,9 +183,7 @@ describe("Sidebar: only changed files", () => {
     expect(posted()).toEqual([]);
 
     await fireEvent.change(since);
-    expect(posted()).toEqual([
-      ["setChangedFiles", { enabled: true, since: "main", includeDiff: false }],
-    ]);
+    expect(posted()).toEqual([["setChangedFiles", { since: "main" }]]);
   });
 
   it("shows that git is being asked", async () => {
@@ -171,6 +193,8 @@ describe("Sidebar: only changed files", () => {
     const controls = document.querySelector(".changed-files")!;
     expect(controls.getAttribute("aria-busy")).toBe("true");
     expect(controls.querySelector(".cfc-spinner")).not.toBeNull();
+    // Beside the label of the switch, not part of its name.
+    expect(controls.querySelector("label .cfc-spinner")).toBeNull();
 
     await hostAnswers({ changed_files: { enabled: true, summary: SUMMARY } });
     expect(controls.getAttribute("aria-busy")).toBe("false");
@@ -193,6 +217,42 @@ describe("Sidebar: only changed files", () => {
     expect(document.getElementById("changed-error")).toBeNull();
   });
 
+  it("has the place of the answer before there is one", async () => {
+    render(Sidebar);
+    // A live region that appears with its text is not read out: it is there
+    // from the start, empty.
+    const status = () => document.getElementById("changed-summary")!;
+    expect(status().getAttribute("role")).toBe("status");
+    expect(status().textContent!.trim()).toBe("");
+
+    await hostAnswers({ changed_files: { enabled: true, is_pending: true } });
+    expect(status().textContent!.trim()).toBe("");
+    await hostAnswers({ changed_files: { enabled: true, summary: SUMMARY } });
+    expect(status().textContent).toContain("7 changed:");
+  });
+
+  it("counts the changed files that are too large for a row apart", async () => {
+    render(Sidebar);
+    await hostAnswers({
+      changed_files: { enabled: true, summary: { ...SUMMARY, left_out: 2 } },
+    });
+
+    expect(
+      document
+        .getElementById("changed-summary")!
+        .textContent!.replace(/\s+/g, " ")
+        .trim(),
+    ).toBe(
+      "7 changed: 2 modified, 1 added, 1 renamed, 3 deleted (2 more too large to embed)",
+    );
+  });
+
+  it("says where git is run, on the switch", () => {
+    render(Sidebar);
+    const label = input("changed-only").closest("label")!;
+    expect(label.getAttribute("title")).toContain("in the opened directory");
+  });
+
   it("says that nothing has changed", async () => {
     render(Sidebar);
     await hostAnswers({
@@ -213,7 +273,11 @@ describe("Sidebar: only changed files", () => {
     const reason =
       "Not a revision the changes can be told from: `nope` (it names no commit)";
     await hostAnswers({
-      changed_files: { enabled: true, since: "nope", error: reason },
+      changed_files: {
+        enabled: true,
+        since: "nope",
+        error: { kind: "invalid_revision", message: reason },
+      },
     });
 
     const error = document.getElementById("changed-error")!;
@@ -224,7 +288,23 @@ describe("Sidebar: only changed files", () => {
     expect(since.value).toBe("nope");
     expect(since.getAttribute("aria-invalid")).toBe("true");
     expect(since.getAttribute("aria-describedby")).toBe("changed-error");
-    expect(document.getElementById("changed-summary")).toBeNull();
+    expect(
+      document.getElementById("changed-summary")!.textContent!.trim(),
+    ).toBe("");
+
+    // Without a repository, or without git, the revision is not what is wrong.
+    await hostAnswers({
+      changed_files: {
+        enabled: true,
+        since: "nope",
+        error: { kind: "git", message: "fatal: not a git repository" },
+      },
+    });
+    expect(document.getElementById("changed-error")!.textContent).toContain(
+      "not a git repository",
+    );
+    expect(input("changed-since").getAttribute("aria-invalid")).toBeNull();
+    expect(input("changed-since").getAttribute("aria-describedby")).toBeNull();
 
     // The next question takes the reason away.
     await hostAnswers({
@@ -232,6 +312,56 @@ describe("Sidebar: only changed files", () => {
     });
     expect(document.getElementById("changed-error")).toBeNull();
     expect(input("changed-since").getAttribute("aria-invalid")).toBeNull();
+  });
+});
+
+describe("Generate: what a document of the changed files needs", () => {
+  const can = () => get(canGenerate);
+
+  it("needs a selection, as ever", async () => {
+    await hostAnswers({ selected_files_count: 0 });
+    expect(can()).toBe(false);
+    await hostAnswers({ selected_files_count: 2 });
+    expect(can()).toBe(true);
+  });
+
+  it("waits for git: a question that is open has no answer to make a document of", async () => {
+    await hostAnswers({
+      selected_files_count: 2,
+      changed_files: { enabled: true, is_pending: true, summary: SUMMARY },
+    });
+    expect(can()).toBe(false);
+
+    await hostAnswers({
+      selected_files_count: 2,
+      changed_files: { enabled: true, summary: SUMMARY },
+    });
+    expect(can()).toBe(true);
+  });
+
+  it("is offered for files that are gone, which no row can select", async () => {
+    const onlyDeleted = {
+      ...SUMMARY,
+      added: 0,
+      modified: 0,
+      renamed: 0,
+      deleted: 1,
+      deleted_files: ["src/gone.rs"],
+    };
+    await hostAnswers({
+      selected_files_count: 0,
+      changed_files: { enabled: true, summary: onlyDeleted },
+    });
+    expect(can()).toBe(true);
+
+    // Not without the switch, and not for nothing at all.
+    await hostAnswers({
+      selected_files_count: 0,
+      changed_files: { enabled: true, summary: { ...onlyDeleted, deleted: 0 } },
+    });
+    expect(can()).toBe(false);
+    await hostAnswers({ selected_files_count: 0 });
+    expect(can()).toBe(false);
   });
 });
 
@@ -369,6 +499,20 @@ describe("BudgetNotice: what a budget has left out", () => {
       "repo/gone.rs",
       "and 1 more",
     ]);
+  });
+
+  it("says that the tree of such a document is that of its files", async () => {
+    await hostAnswers({ config: { include_tree_by_default: true } });
+    render(BudgetNotice, { summary });
+    expect(document.getElementById("budget-tree-note")!.textContent).toBe(
+      "The tree shows the files of the document, not the whole project.",
+    );
+  });
+
+  it("says nothing about a tree the document does not have", async () => {
+    await hostAnswers({ config: { include_tree_by_default: false } });
+    render(BudgetNotice, { summary });
+    expect(document.getElementById("budget-tree-note")).toBeNull();
   });
 
   it("says that everything fit", () => {

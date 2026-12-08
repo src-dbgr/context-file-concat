@@ -109,6 +109,7 @@ function withChanges(since: string): AppState {
       untracked: 0,
       deleted: 1,
       deleted_files: ["src/util.ts"],
+      left_out: 0,
     },
   };
   return state;
@@ -160,9 +161,7 @@ test("only changed files: the switch, the answer of git, a revision, a failure",
   const only = page.locator("#changed-only");
   await expect(only).not.toBeChecked();
   await only.click();
-  expect(await postedOf(page, "setChangedFiles")).toEqual([
-    { enabled: true, since: "", includeDiff: false },
-  ]);
+  expect(await postedOf(page, "setChangedFiles")).toEqual([{ enabled: true }]);
 
   // The host answers at once: git is being asked, the list is as it was.
   const asking = withRepo();
@@ -217,9 +216,7 @@ test("only changed files: the switch, the answer of git, a revision, a failure",
   await since.pressSequentially("mian");
   expect(await postedOf(page, "setChangedFiles")).toEqual([]);
   await since.press("Enter");
-  expect(await postedOf(page, "setChangedFiles")).toEqual([
-    { enabled: true, since: "mian", includeDiff: false },
-  ]);
+  expect(await postedOf(page, "setChangedFiles")).toEqual([{ since: "mian" }]);
 
   // It names no commit: the reason stands beside the field, and the list is
   // the whole one again, not an empty one.
@@ -229,8 +226,11 @@ test("only changed files: the switch, the answer of git, a revision, a failure",
     ...NO_CHANGED_FILES,
     enabled: true,
     since: "mian",
-    error:
-      "Not a revision the changes can be told from: `mian` (it names no commit of the repository, or one without a common history)",
+    error: {
+      kind: "invalid_revision",
+      message:
+        "Not a revision the changes can be told from: `mian` (it names no commit of the repository, or one without a common history)",
+    },
   };
   await renderAsHost(page, failed);
   const error = page.locator("#changed-error");
@@ -243,22 +243,55 @@ test("only changed files: the switch, the answer of git, a revision, a failure",
   await expect(page.locator(".change-badge")).toHaveCount(0);
   await expect(page.locator(".toast-list .toast")).toHaveCount(0);
 
-  // Corrected, and with the diff: each edit is one intent of all settings.
+  // Corrected, and at once, before the host has answered, the diff: each edit
+  // is one intent that names what has changed and nothing else, so the click
+  // does not send the revision of the last snapshot (`mian`) along.
   await since.fill("main");
-  await since.press("Enter");
-  await renderAsHost(page, withChanges("main"));
-  await expect(error).toHaveCount(0);
   await page.locator("#changed-diff").click();
   expect(await postedOf(page, "setChangedFiles")).toEqual([
-    { enabled: true, since: "main", includeDiff: false },
-    { enabled: true, since: "main", includeDiff: true },
+    { since: "main" },
+    { includeDiff: true },
   ]);
+
+  // No document while git is asked: the host has no answer to make it of.
+  const askingAgain = withChanges("main");
+  askingAgain.changed_files = {
+    ...askingAgain.changed_files!,
+    include_diff: true,
+    is_pending: true,
+  };
+  await renderAsHost(page, askingAgain);
+  await expect(page.locator("#generate-btn")).toBeDisabled();
+  const answered = withChanges("main");
+  answered.changed_files!.include_diff = true;
+  await renderAsHost(page, answered);
+  await expect(error).toHaveCount(0);
+  await expect(page.locator("#generate-btn")).toBeEnabled();
+
+  // Nothing but a file that is gone: there is no row to select, and a document
+  // of it can be asked for all the same.
+  const onlyDeleted = withChanges("main");
+  onlyDeleted.tree = [];
+  onlyDeleted.tree_files_count = 0;
+  onlyDeleted.tree_dirs_count = 0;
+  onlyDeleted.selected_files_count = 0;
+  onlyDeleted.changed_files!.summary = {
+    added: 0,
+    modified: 0,
+    renamed: 0,
+    untracked: 0,
+    deleted: 1,
+    deleted_files: ["src/util.ts"],
+    left_out: 0,
+  };
+  await renderAsHost(page, onlyDeleted);
+  await expect(rows(page)).toHaveCount(0);
+  await expect(page.locator("#generate-btn")).toBeEnabled();
+  await renderAsHost(page, answered);
 
   // Off again.
   await only.click();
-  expect(await postedOf(page, "setChangedFiles")).toEqual([
-    { enabled: false, since: "main", includeDiff: false },
-  ]);
+  expect(await postedOf(page, "setChangedFiles")).toEqual([{ enabled: false }]);
   await renderAsHost(page, withRepo());
   await expect(only).not.toBeChecked();
   await expect(page.locator("#changed-since")).toHaveCount(0);
@@ -321,7 +354,7 @@ test("a token budget: the field, and what a document says was left out", async (
     });
   });
   state.status_message =
-    "Status: Token budget 100000: 2 of 4 selected files left out.";
+    "Status: Token budget 100k: 2 of 4 selected files left out.";
   await renderAsHost(page, state);
 
   await expect(page.locator("#preview-title")).toContainText(
@@ -338,7 +371,10 @@ test("a token budget: the field, and what a document says was left out", async (
     "repo/README.md",
   ]);
   await expect(page.locator("#status-bar .status-text")).toHaveText(
-    "Status: Token budget 100000: 2 of 4 selected files left out.",
+    "Status: Token budget 100k: 2 of 4 selected files left out.",
+  );
+  await expect(page.locator("#budget-tree-note")).toHaveText(
+    "The tree shows the files of the document, not the whole project.",
   );
   // The document is still shown below the open notice.
   await expect(

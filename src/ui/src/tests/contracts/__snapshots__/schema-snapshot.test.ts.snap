@@ -819,11 +819,6 @@ exports[`[IPC Contracts] JSON schema snapshots > AnyCommandMessage schema snapsh
               "type": "string",
             },
           },
-          "required": [
-            "enabled",
-            "since",
-            "includeDiff",
-          ],
           "type": "object",
         },
       },
@@ -914,9 +909,31 @@ exports[`[IPC Contracts] JSON schema snapshots > UiState schema snapshot 1`] = `
           "type": "boolean",
         },
         "error": {
-          "type": [
-            "string",
-            "null",
+          "anyOf": [
+            {
+              "additionalProperties": {},
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "invalid_revision",
+                    "git",
+                    "other",
+                  ],
+                  "type": "string",
+                },
+                "message": {
+                  "type": "string",
+                },
+              },
+              "required": [
+                "kind",
+                "message",
+              ],
+              "type": "object",
+            },
+            {
+              "type": "null",
+            },
           ],
         },
         "include_diff": {
@@ -949,6 +966,11 @@ exports[`[IPC Contracts] JSON schema snapshots > UiState schema snapshot 1`] = `
                   },
                   "type": "array",
                 },
+                "left_out": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer",
+                },
                 "modified": {
                   "maximum": 9007199254740991,
                   "minimum": 0,
@@ -972,6 +994,7 @@ exports[`[IPC Contracts] JSON schema snapshots > UiState schema snapshot 1`] = `
                 "untracked",
                 "deleted",
                 "deleted_files",
+                "left_out",
               ],
               "type": "object",
             },

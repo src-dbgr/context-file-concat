@@ -7,7 +7,7 @@
 //! These handlers are responsible for interacting with the `AppState` and the `core`
 //! logic, and for sending `UserEvent`s back to the UI.
 
-use super::changed_files::{self, ChangedFilesSettings, GitChangeLister};
+use super::changed_files::{self, GitChangeLister, Revision, SettingsChange};
 use super::events::{IgnorePathRefusal, OutputSizeNotice, SaveResult, UserEvent};
 use super::filtering;
 use super::helpers::with_state_and_notify;
@@ -308,7 +308,19 @@ fn apply_config_change<P: EventProxy>(
         if !patterns_added.is_empty() || needs_refilter {
             refilter(&mut state_guard, case_sensitivity_changed);
         }
-        send_snapshot(proxy, &state_guard);
+        if patterns_changed && state_guard.changed_files_settings().enabled {
+            // What the patterns hide is no changed file of the tree either: git is
+            // asked again (three processes, whatever the size of the project). The
+            // question announces itself with the state update of this command.
+            changed_files::start_changed_files_query(
+                &mut state_guard,
+                proxy.clone(),
+                state.clone(),
+                GitChangeLister,
+            );
+        } else {
+            send_snapshot(proxy, &state_guard);
+        }
     }
 
     if case_sensitivity_changed && !is_blank(&state_guard.content_search_query) {
@@ -851,17 +863,23 @@ pub fn deselect_all<P: EventProxy>(proxy: P, state: SharedState) {
     });
 }
 
-/// Payload of [`set_changed_files`]: "only changed files" as the user has set it.
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+/// Payload of [`set_changed_files`]: an edit of "only changed files". What it
+/// names is set; a field that is left out stays as the host has it. The UI sends
+/// the one thing the user has changed.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ChangedFilesPayload {
     /// Whether the tree and the document are those of the changed files.
-    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
     /// The revision the changes are told from (a branch, a tag, a commit); blank
-    /// for the last commit.
-    pub since: String,
+    /// for the last commit. At most 256 characters, none of them a control
+    /// character ([`Revision`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<Revision>,
     /// Whether a generated document shows the diff of the changed files.
-    pub include_diff: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_diff: Option<bool>,
 }
 
 /// Sets "only changed files": the tree is narrowed down to the files git tells as
@@ -891,12 +909,12 @@ pub(crate) fn set_changed_files<P: EventProxy>(
     proxy: P,
     state: SharedState,
 ) {
-    let settings = ChangedFilesSettings {
+    let change = SettingsChange {
         enabled,
-        since: since.trim().to_string(),
+        since: since.as_ref().map(Revision::trimmed),
         include_diff,
     };
-    changed_files::apply_settings(settings, proxy, state, GitChangeLister);
+    changed_files::apply_settings(change, proxy, state, GitChangeLister);
 }
 
 /// Whether `filename` is a timestamped name an earlier generation assigned
@@ -929,6 +947,16 @@ fn is_timestamped_output_filename(filename: &str) -> bool {
 /// [`tasks::MAX_OUTPUT_SIZE`] as for every generation.
 pub fn generate_preview<P: EventProxy>(proxy: P, state: SharedState) {
     let mut state_guard = state.lock();
+
+    // While git is being asked, the selection and the files that are gone are
+    // those of the answer before, and the settings those of the question: a
+    // document made now would mix the two. The UI offers no generation meanwhile;
+    // a command that arrives all the same is answered with the unchanged state.
+    if state_guard.changed_files_settings().enabled && state_guard.is_asking_for_changed_files() {
+        tracing::warn!("Refusing to generate while git is asked for the changed files.");
+        send_snapshot(&proxy, &state_guard);
+        return;
+    }
 
     let generation = match tasks::FacadeRun::of(&state_guard) {
         Some(run) => Generation::ThroughTheFacade(run),
