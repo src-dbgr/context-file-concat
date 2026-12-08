@@ -126,6 +126,31 @@ pub(crate) fn has_repository(directory: &Path) -> bool {
     directory.join(GIT).symlink_metadata().is_ok()
 }
 
+/// The root of the Git repository `directory` lies in, as the file system
+/// resolves it: `directory` itself if it has a `.git` entry
+/// (a directory, or the file of a worktree or a submodule), or the nearest
+/// directory above it that has one. `None` in no repository, and for a
+/// directory that cannot be resolved.
+///
+/// This is where git begins to apply the ignore files of a repository, and so
+/// the directory a run that keeps to its project
+/// ([`Concat::keep_to_project`](crate::Concat::keep_to_project)) is told to read
+/// them in ([`Concat::parent_ignore_files_within`](crate::Concat::parent_ignore_files_within))
+/// by a caller whose project was chosen by whoever runs it. To find it, the
+/// directories above `directory` are asked whether they have such an entry, and
+/// nothing else is looked at. A caller that must not look above the directories
+/// it was given (a server, whose projects are named by a program) does not ask
+/// this: it passes those directories.
+///
+/// What the environment says about a repository (`GIT_DIR`) is not asked.
+pub fn repository_root(directory: &Path) -> Option<PathBuf> {
+    let resolved = directory.canonicalize().ok()?;
+    resolved
+        .ancestors()
+        .find(|directory| has_repository(directory))
+        .map(Path::to_path_buf)
+}
+
 /// The entry of `directory` that makes it the root of a Git repository, if it has
 /// one: the directory of the repository, or the file that names it.
 #[cfg_attr(not(feature = "git"), allow(dead_code))]
@@ -223,6 +248,40 @@ fn without_line_end(line: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The repository of a directory is the nearest one, itself included, and
+    /// there is none where no directory above has a `.git` entry within reach.
+    #[test]
+    fn the_repository_of_a_directory_is_the_nearest_with_a_git_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let repo = base.join("repo");
+        let nested = repo.join("tools/nested");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("backend/src")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        // The file a worktree or a submodule has in the place of the directory.
+        std::fs::write(nested.join(".git"), "gitdir: elsewhere\n").unwrap();
+
+        assert_eq!(repository_root(&repo), Some(repo.clone()));
+        assert_eq!(
+            repository_root(&repo.join("backend/src")),
+            Some(repo.clone())
+        );
+        assert_eq!(repository_root(&repo.join("tools")), Some(repo.clone()));
+        assert_eq!(repository_root(&nested), Some(nested.clone()));
+        // Out and back in is the directory it resolves to.
+        assert_eq!(
+            repository_root(&repo.join("backend/../tools/nested")),
+            Some(nested)
+        );
+        assert_eq!(repository_root(&repo.join("missing")), None);
+        // Above the repository there is none, unless the machine keeps its
+        // temporary directory in one.
+        if !base.ancestors().any(has_repository) {
+            assert_eq!(repository_root(&base), None);
+        }
+    }
 
     /// A directory lies in such metadata by its names, in any case, whether it is
     /// there or not, and by where it leads.
