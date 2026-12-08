@@ -1,0 +1,38 @@
+name: Feature request
+description: Something CFC should do, or do differently.
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      multiple: true
+      options:
+        - Desktop application
+        - cfc (command line)
+        - cfc-mcp (MCP server)
+        - Core (all of them)
+        - Documentation
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: The task or the problem behind the request, and what stands in its way today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What should CFC do?
+      description: As concrete as you can make it, for example an option and what it prints, or a control and what it changes.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: What you do instead at the moment, or other ways to solve it.
+    validations:
+      required: false

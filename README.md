@@ -8,15 +8,16 @@
 
 [![Release](https://img.shields.io/github/v/release/src-dbgr/context-file-concat?label=release)](https://github.com/src-dbgr/context-file-concat/releases/latest)
 [![JetBrains Marketplace](https://img.shields.io/jetbrains/plugin/v/37120-cfc-llm-context?label=JetBrains%20Marketplace)](https://plugins.jetbrains.com/plugin/37120-cfc-llm-context)
+[![VS Code Marketplace](https://vsmarketplacebadges.dev/version/src-dbgr.cfc-llm-context.svg)](https://marketplace.visualstudio.com/items?itemName=src-dbgr.cfc-llm-context)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 
 </div>
 
 CFC turns the files of a project into **one document for a language model**: a header, the directory tree and the files you select, as plain text, Markdown or XML, with its token count. It reads a project the way git sees it, never puts `.git` into a document, leaves binary files out, and is fast on large repositories.
 
-## Four ways to use it
+## Five ways to use it
 
-All four are the same core, so the same selection gives the same document everywhere.
+All five are the same core, so the same selection gives the same document everywhere.
 
 | | For | Get it |
 | --- | --- | --- |
@@ -24,6 +25,7 @@ All four are the same core, so the same selection gives the same document everyw
 | **`cfc`, command line** | Shells, scripts and CI; tools that read JSON | [Command line](#command-line) |
 | **`cfc-mcp`, MCP server** | AI agents (Claude Code, Claude Desktop, Cursor, …) that put files into their context | [MCP server](#mcp-server-for-ai-agents) |
 | **CFC LLM Context, JetBrains plugin** | Copying a selection from the Project view of IntelliJ IDEA, PyCharm and every other JetBrains IDE | [JetBrains Marketplace](https://plugins.jetbrains.com/plugin/37120-cfc-llm-context) |
+| **CFC LLM Context, VS Code extension** | Copying a selection, or the files git reports as changed, from the Explorer of VS Code | [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=src-dbgr.cfc-llm-context) |
 
 ## What the core does, everywhere
 
@@ -32,8 +34,8 @@ All four are the same core, so the same selection gives the same document everyw
 - **Nothing that does not belong in a prompt**: `.git` and other version control metadata are never part of a document; binary and oversized files are left out and reported.
 - **Formats**: plain text, Markdown (fenced code blocks) or XML (CDATA), with or without the directory tree, and the token count in `cl100k_base`.
 - **Selections**: whole folders, single files, or a list of files and folders; filters by extension, name, content and glob patterns.
-- **What has changed** (the app, `cfc`, the MCP server): only the files git reports as changed, in the working tree or since a tag, a branch or a commit, with what became of each and, on request, their diff. For a review, or to have the work at hand explained.
-- **A budget of tokens** (the app, `cfc`, the MCP server): `--token-budget 100k` makes the document of the files that fit into 100,000 tokens, in a documented order (named files first, then the README and the manifests of the project; lock files and generated files last; in between, near the root and small first), and reports what it left out.
+- **What has changed** (the app, `cfc`, the MCP server, the VS Code extension): only the files git reports as changed, in the working tree or since a tag, a branch or a commit, with what became of each and, on request, their diff. For a review, or to have the work at hand explained.
+- **A budget of tokens** (the app, `cfc`, the MCP server, the VS Code extension): `--token-budget 100k` makes the document of the files that fit into 100,000 tokens, in a documented order (named files first, then the README and the manifests of the project; lock files and generated files last; in between, near the root and small first), and reports what it left out.
 
 ### Speed
 
@@ -257,6 +259,10 @@ claude mcp add cfc -- cfc-mcp --root ~/src/app        # ... or for a directory t
 
 [**CFC LLM Context**](https://plugins.jetbrains.com/plugin/37120-cfc-llm-context) brings `cfc` into IntelliJ IDEA, PyCharm, WebStorm and every other JetBrains IDE: select files and folders in the Project view and choose **Copy as LLM Context** (⌥⇧⌘Z on macOS, Ctrl+Alt+Shift+Z elsewhere) or **Save LLM Context As…**; the **LLM Context** tool window filters, previews and counts tokens first. The plugin ships `cfc` for macOS, Windows and Linux, so nothing else has to be installed. Install it from **Settings | Plugins | Marketplace** (search for "CFC LLM Context"); the source is at [src-dbgr/cfc-intellij](https://github.com/src-dbgr/cfc-intellij).
 
+## VS Code
+
+[**CFC LLM Context**](https://marketplace.visualstudio.com/items?itemName=src-dbgr.cfc-llm-context) brings `cfc` into VS Code: select files and folders in the Explorer and choose **Copy as LLM Context** or **Save LLM Context As…** from the context menu; **Copy Changed Files as LLM Context** and **Copy Changes Since… as LLM Context** copy the files git reports as changed, in the working tree or since a branch, a tag or a commit. The same commands are in the Command Palette (category **CFC**). In a workspace that is not trusted (Restricted Mode) every run keeps to its project (`cfc --keep-to-project`) and the two commands on changed files are disabled. The extension ships `cfc` for macOS (arm64, x64), Windows (x64, and arm64 through the x64 binary) and Linux on x64 (Alpine included), so nothing else has to be installed there (the commands on changed files need git); on any other platform (Linux on arm64, for one) it runs a `cfc` you install yourself. Install it from the **Extensions** view (search for "CFC LLM Context"); the source is at [src-dbgr/cfc-vscode](https://github.com/src-dbgr/cfc-vscode).
+
 ## Architecture & Design
 
 CFC is built on a modern hybrid architecture, combining a high-performance **Rust** backend with a reactive **Svelte** and **TypeScript** frontend running in a WebView. This approach delivers a native feel with the flexibility of web technologies.
@@ -270,7 +276,7 @@ The design emphasizes key principles like **Separation of Concerns**, **Unidirec
 
 The UI never asks the host a question and waits for the answer: it sends a command, and the host replies with a complete snapshot of its state, which the UI renders. Commands update the app state directly or start a background task that calls the core and writes its results back. Solid arrows are commands, calls and data, the dashed arrow is the snapshot on its way to the UI.
 
-Everything that decides which files are taken and what a document looks like lives in one Rust library, [`cfc-core`](./crates/cfc-core/README.md): the app, `cfc`, `cfc-mcp` and, through `cfc`, the JetBrains plugin are thin front ends over it. The library is part of this workspace and is not published on crates.io yet.
+Everything that decides which files are taken and what a document looks like lives in one Rust library, [`cfc-core`](./crates/cfc-core/README.md): the app, `cfc`, `cfc-mcp` and, through `cfc`, the JetBrains plugin and the VS Code extension are thin front ends over it. The library is part of this workspace and is not published on crates.io yet.
 
 For a deep dive into the system's structure, data flows, IPC contracts, and development patterns, please see our comprehensive **[Developer Documentation](./docs/README.md)**.
 
@@ -322,3 +328,9 @@ To build and run the application locally, you need [Node.js/npm](https://nodejs.
 The command line tool and the MCP server need none of the frontend steps: `cargo build --release -p cfc-cli` builds `target/release/cfc`, `cargo run -p cfc-cli -- --help` runs it; `cargo build --release -p cfc-mcp` builds `target/release/cfc-mcp`. (`cargo run` without `-p` starts the application.)
 
     The UI tests live in `src/ui` (`npm test`, `npm run test:contracts`, `npm run test:e2e`). The end-to-end tests run in Chromium and WebKit; install both once with `npx playwright install chromium webkit`, or run a single engine with `npm run test:e2e -- --project=chromium`. The suite starts its own preview server on port 4173; set `E2E_PORT` to use another port, e.g. when two checkouts run the suite at the same time.
+
+---
+
+## Contributing
+
+Bug reports, ideas and pull requests are welcome. **[CONTRIBUTING.md](./CONTRIBUTING.md)** says how to build, which checks CI runs and what a pull request should bring along. A vulnerability is reported privately, not in an issue: see **[SECURITY.md](./SECURITY.md)**. Issues of the JetBrains plugin and of the VS Code extension belong to [src-dbgr/cfc-intellij](https://github.com/src-dbgr/cfc-intellij/issues) and [src-dbgr/cfc-vscode](https://github.com/src-dbgr/cfc-vscode/issues).

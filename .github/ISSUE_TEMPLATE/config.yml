@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a vulnerability
+    url: https://github.com/src-dbgr/context-file-concat/security/advisories/new
+    about: Privately, please, not in a public issue. See SECURITY.md.
+  - name: CFC LLM Context for JetBrains IDEs
+    url: https://github.com/src-dbgr/cfc-intellij/issues
+    about: Issues of the JetBrains plugin belong to its own repository.
+  - name: CFC LLM Context for VS Code
+    url: https://github.com/src-dbgr/cfc-vscode/issues
+    about: Issues of the VS Code extension belong to its own repository.
