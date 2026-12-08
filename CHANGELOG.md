@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-08
+
+### Highlights
+
+- **`cfc --keep-to-project`: a run for a project that is not trusted.** A plugin or an extension runs `cfc` on whatever project is open, also on a repository that was cloned a minute ago, and such a project could have `cfc` read what lies outside it: a link to `~/.aws/credentials`, a FIFO, a named file of `.git`. With the option a run reads nothing but regular files inside `ROOT`, by the rule the MCP server applies to every call; what it leaves out is reported (`link_out_of_project`, `special_file`, `vcs_metadata`), `-o` is not written through a link of the project that leads out of it, and `--changed` asks git without the configuration of the user and without the filters of the repository. Without the option nothing changes. See [docs/cli.md](./docs/cli.md) ("Keeping to the project", "For editor integrations: untrusted projects").
+- **The desktop application offers "Only changed files" and a token budget**, the two things `cfc` and the MCP server have had since 0.8.0: a switch that narrows the tree down to the files git tells as changed (in the working tree, or since a branch, a tag or a commit, with the diff on request), and a budget (`100k`, `1.5M`) that makes the document of as many of the selected files as fit and says what was left out. The tree of such a document is that of the files it embeds; any other generation is what it was, byte for byte.
+- **Fixed in the application**: a cancel that finds the list of a scan complete no longer says "Scan cancelled." beside a complete list.
+- Built for editor integrations: `cfc version --json` announces `keep_to_project`, and what is new in the JSON is added within `schema_version` 1. The desktop application and the JetBrains plugin do not pass the option yet.
+
 ### Added
 
 - **`cfc --keep-to-project`: a run for a project that is not trusted.** An editor integration runs `cfc` on whatever project is open, also on a repository that was cloned a minute ago, and `cfc` read whatever such a project led to: a link to a file wherever it leads (`notes.txt -> ~/.aws/credentials` was embedded with a folder that was copied), a FIFO until somebody wrote to it, a named file of `.git`. With the option a run reads nothing but regular files inside `ROOT`, by the rule of the core the MCP server applies to every call (`Concat::keep_to_project`; the option is `RunOptions::keep_to_project` of `cfc-interface`, which both front ends hand to the facade, and the tests hold `cfc` against the run the server is held against). `cfc plan` takes it as `cfc concat` does. What it changes:
@@ -20,6 +29,14 @@
   - Both are rules of the core, and the application adds none: it asks the facade which files have changed and generates such documents through it (`Concat::changed`, `Concat::token_budget`, with the selected files as named files); any other generation is what it was, byte for byte. **The tree of a document of the changed files or within a budget is that of the files it embeds, not that of the project**, as in the other front ends: this is the one difference to a document of the same selection without the two options (a tree of everything would take the budget before the first file), and the application says so above such a document and at the field of the budget.
   - The application now builds the core with its feature `git`, so it can start git: for the directory the user has opened, and only while the switch is on or such a document is generated. Like `cfc`, it lets git read the configuration of the user and run the filters the repository configures (git-lfs among them); hooks, external diffs, text conversions and transports stay off, and nothing is written (docs/architecture.md, "The changed files").
   - IPC: the command `setChangedFiles` (an edit: it names what has changed, the host keeps the rest; a revision is at most 256 characters without control characters), the option `token_budget` of `setConfigOption`, `changed_files` and `config.token_budget` in the snapshot, `change` on a row (left out where there is nothing to say, so every other snapshot is as small as it was), and a fourth argument of `showGeneratedContent` (docs/ipc.md).
+
+### Changed
+
+- **A job of CI that hangs ends after 45 minutes**, not after the six hours a job is given by default (`timeout-minutes` of the jobs `rust`, `msrv` and `release-build` in `ci.yml`). The tests of the application wait for what they wait for as long as it takes on the machine, and a test that waits in vain still fails at once; the time of an update of a huge project is no longer asserted in CI, where a busy runner failed it, but has a budget of its own that is run on request (docs/ci-budgets.md).
+
+### Fixed
+
+- **A cancel that finds the list of a scan complete ends the scan as complete, not as cancelled** (the desktop application). A scan counts as running until the content search has been repeated on its complete list; a cancel in that time left the complete list beside the status "Scan cancelled.", which sent the user to scan again for nothing. Such a scan now ends as what it is ("Indexing complete. Found N visible items."), and the search is not cut short. docs/ipc.md describes the outcome of `cancelScan` in both phases.
 
 ## [0.8.0] - 2026-12-07
 
@@ -382,7 +399,8 @@
 - Professional release pipeline with automated builds
 - Platform-specific icons (ICO, ICNS, PNG)
 
-[Unreleased]: https://github.com/src-dbgr/context-file-concat/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/src-dbgr/context-file-concat/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/src-dbgr/context-file-concat/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/src-dbgr/context-file-concat/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/src-dbgr/context-file-concat/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/src-dbgr/context-file-concat/compare/v0.5.0...v0.6.0
