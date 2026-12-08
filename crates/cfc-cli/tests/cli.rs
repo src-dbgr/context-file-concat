@@ -2662,3 +2662,802 @@ fn a_document_with_a_budget_beyond_its_size_limit_ends_with_3_before_it_is_writt
     let plan = cfc(arguments).succeeded().json();
     assert!(plan["estimated_bytes"].as_u64().unwrap() > 200);
 }
+
+// --- a run that keeps to its project -------------------------------------------
+
+/// The run of the facade a run with `--keep-to-project --no-header` is compared
+/// with. It is the run the MCP server makes of a call without arguments, which
+/// the tests of the server hold it against (crates/cfc-mcp/tests/mcp.rs): what
+/// equals it is what the server answers for the same project.
+fn kept(root: &Path) -> Concat<'static> {
+    Concat::new(root).header(Header::None).keep_to_project(true)
+}
+
+/// The arguments of a run over `root` that keeps to it, without a header.
+fn kept_at(root: &Path, more: &[&str]) -> Vec<std::ffi::OsString> {
+    let mut arguments = vec![root.as_os_str().to_owned()];
+    arguments.extend(["--keep-to-project", "--no-header"].map(Into::into));
+    arguments.extend(more.iter().map(Into::into));
+    arguments
+}
+
+/// The files of a JSON result that were left out for `reason`.
+fn left_out_for(root: &Path, result: &Value, reason: &str) -> Vec<String> {
+    files_where(root, result, |file| {
+        file["skipped"]["reason"] == reason && file["in_document"] == false
+    })
+}
+
+/// What the JSON of the MCP server says about the files of a run: the same
+/// entries, made by the same code of the same report.
+fn files_as_the_server_reports_them(report: &cfc_core::Report) -> Value {
+    let output = cfc_interface::json::ConcatOutput::new(report, None);
+    serde_json::to_value(&output).unwrap()["files"].clone()
+}
+
+/// Where a project holds nothing a run that keeps to it would leave aside, the
+/// option changes nothing: the document and the result are those without it.
+#[test]
+fn a_project_that_holds_only_its_files_is_the_same_document_kept_to_or_not() {
+    let (_dir, root) = project();
+    for format in Format::ALL {
+        let options = ["--format", format.name()];
+        let free = cfc(at(&root, &options));
+        let mut with_the_option = options.to_vec();
+        with_the_option.push("--keep-to-project");
+        let kept = cfc(at(&root, &with_the_option));
+        assert_eq!(kept.succeeded().stdout, free.succeeded().stdout, "{format}");
+        assert_eq!(kept.stderr, free.stderr, "{format}");
+    }
+    let free = cfc(at(&root, &["--json"])).succeeded().json();
+    let kept = cfc(at(&root, &["--json", "--keep-to-project"]))
+        .succeeded()
+        .json();
+    assert_eq!(kept, free);
+    let mut arguments = vec!["plan".into()];
+    arguments.extend(at(&root, &["--json", "--keep-to-project"]));
+    let mut without = vec!["plan".into()];
+    without.extend(at(&root, &["--json"]));
+    assert_eq!(
+        cfc(arguments).succeeded().json(),
+        cfc(without).succeeded().json()
+    );
+}
+
+/// The project of these tests with what a project that is not trusted may hold:
+/// links to a file beside it and to one that is not there, and a link that stays
+/// inside.
+///
+/// ```text
+/// secret.txt                "not of this project\n"
+/// project/
+/// ├── inner.txt             -> notes.txt
+/// ├── leak.txt              -> ../secret.txt
+/// └── nowhere.txt           -> ../missing.txt
+/// ```
+#[cfg(unix)]
+fn project_with_links() -> (TempDir, PathBuf) {
+    use std::os::unix::fs::symlink;
+    let (dir, root) = project();
+    fs::write(dir.path().join("secret.txt"), "not of this project\n").unwrap();
+    symlink("notes.txt", root.join("inner.txt")).unwrap();
+    symlink("../secret.txt", root.join("leak.txt")).unwrap();
+    symlink("../missing.txt", root.join("nowhere.txt")).unwrap();
+    (dir, root)
+}
+
+/// `cfc` reads a link to a file wherever it leads, and still does. With
+/// `--keep-to-project` a link out of the project is not read: not for the
+/// document, not by `--grep`, not when it is named. The run is the one the MCP
+/// server makes.
+#[cfg(unix)]
+#[test]
+fn a_run_that_keeps_to_its_project_reads_no_link_out_of_it() {
+    let (_dir, root) = project_with_links();
+    const SECRET: &str = "not of this project";
+
+    // Without the option: the document it always was.
+    let free = cfc([root.as_os_str(), "--no-header".as_ref()]);
+    let expected = Concat::new(&root).header(Header::None).run().unwrap();
+    assert_eq!(free.succeeded().stdout(), expected.document);
+    assert!(expected.document.contains(SECRET));
+
+    // With it: the document and the report of the run that keeps to its project.
+    let expected = kept(&root).run().unwrap();
+    for format in Format::ALL {
+        let run = cfc(kept_at(&root, &["--format", format.name()]));
+        let document = kept(&root).format(*format).run().unwrap().document;
+        assert_eq!(run.succeeded().stdout(), document, "{format}");
+        assert!(!document.contains(SECRET) && !document.contains("leak.txt"));
+    }
+    let result = cfc(kept_at(&root, &["--json", "--include-document"]))
+        .succeeded()
+        .json();
+    assert_eq!(result["document"], expected.document.as_str());
+    assert_eq!(
+        result["files"],
+        files_as_the_server_reports_them(&expected.report)
+    );
+    // The same answer whether there is something at the end of the link or not;
+    // a link that stays inside is a file of the project.
+    assert_eq!(
+        left_out_for(&root, &result, "link_out_of_project"),
+        ["leak.txt", "nowhere.txt"]
+    );
+    assert!(embedded(&root, &result).contains(&"inner.txt".to_string()));
+    assert_eq!(result["counts"], json!({"embedded": 6, "skipped": 3}));
+
+    // A search is no way to read it bit by bit.
+    let found = |arguments: Vec<std::ffi::OsString>| {
+        let result = cfc(arguments).succeeded().json();
+        embedded(&root, &result)
+    };
+    assert_eq!(
+        found(at(&root, &["--grep", SECRET, "--json"])),
+        ["leak.txt"]
+    );
+    assert!(found(kept_at(&root, &["--grep", SECRET, "--json"])).is_empty());
+
+    // A plan names it, as the plan of the facade does.
+    let mut arguments = vec!["plan".into()];
+    arguments.extend(kept_at(&root, &[]));
+    let plan = cfc(arguments);
+    assert!(!plan.succeeded().stdout().contains("leak.txt"));
+    for link in ["leak.txt", "nowhere.txt"] {
+        let line = format!("cfc: left out (link_out_of_project): project/{link}\n");
+        assert!(plan.stderr.contains(&line), "{}", plan.stderr);
+    }
+
+    // Named, on the command line or in a list, it fails the run before a file is
+    // read: a caller that names it does not get a document without it.
+    for link in ["leak.txt", "nowhere.txt"] {
+        let run = cfc(kept_at(&root, &["--file", link, "--json"]));
+        let error = run.json_error(2, "outside_project");
+        assert_eq!(Path::new(error["path"].as_str().unwrap()), root.join(link));
+        let listed = format!("notes.txt\n{link}\n");
+        let run = cfc_with_input(
+            kept_at(&root, &["--files-from", "-", "--json"]),
+            listed.as_bytes(),
+        );
+        run.json_error(2, "outside_project");
+        let mut arguments = vec!["plan".into()];
+        arguments.extend(kept_at(&root, &["--file", link, "--json"]));
+        cfc(arguments).json_error(2, "outside_project");
+    }
+    // The link that stays inside is taken as named, in a list as on the command
+    // line.
+    let named = cfc_with_input(
+        kept_at(&root, &["--files-from", "-", "--file", "src", "--json"]),
+        b"inner.txt\n",
+    );
+    assert_eq!(
+        embedded(&root, &named.succeeded().json()),
+        ["inner.txt", "src/lib.rs", "src/main.rs"]
+    );
+    // Without the option a named link is read, as ever.
+    let named = cfc(at(&root, &["--file", "leak.txt", "--json"]));
+    assert_eq!(embedded(&root, &named.succeeded().json()), ["leak.txt"]);
+}
+
+/// A FIFO holds whoever opens it until somebody writes to it. A run that keeps
+/// to its project opens none: it is reported, and naming it fails the run.
+#[cfg(unix)]
+#[test]
+fn a_run_that_keeps_to_its_project_opens_nothing_that_is_no_file() {
+    use std::os::unix::ffi::OsStrExt;
+    let (_dir, root) = project();
+    let fifo = root.join("pipe");
+    let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o644) }, 0);
+    std::os::unix::fs::symlink("pipe", root.join("to-pipe")).unwrap();
+
+    // (A run without the option would wait for a writer: it is not run here.)
+    let expected = kept(&root).run().unwrap();
+    let run = cfc(kept_at(&root, &[]));
+    assert_eq!(run.succeeded().stdout(), expected.document);
+    let result = cfc(kept_at(&root, &["--json"])).succeeded().json();
+    assert_eq!(
+        result["files"],
+        files_as_the_server_reports_them(&expected.report)
+    );
+    assert_eq!(
+        left_out_for(&root, &result, "special_file"),
+        ["pipe", "to-pipe"]
+    );
+    assert_eq!(embedded(&root, &result).len(), 5);
+    // A search does not open it either.
+    let result = cfc(kept_at(&root, &["--json", "--grep", "fn main"]))
+        .succeeded()
+        .json();
+    assert_eq!(embedded(&root, &result), ["src/main.rs"]);
+
+    for named in ["pipe", "to-pipe"] {
+        let run = cfc(kept_at(&root, &["--file", named, "--json"]));
+        let error = run.json_error(2, "not_a_file");
+        assert_eq!(Path::new(error["path"].as_str().unwrap()), root.join(named));
+    }
+}
+
+/// What a version control system keeps for itself is not read by a run that
+/// keeps to its project, also where it is named: an editor that runs `cfc` on a
+/// selection hands on names it was given. The run does not fail for it.
+#[test]
+fn a_run_that_keeps_to_its_project_reads_no_vcs_metadata_that_is_named() {
+    let (_dir, root) = project();
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::write(root.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+    const CONTENT: &str = "bare = false";
+
+    for named in [".git/config", ".git", ".GIT/config"] {
+        let options = ["--json", "--include-document", "--file", named];
+        let result = cfc(kept_at(&root, &options)).succeeded().json();
+        assert!(!result["document"].as_str().unwrap().contains(CONTENT));
+        assert_eq!(result["counts"], json!({"embedded": 0, "skipped": 1}));
+        let file = &result["files"][0];
+        assert_eq!(file["skipped"], json!({"reason": "vcs_metadata"}));
+        assert_eq!(file["in_document"], false);
+        assert_eq!(file["size"], Value::Null, "nothing of it was looked at");
+        let expected = kept(&root).only_files([named]).run().unwrap();
+        assert_eq!(
+            result["files"],
+            files_as_the_server_reports_them(&expected.report)
+        );
+    }
+    // The rest of what was named is the document.
+    let options = ["--json", "--file", ".git/config", "--file", "notes.txt"];
+    let result = cfc(kept_at(&root, &options)).succeeded().json();
+    assert_eq!(embedded(&root, &result), ["notes.txt"]);
+    assert_eq!(
+        left_out_for(&root, &result, "vcs_metadata"),
+        [".git/config"]
+    );
+    // A plan says the same.
+    let mut arguments = vec!["plan".into()];
+    arguments.extend(kept_at(&root, &["--file", ".git/config"]));
+    let plan = cfc(arguments);
+    assert_eq!(plan.succeeded().stdout(), "");
+    assert!(
+        plan.stderr
+            .replace('\\', "/")
+            .contains("cfc: left out (vcs_metadata): project/.git/config\n"),
+        "{}",
+        plan.stderr
+    );
+
+    // A link that leads there is not followed, found by the scan (as for every
+    // run) or named (for this run only).
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(".git/config", root.join("alias.txt")).unwrap();
+        for options in [
+            &["--json", "--include-document"][..],
+            &["--json", "--include-document", "--file", "alias.txt"],
+        ] {
+            let result = cfc(kept_at(&root, options)).succeeded().json();
+            assert!(!result["document"].as_str().unwrap().contains(CONTENT));
+            assert_eq!(left_out_for(&root, &result, "vcs_metadata"), ["alias.txt"]);
+        }
+        // Nor searched: nothing holds what only the configuration holds.
+        let result = cfc(kept_at(&root, &["--json", "--grep", CONTENT]))
+            .succeeded()
+            .json();
+        assert!(embedded(&root, &result).is_empty());
+    }
+
+    // And such a directory is no project of such a run: there or not, the same
+    // answer.
+    for directory in [".git", ".git/info", ".GIT", ".hg"] {
+        let project = root.join(directory);
+        let run = cfc(kept_at(&project, &["--json"]));
+        let error = run.json_error(2, "vcs_metadata");
+        assert_eq!(Path::new(error["path"].as_str().unwrap()), project);
+        let mut arguments = vec!["plan".into()];
+        arguments.extend(kept_at(&project, &["--file", "config", "--json"]));
+        cfc(arguments).json_error(2, "vcs_metadata");
+    }
+    // Without the option the directory that is given is scanned, as ever.
+    let free = cfc(at(&root.join(".git"), &["--json"]));
+    assert_eq!(
+        embedded(&root.join(".git"), &free.succeeded().json()),
+        ["config"]
+    );
+}
+
+/// The files of the document a plan of `root` names, for a `cfc` at `home`, with
+/// `options`.
+fn planned_at_home_with(home: &Path, root: &Path, options: &[&str]) -> Vec<String> {
+    let output = at_home(home, env!("CARGO_BIN_EXE_cfc"))
+        .arg("plan")
+        .arg(root)
+        .arg("--json")
+        .args(options)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    files_where(root, &result, |file| file["in_document"] == true)
+}
+
+/// The ignore rules of a run that keeps to its project are those of the ignore
+/// files of its repository: inside the project, and above it up to the root of
+/// the repository, as without the option. What the user or the repository says
+/// beside them is not read, and what it would have hidden is listed: the global
+/// gitignore, `.git/info/exclude`. An ignore file that is a link out of the
+/// project is not read either.
+#[test]
+fn a_run_that_keeps_to_its_project_reads_no_ignore_rules_from_outside() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let repo = dir.path().join("repo");
+    let backend = repo.join("backend");
+    fs::create_dir_all(home.join(".config/git")).unwrap();
+    fs::create_dir_all(repo.join(".git/info")).unwrap();
+    fs::create_dir_all(backend.join("src")).unwrap();
+    fs::write(home.join(".config/git/ignore"), "*.global\n").unwrap();
+    fs::write(repo.join(".git/info/exclude"), "*.excluded\n").unwrap();
+    fs::write(repo.join(".gitignore"), "*.above\n").unwrap();
+    fs::write(backend.join(".gitignore"), "*.inside\n").unwrap();
+    for file in [
+        "a.global",
+        "a.excluded",
+        "a.above",
+        "a.inside",
+        "src/lib.rs",
+    ] {
+        fs::write(backend.join(file), "content\n").unwrap();
+    }
+    let planned = |root: &Path, options: &[&str]| planned_at_home_with(&home, root, options);
+
+    // As git sees it, for a run that reads where the rules are.
+    assert_eq!(planned(&backend, &[]), [".gitignore", "src/lib.rs"]);
+    assert_eq!(
+        planned(&repo, &[]),
+        [".gitignore", "backend/.gitignore", "backend/src/lib.rs"]
+    );
+    // Kept to the directory: its own ignore file and the one above it in the
+    // repository, and neither the exclude file nor the global gitignore.
+    let of_the_directory = [".gitignore", "a.excluded", "a.global", "src/lib.rs"];
+    assert_eq!(planned(&backend, &["--keep-to-project"]), of_the_directory);
+    // Kept to the repository: the same files of the directory.
+    assert_eq!(
+        planned(&repo, &["--keep-to-project"]),
+        [
+            ".gitignore",
+            "backend/.gitignore",
+            "backend/a.excluded",
+            "backend/a.global",
+            "backend/src/lib.rs"
+        ]
+    );
+    // What the user hides everywhere is said in so many words.
+    assert_eq!(
+        planned(
+            &backend,
+            &[
+                "--keep-to-project",
+                "--ignore",
+                "*.global",
+                "--ignore",
+                "*.excluded"
+            ]
+        ),
+        [".gitignore", "src/lib.rs"]
+    );
+    // It is the run of the facade that is told to read the ignore files above
+    // the project in its repository: what the server answers that serves the
+    // repository.
+    let mut repository = cfc_core::Boundary::new();
+    repository.add(&repo).unwrap();
+    let plan = kept(&backend)
+        .parent_ignore_files_within(repository)
+        .plan()
+        .unwrap();
+    let of_the_facade: Vec<String> = plan
+        .files()
+        .iter()
+        .map(|file| {
+            let below = file.strip_prefix(&backend).unwrap();
+            below.to_string_lossy().replace('\\', "/")
+        })
+        .collect();
+    assert_eq!(of_the_facade, of_the_directory);
+
+    // An ignore file that is a link out of the project hides nothing, and is
+    // itself a link out of the project.
+    #[cfg(unix)]
+    {
+        fs::write(dir.path().join("rules"), "lib.rs\n").unwrap();
+        std::os::unix::fs::symlink("../../../rules", backend.join("src/.gitignore")).unwrap();
+        assert_eq!(planned(&backend, &[]), [".gitignore", "src/.gitignore"]);
+        assert_eq!(planned(&backend, &["--keep-to-project"]), of_the_directory);
+    }
+}
+
+/// A run that keeps to a directory of a repository hides there what the ignore
+/// files of the repository hide, exactly as a run without the option: a plugin
+/// that runs `cfc` on a folder of a project that is not trusted must not embed
+/// the `.env` the repository ignores. Those files are read inside the repository
+/// only: one that is a link out of it has no say.
+#[test]
+fn a_run_that_keeps_to_a_directory_of_a_repository_applies_the_ignore_files_above_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let sub = repo.join("sub");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(sub.join("deep/target")).unwrap();
+    fs::write(repo.join(".gitignore"), ".env\ntarget/\n").unwrap();
+    fs::write(sub.join(".env"), "KEY=not for a document\n").unwrap();
+    fs::write(sub.join("main.rs"), "fn main() {}\n").unwrap();
+    fs::write(sub.join("deep/.env"), "KEY=nor this\n").unwrap();
+    fs::write(sub.join("deep/lib.rs"), "pub fn lib() {}\n").unwrap();
+    fs::write(sub.join("deep/target/out.log"), "built\n").unwrap();
+
+    for root in [&sub, &sub.join("deep")] {
+        let free = cfc(at(root, &["--json", "--include-document"]))
+            .succeeded()
+            .json();
+        let kept = cfc(at(
+            root,
+            &["--json", "--include-document", "--keep-to-project"],
+        ))
+        .succeeded()
+        .json();
+        assert_eq!(kept, free, "the same run, with the option and without");
+        let document = kept["document"].as_str().unwrap();
+        assert!(!document.contains("KEY=") && !document.contains(".env"));
+        assert!(!document.contains("out.log"));
+        // Hidden, not left out with a reason: no entry of the result names it.
+        assert!(files_where(root, &kept, |_| true)
+            .iter()
+            .all(|file| !file.ends_with(".env") && !file.contains("target")));
+    }
+    let kept = cfc(at(&sub, &["--json", "--keep-to-project"]))
+        .succeeded()
+        .json();
+    assert_eq!(embedded(&sub, &kept), ["deep/lib.rs", "main.rs"]);
+    // A file that is named is meant, as ever.
+    let named = cfc(at(&sub, &["--json", "--keep-to-project", "--file", ".env"]));
+    assert_eq!(embedded(&sub, &named.succeeded().json()), [".env"]);
+    // And if the ignore files above hide everything, the run says which did.
+    let only = repo.join("only");
+    fs::create_dir(&only).unwrap();
+    fs::write(only.join(".env"), "KEY=1\n").unwrap();
+    let result = cfc(at(&only, &["--json", "--keep-to-project"]))
+        .succeeded()
+        .json();
+    assert_eq!(result["warnings"][0]["kind"], "ignored_from_above");
+    assert_eq!(
+        Path::new(result["warnings"][0]["path"].as_str().unwrap()),
+        repo.join(".gitignore")
+    );
+
+    // Above the repository nothing is read, as for git.
+    fs::write(dir.path().join(".gitignore"), "*.rs\n").unwrap();
+    let kept = cfc(at(&sub, &["--json", "--keep-to-project"]))
+        .succeeded()
+        .json();
+    assert_eq!(embedded(&sub, &kept), ["deep/lib.rs", "main.rs"]);
+
+    // An ignore file above the project that is a link out of the repository is
+    // not read through: nothing outside the repository decides what is listed
+    // (it would tell what a file out there says, line by line). A run without
+    // the option reads it wherever it leads.
+    #[cfg(unix)]
+    {
+        fs::write(dir.path().join("rules"), "main.rs\n").unwrap();
+        std::os::unix::fs::symlink("../rules", repo.join(".ignore")).unwrap();
+        let free = cfc(at(&sub, &["--json"])).succeeded().json();
+        assert_eq!(embedded(&sub, &free), ["deep/lib.rs"]);
+        let kept = cfc(at(&sub, &["--json", "--keep-to-project"]))
+            .succeeded()
+            .json();
+        assert_eq!(embedded(&sub, &kept), ["deep/lib.rs", "main.rs"]);
+        // One that stays inside the repository is an ignore file of it.
+        fs::remove_file(repo.join(".ignore")).unwrap();
+        fs::write(repo.join("rules"), "main.rs\n").unwrap();
+        std::os::unix::fs::symlink("rules", repo.join(".ignore")).unwrap();
+        let kept = cfc(at(&sub, &["--json", "--keep-to-project"]))
+            .succeeded()
+            .json();
+        assert_eq!(embedded(&sub, &kept), ["deep/lib.rs"]);
+    }
+}
+
+/// `true` if the git of this machine is older than a run that keeps to its
+/// project asks (2.32): such a run over the changed files of `root` is then
+/// refused, in so many words, which is all there is to test of it.
+fn git_is_too_old_to_keep_to_a_project(root: &Path) -> bool {
+    if cfc_test_support::repository::version() >= Some((2, 32)) {
+        return false;
+    }
+    let run = cfc(kept_at(root, &["--changed", "--json"]));
+    let error = run.json_error(1, "git");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("or newer is needed"),
+        "{error}"
+    );
+    true
+}
+
+/// `--changed` of a run that keeps to its project asks git the way the MCP
+/// server does that serves the repository. The changes are those git tells,
+/// and the document is that of the facade.
+#[test]
+fn the_changed_files_of_a_run_that_keeps_to_its_project_are_asked_for_as_the_server_asks() {
+    use cfc_core::ChangedFiles;
+    let Some((_dir, root)) = changed_project() else {
+        return;
+    };
+    if git_is_too_old_to_keep_to_a_project(&root) {
+        return;
+    }
+    let expected = [
+        "deleted docs/guide.md",
+        "modified notes.txt",
+        "renamed src/library.rs <- src/lib.rs",
+        "untracked src/new file \u{fc}.rs",
+    ];
+    let result = cfc(kept_at(&root, &["--changed", "--json"]))
+        .succeeded()
+        .json();
+    assert_eq!(changes(&result), expected);
+    for diff in [false, true] {
+        let mut options = vec!["--changed"];
+        if diff {
+            options.push("--diff");
+        }
+        let run = cfc(kept_at(&root, &options));
+        let document = kept(&root)
+            .changed(ChangedFiles::in_working_tree().with_diff(diff))
+            .tree_scope(TreeScope::Selection)
+            .run()
+            .unwrap()
+            .document;
+        assert_eq!(run.succeeded().stdout(), document);
+        assert_eq!(document.contains("+and more\n"), diff);
+    }
+    let mut arguments = vec!["plan".into()];
+    arguments.extend(kept_at(&root, &["--changed", "--since", "v1", "--json"]));
+    assert_eq!(changes(&cfc(arguments).succeeded().json()), expected);
+
+    // A directory below the root of its repository: the changes below it, as
+    // without the option.
+    let below = root.join("src");
+    let result = cfc(kept_at(&below, &["--changed", "--diff", "--json"]))
+        .succeeded()
+        .json();
+    assert_eq!(
+        changes(&result),
+        [
+            "renamed library.rs <- lib.rs",
+            "untracked new file \u{fc}.rs"
+        ]
+    );
+    let free = cfc(at(&below, &["--changed", "--diff", "--json"]));
+    assert_eq!(changes(&free.succeeded().json()), changes(&result));
+
+    // A repository that is kept elsewhere is not followed there: the `.git` of
+    // a linked worktree is a file that names a directory outside the project.
+    let dir = root.parent().unwrap();
+    let repository = cfc_test_support::repository::Repository::init(&root).unwrap();
+    let worktree = dir.join("worktree");
+    repository.git(&[
+        "worktree",
+        "add",
+        "--quiet",
+        "--detach",
+        worktree.to_str().unwrap(),
+    ]);
+    fs::write(worktree.join("notes.txt"), "changed there\n").unwrap();
+    let run = cfc(kept_at(&worktree, &["--changed", "--json"]));
+    let error = run.json_error(1, "git");
+    assert_eq!(
+        Path::new(error["path"].as_str().unwrap()),
+        worktree.as_path()
+    );
+    let free = cfc(at(&worktree, &["--changed", "--json"]));
+    assert_eq!(changes(&free.succeeded().json()), ["modified notes.txt"]);
+}
+
+/// A repository names programs for git to run when it compares a file (a
+/// filter). `cfc --changed` runs them, as `git status` does there; with
+/// `--keep-to-project` none is run, and the file is compared as it is on disk.
+#[test]
+fn a_run_that_keeps_to_its_project_runs_no_filter_of_the_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(repository) =
+        cfc_test_support::repository::Repository::init(&dir.path().join("project"))
+    else {
+        return;
+    };
+    let root = repository.root();
+    repository.write("a.txt", "one\n");
+    repository.commit_all("first");
+    if git_is_too_old_to_keep_to_a_project(root) {
+        return;
+    }
+    repository.write(".gitattributes", "*.txt filter=mark\n");
+    repository.git(&[
+        "config",
+        "filter.mark.clean",
+        "sh -c 'echo ran > .git/clean-ran; cat'",
+    ]);
+    repository.git(&["config", "filter.mark.required", "true"]);
+    repository.write("a.txt", "two\n");
+    let marker = root.join(".git/clean-ran");
+
+    for options in [&["--changed"][..], &["--changed", "--diff"]] {
+        let mut options = options.to_vec();
+        options.push("--json");
+        let result = cfc(kept_at(root, &options)).succeeded().json();
+        assert_eq!(
+            changes(&result),
+            ["untracked .gitattributes", "modified a.txt"]
+        );
+        assert!(!marker.exists(), "a filter was run");
+    }
+    // Without the option the filter is what git needs to compare the file.
+    let result = cfc(at(root, &["--changed", "--diff", "--json"]))
+        .succeeded()
+        .json();
+    assert_eq!(
+        changes(&result),
+        ["untracked .gitattributes", "modified a.txt"]
+    );
+    assert!(marker.exists(), "the filter of the repository was not run");
+}
+
+/// A budget of tokens is fitted to the files of a run that keeps to its
+/// project: what such a run leaves aside takes no part of the budget and is not
+/// "over" it, and the document is that of the facade.
+#[cfg(unix)]
+#[test]
+fn a_budget_of_tokens_is_fitted_to_what_a_run_that_keeps_to_its_project_reads() {
+    let (dir, root) = project_with_more();
+    fs::write(dir.path().join("secret.txt"), "not of this project\n").unwrap();
+    std::os::unix::fs::symlink("../secret.txt", root.join("leak.txt")).unwrap();
+    let whole = kept(&root)
+        .tree_scope(TreeScope::Selection)
+        .run()
+        .unwrap()
+        .document;
+    let half = tokens_of(&whole) / 2;
+
+    for budget in [tokens_of(&whole), half] {
+        let expected = kept(&root)
+            .tree_scope(TreeScope::Selection)
+            .token_budget(budget)
+            .run()
+            .unwrap();
+        let text = budget.to_string();
+        let run = cfc(kept_at(&root, &["--token-budget", &text]));
+        assert_eq!(run.succeeded().stdout(), expected.document);
+        assert!(tokens_of(&expected.document) <= budget);
+        assert!(!expected.document.contains("not of this project"));
+
+        let result = cfc(kept_at(&root, &["--token-budget", &text, "--json"]))
+            .succeeded()
+            .json();
+        assert_eq!(
+            result["files"],
+            files_as_the_server_reports_them(&expected.report)
+        );
+        assert_eq!(
+            left_out_for(&root, &result, "link_out_of_project"),
+            ["leak.txt"]
+        );
+        // All of it fits the first budget, and not the second.
+        assert_eq!(over_budget(&root, &result).is_empty(), budget != half);
+        // The plan of the run names the same files.
+        let mut arguments = vec!["plan".into()];
+        arguments.extend(kept_at(&root, &["--token-budget", &text, "--json"]));
+        let plan = cfc(arguments).succeeded().json();
+        assert_eq!(over_budget(&root, &plan), over_budget(&root, &result));
+        assert_eq!(
+            left_out_for(&root, &plan, "link_out_of_project"),
+            ["leak.txt"]
+        );
+    }
+    // A named link out of the project is refused before anything is fitted.
+    let text = half.to_string();
+    let run = cfc(kept_at(
+        &root,
+        &["--token-budget", &text, "--file", "leak.txt", "--json"],
+    ));
+    run.json_error(2, "outside_project");
+}
+
+/// The output file is followed through a link, and a project that is not
+/// trusted may hold one under the name the document is written to. A run that
+/// keeps to its project writes into the project only where the file stays in
+/// it, and creates nothing before it has said so.
+#[cfg(unix)]
+#[test]
+fn a_run_that_keeps_to_its_project_writes_through_no_link_out_of_it() {
+    use std::os::unix::fs::symlink;
+    let (dir, root) = project();
+    let outside = dir.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("profile"), "not to be replaced\n").unwrap();
+    symlink("../outside/profile", root.join("context.txt")).unwrap();
+    symlink("../outside/new.txt", root.join("fresh.txt")).unwrap();
+    symlink("../outside", root.join("out")).unwrap();
+
+    for file in ["context.txt", "fresh.txt", "out/document.txt"] {
+        let path = root.join(file);
+        let run = cfc(kept_at(&root, &["-o", path.to_str().unwrap(), "--json"]));
+        let error = run.json_error(2, "outside_project");
+        assert_eq!(Path::new(error["path"].as_str().unwrap()), path);
+        assert!(error["message"]
+            .as_str()
+            .unwrap()
+            .contains("--keep-to-project"));
+        // Relative to the working directory, the same.
+        let run = at_no_home(env!("CARGO_BIN_EXE_cfc"))
+            .current_dir(&root)
+            .args([".", "--keep-to-project", "-o", file])
+            .output()
+            .unwrap();
+        assert_eq!(run.status.code(), Some(2), "{file}");
+    }
+    assert_eq!(names_in(&outside), ["profile"], "nothing was created");
+    assert_eq!(
+        fs::read_to_string(outside.join("profile")).unwrap(),
+        "not to be replaced\n"
+    );
+
+    // A file outside the project is where its caller wants the document, by its
+    // own name, by a link of the caller, or from inside the project with `..`.
+    let expected = kept(&root).run().unwrap().document;
+    let beside = dir.path().join("document.txt");
+    symlink("document.txt", dir.path().join("latest.txt")).unwrap();
+    for file in ["document.txt", "latest.txt"] {
+        let path = dir.path().join(file);
+        cfc(kept_at(&root, &["-o", path.to_str().unwrap()])).succeeded();
+        assert_eq!(fs::read_to_string(&beside).unwrap(), expected);
+        fs::remove_file(&beside).unwrap();
+    }
+    let run = at_no_home(env!("CARGO_BIN_EXE_cfc"))
+        .current_dir(root.join("src"))
+        .args(["..", "--keep-to-project", "--no-header"])
+        .args(["-o", "../../document.txt"])
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    assert_eq!(fs::read_to_string(&beside).unwrap(), expected);
+
+    // A file of the project, and a link in it that stays in it, are written and
+    // left out of the document, as ever.
+    for (file, written) in [("direct.txt", "direct.txt"), ("inner.txt", "behind.txt")] {
+        let path = root.join(file);
+        if file != written {
+            symlink(written, &path).unwrap();
+        }
+        for _ in 0..2 {
+            let run = cfc(kept_at(&root, &["-o", path.to_str().unwrap(), "--json"]));
+            let result = run.succeeded().json();
+            assert_eq!(embedded(&root, &result).len(), 5, "{file}");
+        }
+        assert_eq!(fs::read_to_string(root.join(written)).unwrap(), expected);
+        fs::remove_file(root.join(written)).unwrap();
+        fs::remove_file(&path).ok();
+    }
+
+    // What is there and no file would hold its writer as it holds a reader.
+    use std::os::unix::ffi::OsStrExt;
+    let fifo = root.join("pipe");
+    let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o644) }, 0);
+    let run = cfc(kept_at(&root, &["-o", fifo.to_str().unwrap(), "--json"]));
+    run.json_error(2, "not_a_file");
+
+    // Without the option a link at the output file is followed wherever it
+    // leads, as ever.
+    fs::remove_file(&fifo).unwrap();
+    let path = root.join("fresh.txt");
+    cfc(at(&root, &["-o", path.to_str().unwrap()])).succeeded();
+    assert_eq!(names_in(&outside), ["new.txt", "profile"]);
+}

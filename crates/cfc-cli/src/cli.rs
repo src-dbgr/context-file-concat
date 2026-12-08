@@ -6,7 +6,7 @@
 
 use cfc_core::{Format, Header, TreeScope};
 use cfc_interface::error::Failure;
-use cfc_interface::options::{changed_files, tree_scope, Narrowed, RunOptions};
+use cfc_interface::options::{changed_files, tree_scope, within_repository, Narrowed, RunOptions};
 use cfc_interface::size::{parse_size, parse_token_count};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use std::ffi::OsString;
@@ -219,6 +219,18 @@ pub struct ProjectArgs {
     #[arg(long, help_heading = "Selection")]
     pub no_ignore_files: bool,
 
+    /// Read nothing but regular files inside ROOT, for a project that is not
+    /// trusted: a symbolic link that leads out of ROOT is left out and reported
+    /// (link_out_of_project), a FIFO, socket or device is not opened
+    /// (special_file), nothing of .git, .hg, .svn or .jj is read even if it is
+    /// named (vcs_metadata), and of the ignore rules only the .gitignore and
+    /// .ignore files of the repository apply (not the global gitignore, not
+    /// .git/info/exclude). With --changed git reads no configuration of the
+    /// user and runs no filter of the repository. An --output in ROOT is not
+    /// written through a link out of it. See docs/cli.md
+    #[arg(long, help_heading = "Selection")]
+    pub keep_to_project: bool,
+
     /// Embed only files the patterns match (gitignore syntax)
     #[arg(long, value_name = "PATTERN", help_heading = "Selection")]
     pub include: Vec<String>,
@@ -377,6 +389,12 @@ impl ProjectArgs {
         options.format = self.format;
         options.ignore = self.ignore.clone();
         options.ignore_files = !self.no_ignore_files;
+        options.keep_to_project = self.keep_to_project;
+        // Whoever runs `cfc` has chosen the project: the ignore files above it
+        // are read as far as its repository reaches, as without the option.
+        if self.keep_to_project {
+            options.parent_ignore_files_within = within_repository(&self.root);
+        }
         options.include = self.include.clone();
         options.files = files;
         options.changed = changed_files(self.changed, self.since.as_deref(), self.diff)?;
@@ -594,6 +612,7 @@ mod tests {
             "--ignore",
             "*.log",
             "--no-ignore-files",
+            "--keep-to-project",
             "--include",
             "src/",
             "--file",
@@ -627,7 +646,7 @@ mod tests {
             options.format = Format::Xml;
             options.ignore = vec!["*.log".to_string()];
             options.ignore_files = false;
-            options.keep_to_project = false;
+            options.keep_to_project = true;
             options.include = vec!["src/".to_string()];
             options.files = Some(vec![PathBuf::from("a.txt"), PathBuf::from("b.txt")]);
             options.extensions = vec!["rs".to_string()];
@@ -655,6 +674,25 @@ mod tests {
                 .header,
             Header::None
         );
+        // A run keeps to its project when it is asked to, and a plan as a run:
+        // nothing else about the options changes. (The project of this test is
+        // not there, so it lies in no repository whose ignore files it could be
+        // told to read.)
+        for args in [
+            &["p", "--keep-to-project"][..],
+            &["plan", "p", "--keep-to-project"][..],
+        ] {
+            let project = match parse(args).unwrap().0 {
+                Command::Concat(concat) => concat.project,
+                Command::Plan(plan) => plan.project,
+                _ => panic!("{args:?} has a project"),
+            };
+            let mut expected = RunOptions::new("p");
+            expected.keep_to_project = true;
+            assert_eq!(project.run_options(None).unwrap(), expected);
+            assert_eq!(expected.parent_ignore_files_within, None);
+        }
+        assert!(parse(&["tokens", "f", "--keep-to-project"]).is_err());
         // What the tree shows: the project, unless the selection is asked for. A
         // tree cannot be asked for and left out.
         assert_eq!(
