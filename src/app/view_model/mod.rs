@@ -29,6 +29,7 @@ mod reference;
 #[cfg(test)]
 mod windowing_tests;
 
+use crate::app::changed_files::{self, ChangedFilesView};
 use crate::app::correlation::{CommandSeq, SessionId};
 use crate::app::state::AppState;
 use crate::app::tree_index::TreeCounts;
@@ -78,6 +79,9 @@ pub struct UiState {
     pub scan_progress: cfc_core::ScanProgress,
     pub active_ignore_patterns: HashSet<String>,
     pub patterns_need_rescan: bool,
+    /// "Only changed files": the settings, whether git is being asked, and what it
+    /// answered, in numbers (see [`changed_files`]).
+    pub changed_files: ChangedFilesView,
     /// The UI whose command this snapshot accounts for last (0: none yet), and
     /// the number of that command (0: none yet). They say nothing about the
     /// application state and are not derived from it: [`generate_ui_state`] leaves
@@ -120,6 +124,7 @@ pub fn generate_ui_state(state: &AppState) -> UiState {
         scan_progress: status::scan_progress_for_ui(state),
         active_ignore_patterns: state.active_ignore_patterns.clone(),
         patterns_need_rescan: state.patterns_need_rescan,
+        changed_files: changed_files::view(state),
         last_processed_session: 0,
         last_processed_seq: 0,
     }

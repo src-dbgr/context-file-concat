@@ -1,4 +1,5 @@
 import { writable } from "svelte/store";
+import type { GenerationSummary } from "../ipc/schema";
 
 export type PreviewMode = "idle" | "file" | "generated";
 
@@ -7,6 +8,12 @@ export const previewMode = writable<PreviewMode>("idle");
 
 /** For generated previews, holds the token count for stats display (nullable when unknown) */
 export const generatedTokenCount = writable<number | null>(null);
+
+/**
+ * For a generated preview that was fitted into a budget of tokens: what fit
+ * and what was left out. `null` for any other preview.
+ */
+export const generationSummary = writable<GenerationSummary | null>(null);
 
 /** Outcome of the last copy of the editor content, shown briefly on the Copy button. */
 export type CopyFeedback = "idle" | "copied" | "failed";

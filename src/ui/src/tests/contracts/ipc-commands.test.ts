@@ -69,6 +69,8 @@ describe("[IPC Contracts] config intents", () => {
       { option: "output_filename", value: "out.txt" },
       { option: "output_directory", value: "/out" },
       { option: "output_directory", value: null },
+      { option: "token_budget", value: 100_000 },
+      { option: "token_budget", value: null },
     ] as const;
 
     for (const payload of options) {
@@ -91,6 +93,11 @@ describe("[IPC Contracts] config intents", () => {
       { option: "case_sensitive_search", value: true, extra: 1 },
       { option: "output_filename", value: null },
       { option: "output_directory", value: 7 },
+      // A budget is a whole number of tokens, at least one, or none.
+      { option: "token_budget", value: 0 },
+      { option: "token_budget", value: -5 },
+      { option: "token_budget", value: 1.5 },
+      { option: "token_budget", value: "100k" },
       // Owned by the host: not settable through IPC.
       { option: "window_size", value: [800, 600] },
       { option: "window_position", value: [0, 0] },
@@ -120,5 +127,45 @@ describe("[IPC Contracts] negatives", () => {
   it("rejects expandCollapseAll with non-boolean", () => {
     // @ts-expect-error intentionally invalid
     expect(() => validateCommand("expandCollapseAll", "yes")).toThrowError();
+  });
+});
+
+describe("[IPC Contracts] only changed files", () => {
+  it("accepts an edit of any of the settings, and of none", () => {
+    for (const payload of [
+      { enabled: true },
+      { since: "main" },
+      { since: "" },
+      { includeDiff: false },
+      { enabled: false, since: "v1.2.0", includeDiff: true },
+      { since: "x".repeat(256) },
+      { since: "feature/\u00fcber-\u{1f600}" },
+      {},
+    ]) {
+      expect(validateCommand("setChangedFiles", payload).payload).toEqual(
+        payload,
+      );
+    }
+  });
+
+  it("rejects what the host would: a revision that is none, anything else", () => {
+    for (const payload of [
+      null,
+      "main",
+      { enabled: "yes" },
+      { since: 7 },
+      { since: null },
+      { includeDiff: 1 },
+      { enabled: true, path: "/elsewhere" },
+      // A revision is short and holds no control character.
+      { since: "x".repeat(257) },
+      { since: "main\n--upload-pack=x" },
+      { since: "a\u0000b" },
+      { since: "a\tb" },
+      { since: "a\u007fb" },
+      { since: "a\u0085b" },
+    ]) {
+      rejects("setChangedFiles", payload);
+    }
   });
 });

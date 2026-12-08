@@ -47,8 +47,26 @@ fn every_event_becomes_one_call_with_its_arguments() {
         script(UserEvent::ShowGeneratedContent {
             document: GeneratedDocument::for_test(7, "x \"y\"\n"),
             token_count: 3,
+            summary: None,
         }),
-        r#"window.showGeneratedContent("x \"y\"\n", 3, 7);"#
+        r#"window.showGeneratedContent("x \"y\"\n", 3, 7, null);"#
+    );
+    assert_eq!(
+        script(UserEvent::ShowGeneratedContent {
+            document: GeneratedDocument::for_test(8, "x"),
+            token_count: 1,
+            summary: Some(GenerationSummary {
+                token_budget: 5,
+                embedded_files: 1,
+                over_budget_files: 1,
+                over_budget_bytes: 9,
+                over_budget: vec![OverBudgetFile {
+                    path: "p/b.txt".to_string(),
+                    size: Some(9),
+                }],
+            }),
+        }),
+        r#"window.showGeneratedContent("x", 1, 8, {"token_budget":5,"embedded_files":1,"over_budget_files":1,"over_budget_bytes":9,"over_budget":[{"path":"p/b.txt","size":9}]});"#
     );
     assert_eq!(
         script(UserEvent::OutputSize(OutputSizeNotice::Large {

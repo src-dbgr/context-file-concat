@@ -32,8 +32,8 @@ All four are the same core, so the same selection gives the same document everyw
 - **Nothing that does not belong in a prompt**: `.git` and other version control metadata are never part of a document; binary and oversized files are left out and reported.
 - **Formats**: plain text, Markdown (fenced code blocks) or XML (CDATA), with or without the directory tree, and the token count in `cl100k_base`.
 - **Selections**: whole folders, single files, or a list of files and folders; filters by extension, name, content and glob patterns.
-- **What has changed** (`cfc`, the MCP server): only the files git reports as changed, in the working tree or since a tag, a branch or a commit, with what became of each and, on request, their diff. For a review, or to have the work at hand explained.
-- **A budget of tokens** (`cfc`, the MCP server): `--token-budget 100k` makes the document of the files that fit into 100,000 tokens, in a documented order (named files first, then the README and the manifests of the project; lock files and generated files last; in between, near the root and small first), and reports what it left out.
+- **What has changed** (the app, `cfc`, the MCP server): only the files git reports as changed, in the working tree or since a tag, a branch or a commit, with what became of each and, on request, their diff. For a review, or to have the work at hand explained.
+- **A budget of tokens** (the app, `cfc`, the MCP server): `--token-budget 100k` makes the document of the files that fit into 100,000 tokens, in a documented order (named files first, then the README and the manifests of the project; lock files and generated files last; in between, near the root and small first), and reports what it left out.
 
 ### Speed
 
