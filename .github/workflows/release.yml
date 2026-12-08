@@ -207,10 +207,8 @@ jobs:
             See [CHANGELOG.md](https://github.com/src-dbgr/context-file-concat/blob/main/CHANGELOG.md) for details.
 
   # The package managers, once the release is there: the Homebrew formula in the tap
-  # and the pull request to winget (package-managers.yml says what each needs). The
-  # release is published before this starts, so nothing here can hold it back; a
-  # failure shows in this run and is repaired by running that workflow again for the
-  # tag.
+  # and the pull request to winget. The release is published before this starts, so
+  # nothing here can hold it back.
   package-managers:
     name: Package managers
     needs: release
