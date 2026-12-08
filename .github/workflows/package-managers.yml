@@ -4,23 +4,12 @@ name: Package managers
 # (docs/cli.md, "Package managers"): the formula of the Homebrew tap is written
 # anew, and winget gets a pull request with the manifest of the version. release.yml
 # calls this once the release is published; it can also be started by hand for a
-# tag whose release is there (to repair a failed run, or for the release that was
-# the newest when a secret was set up).
+# tag whose release is there.
 #
 # `cargo binstall` needs nothing here: it reads the manifests of the crates.
 #
-# Each of the two jobs needs a secret of this repository, and says so and does
-# nothing more as long as the secret is not there:
-#
-#   HOMEBREW_TAP_TOKEN  may write to the tap, <owner>/homebrew-tap: a fine-grained
-#                       token for that one repository with "Contents: Read and
-#                       write". The tap has to have a first commit.
-#   WINGET_TOKEN        opens the pull request at microsoft/winget-pkgs from the fork
-#                       <owner>/winget-pkgs, which has to be there: a classic token
-#                       with the scope `public_repo` (the tool does not open a pull
-#                       request with a fine-grained one; with `workflow` as well it
-#                       can bring a fork up to date whose upstream changed a
-#                       workflow).
+# Each of the two jobs needs a secret of this repository (HOMEBREW_TAP_TOKEN,
+# WINGET_TOKEN), and says so and does nothing more as long as the secret is not there.
 #
 # Only a release reaches a package manager: a tag vX.Y.Z whose release is published
 # and no prerelease (the job "gate" decides it, once for both).
