@@ -196,6 +196,11 @@ pub(crate) fn changes(
                     },
                 );
             }
+            // What git could not compare for being no file has changed: it was
+            // one. It has no part in a diff, and the scan says what it is.
+            for path in git.aside.iter().filter_map(|name| path_of(name)) {
+                set.insert(git.root.join(path), new_file(ChangeKind::Modified));
+            }
         }
         // A repository without a commit: everything git has been told about is new,
         // and there is nothing to compare it with.
@@ -348,6 +353,11 @@ struct Git {
     attributes_from: Option<&'static str>,
     /// The version of git, for a run that keeps to its project (no other asks).
     version: Option<(u32, u32)>,
+    /// The tracked files git cannot compare because what is in their place is
+    /// neither a file nor a link (a FIFO, a socket, a device), as git names
+    /// them: left out of every comparison, and left to the scan
+    /// ([`Git::listing`]).
+    aside: Vec<Vec<u8>>,
 }
 
 /// What a run of git has left.
@@ -375,6 +385,7 @@ impl Git {
             overrides: Vec::new(),
             attributes_from: None,
             version: None,
+            aside: Vec::new(),
         };
         if git.confinement.is_some() {
             let version = git.version(query.cancel)?;
@@ -667,7 +678,11 @@ impl Git {
     /// What every comparison of the working tree with a commit is asked with:
     /// paths below the project directory, written from there (`--relative`), and
     /// nothing a repository or a user configures for a diff.
+    ///
+    /// The files that were set aside ([`Git::listing`]) are no part of it: each is
+    /// named as a path to leave out, taken as it is written.
     fn comparison(
+        &self,
         format: &[&'static str],
         commit: &str,
         told_from_the_merge_base: bool,
@@ -688,26 +703,67 @@ impl Git {
             arguments.push("--merge-base");
         }
         arguments.extend(["--end-of-options", commit, "--"]);
-        words(&arguments)
+        let mut arguments = words(&arguments);
+        if !self.aside.is_empty() {
+            arguments.push(OsString::from("."));
+            arguments.extend(self.aside.iter().filter_map(|name| {
+                let mut left_out = OsString::from(":(exclude,literal)");
+                // As it is written there, with `/` on every platform.
+                path_of(name)?;
+                left_out.push(name_of(name)?);
+                Some(left_out)
+            }));
+        }
+        arguments
     }
 
     /// The listing of what differs from `commit`, the working tree against it: one
     /// record per file, and what git counts for each ([`parse_listing`]). `since`
     /// is the revision the commit was named by, if it was named.
+    ///
+    /// Git compares files and links, and gives up on the whole comparison where
+    /// something else lies in the place of a file it tracks (a FIFO, a socket, a
+    /// device: `unsupported file type`). A project that is not trusted can hold
+    /// one, and a run that keeps to its project is not to fail for it: it does
+    /// not open such an entry, and says so (`SkipReason::SpecialFile`). So for
+    /// such a run the entries of that kind among the files git lists are set
+    /// aside ([`Git::aside`]) and the comparison is asked again without them;
+    /// [`changes`] names them as modified, and what they are is for the scan to
+    /// say. A run that reads wherever it is led would open them, and keeps the
+    /// failure of git.
     fn listing(
-        &self,
+        &mut self,
         commit: &str,
         since: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<Vec<u8>, CoreError> {
-        let arguments = Self::comparison(
-            &["--raw", "--no-abbrev", "--numstat", "-z"],
-            commit,
-            since.is_some(),
-        );
-        let finished = self.run(&arguments, cancel, everything)?;
+        let format = ["--raw", "--no-abbrev", "--numstat", "-z"];
+        let arguments = self.comparison(&format, commit, since.is_some());
+        let mut finished = self.run(&arguments, cancel, everything)?;
         if finished.status.success() {
             return Ok(finished.answer);
+        }
+        let gave_up_on_a_file = String::from_utf8_lossy(&finished.stderr).contains(NO_FILE_TYPE);
+        if self.confinement.is_some() && gave_up_on_a_file {
+            // The records alone are written without a file being read.
+            let records = ["--raw", "--no-abbrev", "-z"];
+            let arguments = self.comparison(&records, commit, since.is_some());
+            let listed = self.run(&arguments, cancel, everything)?;
+            if listed.status.success() {
+                self.aside = recorded_names(&listed.answer)
+                    .filter(|name| {
+                        path_of(name).is_some_and(|path| is_special(&self.root.join(path)))
+                    })
+                    .map(<[u8]>::to_vec)
+                    .collect();
+            }
+            if !self.aside.is_empty() {
+                let arguments = self.comparison(&format, commit, since.is_some());
+                finished = self.run(&arguments, cancel, everything)?;
+                if finished.status.success() {
+                    return Ok(finished.answer);
+                }
+            }
         }
         // A revision whose history has nothing in common with that of the working
         // tree: there is no point the changes could be told from.
@@ -786,7 +842,7 @@ impl Git {
         if wanted.is_empty() {
             return Ok(HashMap::new());
         }
-        let arguments = Self::comparison(
+        let arguments = self.comparison(
             &[
                 "--patch",
                 "--submodule=short",
@@ -853,6 +909,35 @@ impl Git {
             false => format!("git failed: {}", said.join(" ")),
         })
     }
+}
+
+/// What git says, in the language it is asked in, when it gives up on a
+/// comparison because the entry in the place of a tracked file is neither a file
+/// nor a link.
+const NO_FILE_TYPE: &str = "unsupported file type";
+
+/// `true` if the entry at `path` is neither a file nor a directory nor a link:
+/// a FIFO, a socket, a device. Asked of the entry itself; nothing is opened.
+fn is_special(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|entry| {
+        let kind = entry.file_type();
+        !kind.is_file() && !kind.is_dir() && !kind.is_symlink()
+    })
+}
+
+/// The names of the records of `git diff --raw -z`, as git writes them: of a
+/// file that was renamed or copied the name it has now.
+fn recorded_names(output: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut fields = output.split(|&byte| byte == 0);
+    std::iter::from_fn(move || {
+        let record = fields.next().filter(|record| record.starts_with(b":"))?;
+        let status = record.rsplit(|&byte| byte == b' ').next()?.first().copied();
+        let first = fields.next()?;
+        match status {
+            Some(b'R' | b'C') => fields.next(),
+            _ => Some(first),
+        }
+    })
 }
 
 /// Everything git writes.

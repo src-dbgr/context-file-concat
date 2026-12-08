@@ -648,16 +648,13 @@ impl Above {
         let Ok(resolved_root) = root.canonicalize() else {
             return Self::none();
         };
-        if vcs::has_repository(&resolved_root) {
-            return Self::none();
-        }
-        let Some(repository) = resolved_root
-            .ancestors()
-            .skip(1)
-            .find(|directory| vcs::has_repository(directory))
-        else {
-            return Self::none();
+        // The project is the root of its repository, or lies in none: no rule
+        // above it.
+        let repository = match vcs::repository_root(&resolved_root) {
+            Some(repository) if repository != resolved_root => repository,
+            _ => return Self::none(),
         };
+        let repository = repository.as_path();
         let spelling = Spelling {
             root: std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf()),
             resolved_root: &resolved_root,

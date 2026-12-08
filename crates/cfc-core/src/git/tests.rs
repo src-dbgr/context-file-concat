@@ -1892,3 +1892,91 @@ fn no_program_that_watches_the_files_is_run() {
         assert!(!marker.exists(), "the program was run");
     }
 }
+
+#[test]
+fn the_names_of_the_records_are_read_without_the_counts() {
+    let output = b":100644 100644 1111111 0000000 M\0sub/a b.txt\0\
+        :100644 000000 1111111 0000000 D\0gone.txt\0\
+        :100644 100644 1111111 1111111 R100\0old name.txt\0new\nname.txt\0\
+        :100644 100644 1111111 0000000 M\0:(top)odd.txt\0";
+    let names: Vec<&[u8]> = recorded_names(output).collect();
+    assert_eq!(
+        names,
+        [
+            &b"sub/a b.txt"[..],
+            b"gone.txt",
+            b"new\nname.txt",
+            b":(top)odd.txt"
+        ]
+    );
+    assert_eq!(recorded_names(b"").count(), 0);
+}
+
+/// Git gives up on a comparison where something that is no file lies in the
+/// place of a file it tracks. A run that keeps to its project does not fail for
+/// what a project holds: the entry has changed, it is left out of what git
+/// compares, and the scan says what it is. A run that reads wherever it is led
+/// would open it, and is told by git instead.
+#[cfg(unix)]
+#[test]
+fn a_special_file_in_the_place_of_a_tracked_one_is_left_to_the_scan() {
+    use std::os::unix::ffi::OsStrExt;
+    let Some((_dir, repository)) = repository() else {
+        return;
+    };
+    let root = repository.root();
+    repository.write("a.txt", "one\n");
+    repository.write("sub/:(top)odd name.txt", "one\n");
+    repository.write("b.txt", "one\n");
+    repository.commit_all("first");
+    if too_old_to_keep_to_a_project(root) {
+        return;
+    }
+    for name in ["a.txt", "sub/:(top)odd name.txt"] {
+        let path = root.join(name);
+        fs::remove_file(&path).unwrap();
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o644) }, 0);
+    }
+    repository.write("b.txt", "two\n");
+
+    for diff in [false, true] {
+        let output = kept(root)
+            .changed(in_working_tree().with_diff(diff))
+            .run()
+            .unwrap();
+        assert_eq!(
+            told(root, &output.report),
+            [
+                "modified a.txt (special_file)",
+                "modified b.txt",
+                "modified sub/:(top)odd name.txt (special_file)"
+            ]
+        );
+        assert_eq!(output.document.contains("-one\n+two\n"), diff);
+        assert_eq!(
+            output
+                .document
+                .contains("# no diff for project/a.txt: left out (special_file)"),
+            diff
+        );
+    }
+    // From a directory of the repository, and since a revision.
+    let mut repository_of_the_project = Boundary::new();
+    repository_of_the_project.add(root).unwrap();
+    let output = kept(&root.join("sub"))
+        .parent_ignore_files_within(repository_of_the_project)
+        .changed(in_working_tree().since("HEAD").with_diff(true))
+        .run()
+        .unwrap();
+    assert_eq!(
+        told(&root.join("sub"), &output.report),
+        ["modified :(top)odd name.txt (special_file)"]
+    );
+
+    let error = concat(root).changed(in_working_tree()).run().unwrap_err();
+    assert!(
+        matches!(&error, CoreError::Git { message, .. } if message.contains(NO_FILE_TYPE)),
+        "{error:?}"
+    );
+}
