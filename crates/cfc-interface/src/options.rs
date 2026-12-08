@@ -12,7 +12,7 @@ use crate::error::Failure;
 #[cfg(feature = "git")]
 use cfc_core::ChangedFiles;
 use cfc_core::{Boundary, CancellationToken, Concat, Format, Header, TreeScope};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The options of a run. A plan and a run that are made of the same options are a
 /// plan of exactly that run.
@@ -197,6 +197,31 @@ pub fn changed_files(
     Ok(Some(request))
 }
 
+/// Where a run that keeps to the project at `root` may read the ignore files of
+/// the directories above it ([`RunOptions::parent_ignore_files_within`]), for a
+/// front end whose project is chosen by whoever runs it: in the repository the
+/// project lies in ([`cfc_core::repository_root`]). `None` in no repository: there
+/// are no rules above such a project, for git as for the run.
+///
+/// With it a project below the root of its repository is listed as git lists it
+/// there, as far as the files of the repository say: what the `.gitignore` of
+/// the repository hides is hidden in a directory of it. The files are read by the
+/// rule of such a run, each only if it is a regular file inside the repository
+/// or a link to one, and nothing above the repository is read; what the user or
+/// the repository says elsewhere (the global gitignore, `.git/info/exclude`)
+/// is not read either. The files of the run stay those of the project: this
+/// widens nothing but where ignore rules come from, and where git is asked for
+/// the changed files ([`RunOptions::changed`]).
+///
+/// A front end that serves directories and takes its projects from a program
+/// passes those directories instead, and does not look above them.
+pub fn within_repository(root: &Path) -> Option<Boundary> {
+    let repository = cfc_core::repository_root(root)?;
+    let mut readable = Boundary::new();
+    readable.add(&repository).ok()?;
+    Some(readable)
+}
+
 /// What a caller has asked of a run that decides what the tree of its document
 /// shows where the caller has not said ([`tree_scope`]). Each is a reason for the
 /// tree of the selection; a run with none of them shows the project.
@@ -239,7 +264,6 @@ mod tests {
     use crate::error::ErrorKind;
     use cfc_core::CoreError;
     use std::fs;
-    use std::path::Path;
 
     fn project() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -476,6 +500,40 @@ mod tests {
         assert_eq!(embedded(None), 2);
         assert_eq!(embedded(Some(&repo.join("sub"))), 2);
         assert_eq!(embedded(Some(&repo)), 1);
+    }
+
+    /// A run that keeps to a directory of a repository hides there what the
+    /// ignore files of the repository hide, when it is told to read them in the
+    /// repository; in no repository it is told nothing.
+    #[test]
+    fn the_repository_of_a_project_is_where_its_ignore_files_above_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(repo.join("sub")).unwrap();
+        fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+        fs::write(repo.join("sub/.env"), "KEY=1\n").unwrap();
+        fs::write(repo.join("sub/b.txt"), "b\n").unwrap();
+
+        for root in [repo.clone(), repo.join("sub")] {
+            let readable = within_repository(&root).unwrap();
+            assert_eq!(
+                readable.directories().collect::<Vec<_>>(),
+                [repo.canonicalize().unwrap()]
+            );
+        }
+        let embedded = |parent_ignore_files_within: Option<Boundary>| {
+            let options = RunOptions {
+                keep_to_project: true,
+                parent_ignore_files_within,
+                ..RunOptions::new(repo.join("sub"))
+            };
+            let report = options.to_concat(&never()).run().unwrap().report;
+            report.embedded().count()
+        };
+        assert_eq!(embedded(None), 2);
+        assert_eq!(embedded(within_repository(&repo.join("sub"))), 1);
+        assert!(within_repository(&repo.join("missing")).is_none());
     }
 
     /// A run that keeps to its project is one of the facade that does.
