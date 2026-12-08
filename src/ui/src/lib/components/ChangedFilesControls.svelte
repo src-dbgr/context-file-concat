@@ -12,6 +12,7 @@
    */
   import { appState } from "$lib/stores/app";
   import { post } from "$lib/services/backend";
+  import { isRevisionText } from "$lib/ipc/schema";
   import HostTextInput from "$lib/components/HostTextInput.svelte";
   import Spinner from "$lib/components/Spinner.svelte";
   import { t } from "$lib/i18n";
@@ -45,6 +46,16 @@
   // Only a revision that names no commit is the fault of what the field
   // holds; without a repository or without git the field is as good as any.
   const invalidRevision = $derived(changed.error?.kind === "invalid_revision");
+
+  // A text the host would refuse as a revision (too long, a control character)
+  // is not sent: the field says so and keeps it, as the field of the budget
+  // does with a text that is no budget.
+  let refusedRevision = $state(false);
+  function commitSince(text: string) {
+    const since = text.trim();
+    refusedRevision = !isRevisionText(since);
+    return refusedRevision ? false : send({ since });
+  }
 </script>
 
 <div class="changed-files" aria-busy={changed.is_pending}>
@@ -72,11 +83,21 @@
         id="changed-since"
         value={changed.since}
         placeholder={$t("sidebar.changed.sincePlaceholder")}
-        invalid={invalidRevision}
-        describedby={invalidRevision ? "changed-error" : undefined}
-        oncommit={(text) => send({ since: text.trim() })}
+        invalid={invalidRevision || refusedRevision}
+        describedby={refusedRevision
+          ? "changed-since-error"
+          : invalidRevision
+            ? "changed-error"
+            : undefined}
+        oncommit={commitSince}
+        onedit={() => (refusedRevision = false)}
       />
     </div>
+    {#if refusedRevision}
+      <p id="changed-since-error" class="changed-error" role="alert">
+        {$t("sidebar.changed.sinceInvalid")}
+      </p>
+    {/if}
     <label class="changed-diff">
       <input
         type="checkbox"
@@ -99,7 +120,12 @@
     Always there, so that what git answers is announced when it arrives: a
     live region that appears together with its text is not read out.
   -->
-  <p id="changed-summary" class="changed-summary" role="status">
+  <p
+    id="changed-summary"
+    class="changed-summary"
+    class:blank={!(changed.enabled && !changed.error && summary)}
+    role="status"
+  >
     {#if changed.enabled && !changed.error && summary}
       {#if total === 0}
         {$t("sidebar.changed.none")}
@@ -151,8 +177,13 @@
     align-items: center;
     gap: var(--space-3);
   }
-  .changed-summary:empty {
-    display: none;
+  /* Without text it takes no room, and stays what it is: a live region that
+     `display: none` would take out of the accessibility tree. The negative
+     margin takes back the gap the container puts before it. */
+  .changed-summary.blank {
+    height: 0;
+    margin-top: calc(-1 * var(--space-3));
+    overflow: hidden;
   }
   .changed-deleted-note {
     margin: var(--space-2) 0 0;

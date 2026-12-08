@@ -62,7 +62,9 @@ fn short_token_count(tokens: u64) -> String {
             format!("{whole}.{}{name}", fraction.trim_end_matches('0'))
         }
     };
-    if tokens >= 1_000_000 && tokens.is_multiple_of(1_000) {
+    // Millions with at most two digits behind the point: three would look like a
+    // group of thousands (`1.234M`), which the field does not read.
+    if tokens >= 1_000_000 && tokens.is_multiple_of(10_000) {
         short(1_000_000, "M")
     } else if tokens >= 1_000 && tokens.is_multiple_of(1_000) {
         short(1_000, "k")
@@ -195,7 +197,8 @@ mod tests {
             (100_000, "100k"),
             (1_000_000, "1M"),
             (1_500_000, "1.5M"),
-            (1_234_000, "1.234M"),
+            (1_234_000, "1234k"),
+            (1_230_000, "1.23M"),
             (1_050_000, "1.05M"),
             (1_234_567, "1234567"),
             (200_000_000, "200M"),
