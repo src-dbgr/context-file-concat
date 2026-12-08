@@ -5,6 +5,7 @@
 ### Documentation
 
 - The README names the fifth way to use CFC: the extension [CFC LLM Context for VS Code](https://marketplace.visualstudio.com/items?itemName=src-dbgr.cfc-llm-context), which runs `cfc` from the Explorer as the JetBrains plugin does from the Project view.
+- New: `CONTRIBUTING.md` (how to build, the checks CI runs, commits and pull requests), `SECURITY.md` (a vulnerability is reported privately through GitHub), forms for bug reports, feature requests and questions, and a template for pull requests.
 
 ## [0.9.0] - 2026-12-08
 

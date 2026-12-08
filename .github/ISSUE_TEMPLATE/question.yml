@@ -1,0 +1,15 @@
+name: Question
+description: How to do something with CFC, or why it does what it does.
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The README and the pages under [docs/](https://github.com/src-dbgr/context-file-concat/tree/main/docs) may have the answer already: `docs/cli.md` for `cfc`, `docs/mcp.md` for `cfc-mcp`.
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+      description: What you want to know, with the component (the desktop application, cfc or cfc-mcp), its version and what you have tried, where that matters.
+    validations:
+      required: true

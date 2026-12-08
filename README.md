@@ -328,3 +328,9 @@ To build and run the application locally, you need [Node.js/npm](https://nodejs.
 The command line tool and the MCP server need none of the frontend steps: `cargo build --release -p cfc-cli` builds `target/release/cfc`, `cargo run -p cfc-cli -- --help` runs it; `cargo build --release -p cfc-mcp` builds `target/release/cfc-mcp`. (`cargo run` without `-p` starts the application.)
 
     The UI tests live in `src/ui` (`npm test`, `npm run test:contracts`, `npm run test:e2e`). The end-to-end tests run in Chromium and WebKit; install both once with `npx playwright install chromium webkit`, or run a single engine with `npm run test:e2e -- --project=chromium`. The suite starts its own preview server on port 4173; set `E2E_PORT` to use another port, e.g. when two checkouts run the suite at the same time.
+
+---
+
+## Contributing
+
+Bug reports, ideas and pull requests are welcome. **[CONTRIBUTING.md](./CONTRIBUTING.md)** says how to build, which checks CI runs and what a pull request should bring along. A vulnerability is reported privately, not in an issue: see **[SECURITY.md](./SECURITY.md)**. Issues of the JetBrains plugin and of the VS Code extension belong to [src-dbgr/cfc-intellij](https://github.com/src-dbgr/cfc-intellij/issues) and [src-dbgr/cfc-vscode](https://github.com/src-dbgr/cfc-vscode/issues).
