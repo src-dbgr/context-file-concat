@@ -271,15 +271,21 @@ enum Destination {
 }
 
 impl Destination {
-    /// The file at `path`. `kept_to` is the project of a run that keeps to it
-    /// ([`stays_in_project`]).
+    /// The file at `path`. `kept_to` is the project of a run that keeps to it:
+    /// a file in it is written where [`target_in_project`] has found it to be,
+    /// so that what was judged is what is written.
     fn file(path: &Path, kept_to: Option<&Path>) -> Result<Self, Failure> {
         // The path as a reader of the JSON can use it, wherever it runs.
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-        if let Some(root) = kept_to {
-            stays_in_project(root, &path)?;
-        }
-        match OutputFile::create(&path) {
+        let in_project = match kept_to {
+            Some(root) => target_in_project(root, &path)?,
+            None => None,
+        };
+        let created = match in_project {
+            Some(target) => OutputFile::create_at(target),
+            None => OutputFile::create(&path),
+        };
+        match created {
             Ok(file) => Ok(Self::File { file, path }),
             Err(error) => Err(Failure::writing(&path, error)),
         }
@@ -305,40 +311,44 @@ impl Destination {
     }
 }
 
-/// The output file of a run that keeps to its project: one that is written into
-/// the project stays in it, and is a file.
+/// The file a run that keeps to its project (`root`) writes for `path`, if
+/// `path` leads into the project: the file as it was resolved, to be written
+/// without being resolved again. `None` for a path that never enters the
+/// project: that file is where its caller wants the document, and no concern of
+/// this.
 ///
 /// What a project holds is not trusted by such a run, and a link is followed
 /// where a document is written as where a file is read: a project that holds
 /// `context.txt -> ~/.profile` would have the document written over a file of
-/// its choice. So a `path` that is one of the project (`root`) and leads out of it
-/// (it is a link out of the project, or lies behind one) is refused, before
-/// anything is created; where it leads is judged by the rule the run reads by
-/// ([`Boundary`]). So is one that is there and no file (a FIFO, a device), which
-/// could hold its writer as it holds a reader. A file outside the project is
-/// where its caller wants the document, and no concern of this.
-fn stays_in_project(root: &Path, path: &Path) -> Result<(), Failure> {
+/// its choice. So a path that enters the project has to end there. One that
+/// leaves it again (it is a link out of the project, or lies behind one) is
+/// refused before anything is created, and so is one that is there and no file
+/// (a FIFO, a device), which could hold its writer as it holds a reader.
+///
+/// Whether a path enters the project is not read off its spelling: a project is
+/// spelled in many ways (through a link, in another case, from the working
+/// directory with `..`). Each directory the path names on its way is asked of
+/// the file system instead, and where one of them resolves to the project or
+/// to a directory in it, the path has entered. Where it leads from there is
+/// decided by the rule the run reads by ([`Boundary`]): step by step, the first
+/// step out refuses it.
+fn target_in_project(root: &Path, path: &Path) -> Result<Option<PathBuf>, Failure> {
     let mut project = Boundary::new();
     let Ok(resolved_root) = project.add(root).map(Path::to_path_buf) else {
         // No directory to keep to: the run says what is wrong with it.
-        return Ok(());
+        return Ok(None);
     };
-    // Written into the project: as the path is spelled, or as the file system
-    // resolves the directory it names. (After a `..` the spelling says nothing.)
-    let spelled_into_project = !path
-        .components()
-        .any(|part| part == std::path::Component::ParentDir)
-        && (path.starts_with(&resolved_root)
-            || std::path::absolute(root).is_ok_and(|root| path.starts_with(root)));
-    let directory_in_project = path
-        .parent()
-        .and_then(|directory| directory.canonicalize().ok())
-        .is_some_and(|directory| directory.starts_with(&resolved_root));
-    if !spelled_into_project && !directory_in_project {
-        return Ok(());
+    let path = without_steps_back(path);
+    let enters = path.ancestors().skip(1).any(|directory| {
+        directory
+            .canonicalize()
+            .is_ok_and(|resolved| resolved.starts_with(&resolved_root))
+    });
+    if !enters {
+        return Ok(None);
     }
-    match project.locate(path) {
-        Place::Outside => Err(Failure::new(
+    let leads_out = || {
+        Failure::new(
             ErrorKind::OutsideProject,
             format!(
                 "The output file leads out of the project, and the run keeps to its project \
@@ -346,23 +356,64 @@ fn stays_in_project(root: &Path, path: &Path) -> Result<(), Failure> {
                 path.display()
             ),
         )
-        .about(path)),
-        Place::Inside(file)
-            if std::fs::metadata(&file).is_ok_and(|entry| !entry.is_file() && !entry.is_dir()) =>
-        {
-            Err(Failure::new(
-                ErrorKind::NotAFile,
-                format!(
-                    "The output file is neither a file nor a directory, and the run keeps to \
-                     its project (--keep-to-project): {}",
-                    path.display()
-                ),
-            )
-            .about(path))
+        .about(&path)
+    };
+    match project.locate(&path) {
+        Place::Outside => Err(leads_out()),
+        Place::Inside(file) => {
+            let special =
+                std::fs::metadata(&file).is_ok_and(|entry| !entry.is_file() && !entry.is_dir());
+            match special {
+                true => Err(Failure::new(
+                    ErrorKind::NotAFile,
+                    format!(
+                        "The output file is neither a file nor a directory, and the run keeps \
+                         to its project (--keep-to-project): {}",
+                        path.display()
+                    ),
+                )
+                .about(&path)),
+                false => Ok(Some(file)),
+            }
         }
-        // In the project, or not there yet.
-        _ => Ok(()),
+        // Not there yet, or a link to a file that is not there yet: the file it
+        // would be, which has to lie in a directory of the project.
+        _ => {
+            let target = crate::output::resolve_target(&path)
+                .map_err(|error| Failure::writing(&path, error))?;
+            let directory = target.parent().map(|directory| project.locate(directory));
+            match (directory, target.file_name()) {
+                (Some(Place::Inside(directory)), Some(name)) => Ok(Some(directory.join(name))),
+                (Some(Place::Outside), _) => Err(leads_out()),
+                _ => Err(Failure::writing(&path, "its directory cannot be resolved")),
+            }
+        }
     }
+}
+
+/// `path` without the steps back (`..`) that can be taken out of it without
+/// asking where a link leads: `a/b/../c` is `a/c` if `a/b` is a directory, and
+/// stays as it is if `a/b` is a link (where `..` is the directory above what
+/// the link leads to) or not there. So a path that only passes through a
+/// directory on the way to another one does not count as one into it.
+fn without_steps_back(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut clean = PathBuf::new();
+    for part in path.components() {
+        let is_directory = || {
+            clean
+                .symlink_metadata()
+                .is_ok_and(|entry| entry.file_type().is_dir())
+        };
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir if clean.file_name().is_some() && is_directory() => {
+                clean.pop();
+            }
+            other => clean.push(other),
+        }
+    }
+    clean
 }
 
 impl Write for Destination {

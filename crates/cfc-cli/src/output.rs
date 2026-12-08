@@ -50,8 +50,23 @@ impl OutputFile {
     /// Begins writing the file at `path`. Fails if the file cannot be created
     /// there: its directory is missing or not writable, or it is a directory.
     pub fn create(path: &Path) -> io::Result<Self> {
-        let target = resolve_target(path)?;
-        let existing = match fs::metadata(&target) {
+        Self::create_at(resolve_target(path)?)
+    }
+
+    /// Begins writing the file `target`, a path that is resolved already (its
+    /// directory and every link, as [`resolve_target`] does it): it is written
+    /// as it is, and no link at its end is followed. For a caller that has
+    /// judged where a path leads and wants that file written, not whatever the
+    /// path leads to a moment later.
+    pub fn create_at(target: PathBuf) -> io::Result<Self> {
+        // The entry itself: the path was resolved, so a link there has appeared
+        // since, and is not followed.
+        let existing = match fs::symlink_metadata(&target) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io::Error::other(
+                    "became a symbolic link while it was resolved",
+                ));
+            }
             Ok(metadata) if metadata.is_dir() => {
                 return Err(io::Error::other("is a directory"));
             }
@@ -143,7 +158,7 @@ impl OutputFile {
 /// A link is followed by reading it, not by asking the file system for the file
 /// behind it, so that a link to a file that does not exist yet leads to that file
 /// (and is not replaced by one).
-fn resolve_target(path: &Path) -> io::Result<PathBuf> {
+pub fn resolve_target(path: &Path) -> io::Result<PathBuf> {
     let mut current = path.to_path_buf();
     for _ in 0..MAX_LINKS {
         let is_link =
