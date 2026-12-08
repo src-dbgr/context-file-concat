@@ -1,0 +1,68 @@
+name: Bug report
+description: Something CFC does wrong, in the desktop application, cfc or cfc-mcp.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A vulnerability is not reported here: see [SECURITY.md](https://github.com/src-dbgr/context-file-concat/blob/main/SECURITY.md).
+        Issues of the JetBrains plugin and of the VS Code extension belong to their own repositories, unless `cfc` does the same when it is run at a shell.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Desktop application
+        - cfc (command line)
+        - cfc-mcp (MCP server)
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: What `cfc version` or `cfc-mcp --version` prints, or the version in the name of the download.
+      placeholder: "1.2.3"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      description: With its version and architecture. For cfc and cfc-mcp also how it was installed (a release archive and its target, cargo binstall, from source).
+      placeholder: "macOS 15.2 (arm64) / Windows 11 (x64) / Ubuntu 24.04 (x64)"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The command as it was run, or what was clicked, and what the project has to look like (a link, an ignore file, a file of a certain size or encoding). For cfc-mcp the client and its configuration.
+      placeholder: |
+        1. A project with ...
+        2. `cfc . --ext rs --tokens -o context.txt`
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected
+      description: What should have happened.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual
+      description: What happened instead, with the message, the exit code or the JSON (`--json`) if there is one.
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: Output, a screenshot, a guess at the cause. Take out what is private.
+    validations:
+      required: false
