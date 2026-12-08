@@ -32,9 +32,10 @@ pub struct VersionOutput {
 /// `--files-from`), a tree of the selection (`--tree selection`), and a scan that
 /// applies the ignore files above the root up to the root of its repository and
 /// never lists the metadata of a version control system, a run over the
-/// changed files (`--changed`, `--since`, `--diff`), and a document of the files
-/// that fit a budget of tokens (`--token-budget`).
-pub const FEATURES: [&str; 8] = [
+/// changed files (`--changed`, `--since`, `--diff`), a document of the files
+/// that fit a budget of tokens (`--token-budget`), and a run that keeps to its
+/// project (`--keep-to-project`).
+pub const FEATURES: [&str; 9] = [
     "files_from",
     "progress",
     "include_document",
@@ -43,6 +44,7 @@ pub const FEATURES: [&str; 8] = [
     "ignore_files_above",
     "changed",
     "token_budget",
+    "keep_to_project",
 ];
 
 impl VersionOutput {
@@ -85,7 +87,8 @@ mod tests {
                     "tree_selection",
                     "ignore_files_above",
                     "changed",
-                    "token_budget"
+                    "token_budget",
+                    "keep_to_project"
                 ],
             })
         );

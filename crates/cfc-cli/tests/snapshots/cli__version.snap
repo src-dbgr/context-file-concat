@@ -18,7 +18,8 @@ expression: "serde_json::to_string_pretty(&result).unwrap()"
     "tree_selection",
     "ignore_files_above",
     "changed",
-    "token_budget"
+    "token_budget",
+    "keep_to_project"
   ],
   "formats": [
     "plain",

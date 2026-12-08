@@ -10,7 +10,10 @@ use crate::files_from;
 use crate::output::OutputFile;
 use crate::version::VersionOutput;
 use cfc_core::token_counter::{count_tokens, TokenCountingWriter};
-use cfc_core::{on_one_line, CancellationToken, Concat, ConcatPlan, CoreError, Report, SkipReason};
+use cfc_core::{
+    on_one_line, Boundary, CancellationToken, Concat, ConcatPlan, CoreError, Place, Report,
+    SkipReason,
+};
 use cfc_interface::error::{ErrorKind, Failure};
 use cfc_interface::json::{ConcatOutput, PlanOutput, TokensOutput, Warning};
 use cfc_interface::summary;
@@ -61,7 +64,11 @@ pub fn concat(args: &ConcatArgs, context: &Context) -> Result<(), Failure> {
     // written to fails the run at once, not after the scan of a large project.
     let destination = match (args.output_file(), args.include_document, context.json) {
         (_, true, _) => None,
-        (Some(path), _, _) => Some(Destination::file(path)?),
+        (Some(path), _, _) => {
+            let project = &args.project;
+            let kept_to = project.keep_to_project.then_some(project.root.as_path());
+            Some(Destination::file(path, kept_to)?)
+        }
         (None, _, false) => Some(Destination::Stdout(io::stdout().lock())),
         // The JSON has standard output, and nobody asked for the document: the run
         // still reads every file, to report what became of each and how large the
@@ -264,9 +271,14 @@ enum Destination {
 }
 
 impl Destination {
-    fn file(path: &Path) -> Result<Self, Failure> {
+    /// The file at `path`. `kept_to` is the project of a run that keeps to it
+    /// ([`stays_in_project`]).
+    fn file(path: &Path, kept_to: Option<&Path>) -> Result<Self, Failure> {
         // The path as a reader of the JSON can use it, wherever it runs.
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        if let Some(root) = kept_to {
+            stays_in_project(root, &path)?;
+        }
         match OutputFile::create(&path) {
             Ok(file) => Ok(Self::File { file, path }),
             Err(error) => Err(Failure::writing(&path, error)),
@@ -290,6 +302,66 @@ impl Destination {
             Self::File { path, .. } => Failure::writing(path, reason),
             Self::Stdout(_) | Self::Nowhere => Failure::writing_stdout(kind, reason),
         }
+    }
+}
+
+/// The output file of a run that keeps to its project: one that is written into
+/// the project stays in it, and is a file.
+///
+/// What a project holds is not trusted by such a run, and a link is followed
+/// where a document is written as where a file is read: a project that holds
+/// `context.txt -> ~/.profile` would have the document written over a file of
+/// its choice. So a `path` that is one of the project (`root`) and leads out of it
+/// (it is a link out of the project, or lies behind one) is refused, before
+/// anything is created; where it leads is judged by the rule the run reads by
+/// ([`Boundary`]). So is one that is there and no file (a FIFO, a device), which
+/// could hold its writer as it holds a reader. A file outside the project is
+/// where its caller wants the document, and no concern of this.
+fn stays_in_project(root: &Path, path: &Path) -> Result<(), Failure> {
+    let mut project = Boundary::new();
+    let Ok(resolved_root) = project.add(root).map(Path::to_path_buf) else {
+        // No directory to keep to: the run says what is wrong with it.
+        return Ok(());
+    };
+    // Written into the project: as the path is spelled, or as the file system
+    // resolves the directory it names. (After a `..` the spelling says nothing.)
+    let spelled_into_project = !path
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+        && (path.starts_with(&resolved_root)
+            || std::path::absolute(root).is_ok_and(|root| path.starts_with(root)));
+    let directory_in_project = path
+        .parent()
+        .and_then(|directory| directory.canonicalize().ok())
+        .is_some_and(|directory| directory.starts_with(&resolved_root));
+    if !spelled_into_project && !directory_in_project {
+        return Ok(());
+    }
+    match project.locate(path) {
+        Place::Outside => Err(Failure::new(
+            ErrorKind::OutsideProject,
+            format!(
+                "The output file leads out of the project, and the run keeps to its project \
+                 (--keep-to-project): {}",
+                path.display()
+            ),
+        )
+        .about(path)),
+        Place::Inside(file)
+            if std::fs::metadata(&file).is_ok_and(|entry| !entry.is_file() && !entry.is_dir()) =>
+        {
+            Err(Failure::new(
+                ErrorKind::NotAFile,
+                format!(
+                    "The output file is neither a file nor a directory, and the run keeps to \
+                     its project (--keep-to-project): {}",
+                    path.display()
+                ),
+            )
+            .about(path))
+        }
+        // In the project, or not there yet.
+        _ => Ok(()),
     }
 }
 
@@ -539,7 +611,7 @@ mod tests {
         // A file whose reader went away (a named pipe) is a file that could not be
         // written: only standard output ends a command quietly.
         let dir = tempfile::tempdir().unwrap();
-        let file = Destination::file(&dir.path().join("out.txt")).unwrap();
+        let file = Destination::file(&dir.path().join("out.txt"), None).unwrap();
         let failed = file.write_failure(io::ErrorKind::BrokenPipe, "closed");
         assert_eq!(failed.kind, ErrorKind::Write);
         assert!(failed.path.is_some());
