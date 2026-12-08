@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Documentation
+
+- The README names the fifth way to use CFC: the extension [CFC LLM Context for VS Code](https://marketplace.visualstudio.com/items?itemName=src-dbgr.cfc-llm-context), which runs `cfc` from the Explorer as the JetBrains plugin does from the Project view.
+
 ## [0.9.0] - 2026-12-08
 
 ### Highlights
