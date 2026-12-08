@@ -15,8 +15,7 @@ default-members = [".", "crates/cfc-core", "crates/cfc-interface", "crates/cfc-c
 resolver = "2"
 
 # What all packages of the workspace share. The bundle metadata of the application
-# (`[package.metadata.bundle]`, below) names its version itself; scripts/release.sh
-# sets both.
+# (`[package.metadata.bundle]`, below) names its version itself; keep the two the same.
 [workspace.package]
 version = "0.9.0"
 edition = "2021"
