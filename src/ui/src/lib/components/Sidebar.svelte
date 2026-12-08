@@ -2,6 +2,7 @@
   import { onDestroy, untrack } from "svelte";
   import { appState, patternFilter } from "$lib/stores/app";
   import { HostDraft } from "$lib/modules/hostDraft";
+  import ChangedFilesControls from "$lib/components/ChangedFilesControls.svelte";
   import { post } from "$lib/services/backend";
   import { COMMON_IGNORE_PATTERNS } from "$lib/config";
   import { t } from "$lib/i18n";
@@ -203,6 +204,8 @@
     />
     {$t("sidebar.caseSensitive")}
   </label>
+
+  <ChangedFilesControls />
 </div>
 
 <div class="panel ignore-patterns-panel">

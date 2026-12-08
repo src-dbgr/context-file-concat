@@ -44,6 +44,15 @@ export const appState = writable<AppState>({
     remove_empty_directories: false,
     output_directory: null,
     output_filename: "output.txt",
+    token_budget: null,
+  },
+  changed_files: {
+    enabled: false,
+    since: "",
+    include_diff: false,
+    is_pending: false,
+    error: null,
+    summary: null,
   },
 });
 

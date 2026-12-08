@@ -3,6 +3,7 @@
 //! It manages the application state, handles events from the WebView (IPC messages),
 //! and sends updates back to the UI. It acts as the "controller" in an MVC-like pattern.
 
+pub mod changed_files;
 #[cfg(test)]
 mod command_contract_tests;
 pub mod commands;
@@ -218,6 +219,9 @@ impl Command {
             Self::ClearPreviewState => at_once(move || c::clear_preview_state(proxy, state)),
             Self::GeneratePreview => at_once(move || c::generate_preview(proxy, state)),
             Self::CancelGeneration => at_once(move || c::cancel_generation(proxy, state)),
+            Self::SetChangedFiles(settings) => {
+                at_once(move || c::set_changed_files(settings, proxy, state))
+            }
         }
     }
 }
@@ -267,7 +271,13 @@ fn script_for(event: &UserEvent) -> serde_json::Result<String> {
         UserEvent::ShowGeneratedContent {
             document,
             token_count,
-        } => generated_content_script(document.text(), *token_count, document.id())?,
+            summary,
+        } => generated_content_script(
+            document.text(),
+            *token_count,
+            document.id(),
+            summary.as_ref(),
+        )?,
         UserEvent::OutputSize(notice) => {
             format!("window.outputSizeNotice({});", json(notice)?)
         }
@@ -302,6 +312,7 @@ fn generated_content_script(
     text: &str,
     token_count: usize,
     document_id: u64,
+    summary: Option<&events::GenerationSummary>,
 ) -> serde_json::Result<String> {
     use std::io::Write;
 
@@ -310,7 +321,10 @@ fn generated_content_script(
     script.extend_from_slice(b"window.showGeneratedContent(");
     serde_json::to_writer(&mut script, text)?;
     // Writing into a `Vec` cannot fail.
-    let _ = write!(script, ", {token_count}, {document_id});");
+    let _ = write!(script, ", {token_count}, {document_id}, ");
+    // `null` for a document without one.
+    serde_json::to_writer(&mut script, &summary)?;
+    script.extend_from_slice(b");");
     // JSON is UTF-8, and so is everything else that was written.
     String::from_utf8(script).map_err(serde::ser::Error::custom)
 }

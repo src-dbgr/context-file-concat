@@ -17,6 +17,59 @@ pub(super) fn notice_text(notice: &StatusNotice) -> String {
         }
         StatusNotice::ScanFailed { reason } => format!("Scan failed: {reason}"),
         StatusNotice::GenerationCancelled => "Generation cancelled.".to_string(),
+        StatusNotice::ChangedFiles { changed: 0, .. } => "No changed files.".to_string(),
+        StatusNotice::ChangedFiles { changed, deleted } => {
+            let files = if *changed == 1 { "file" } else { "files" };
+            if *deleted == 0 {
+                format!("{changed} changed {files}.")
+            } else {
+                format!("{changed} changed {files}, {deleted} of them deleted.")
+            }
+        }
+        StatusNotice::ChangedFilesFailed { reason } => {
+            format!("Changed files not available: {reason}")
+        }
+        StatusNotice::GeneratedWithinBudget {
+            budget,
+            embedded,
+            over_budget,
+        } => {
+            let selected = embedded + over_budget;
+            let budget = short_token_count(*budget);
+            if *over_budget == 0 {
+                format!("Token budget {budget}: all {selected} selected files fit.")
+            } else {
+                format!(
+                    "Token budget {budget}: {over_budget} of {selected} selected files left out."
+                )
+            }
+        }
+    }
+}
+
+/// A number of tokens the short way where that is exact (`100k`, `1.5M`), as the
+/// field of the budget and the notice above a document write it
+/// (`formatTokenBudget` in the UI), so that the three say the same.
+fn short_token_count(tokens: u64) -> String {
+    let short = |unit: u64, name: &str| {
+        let (whole, rest) = (tokens / unit, tokens % unit);
+        if rest == 0 {
+            format!("{whole}{name}")
+        } else {
+            // The fraction without its trailing zeros: 1_500_000 is 1.5M.
+            let digits = unit.ilog10() as usize;
+            let fraction = format!("{rest:0digits$}");
+            format!("{whole}.{}{name}", fraction.trim_end_matches('0'))
+        }
+    };
+    // Millions with at most two digits behind the point: three would look like a
+    // group of thousands (`1.234M`), which the field does not read.
+    if tokens >= 1_000_000 && tokens.is_multiple_of(10_000) {
+        short(1_000_000, "M")
+    } else if tokens >= 1_000 && tokens.is_multiple_of(1_000) {
+        short(1_000, "k")
+    } else {
+        tokens.to_string()
     }
 }
 
@@ -84,10 +137,73 @@ mod tests {
                 "Scan failed: disk on fire",
             ),
             (StatusNotice::GenerationCancelled, "Generation cancelled."),
+            (
+                StatusNotice::ChangedFiles {
+                    changed: 0,
+                    deleted: 0,
+                },
+                "No changed files.",
+            ),
+            (
+                StatusNotice::ChangedFiles {
+                    changed: 1,
+                    deleted: 0,
+                },
+                "1 changed file.",
+            ),
+            (
+                StatusNotice::ChangedFiles {
+                    changed: 5,
+                    deleted: 2,
+                },
+                "5 changed files, 2 of them deleted.",
+            ),
+            (
+                StatusNotice::ChangedFilesFailed {
+                    reason: "no repository".to_string(),
+                },
+                "Changed files not available: no repository",
+            ),
+            (
+                StatusNotice::GeneratedWithinBudget {
+                    budget: 100_000,
+                    embedded: 12,
+                    over_budget: 0,
+                },
+                "Token budget 100k: all 12 selected files fit.",
+            ),
+            (
+                StatusNotice::GeneratedWithinBudget {
+                    budget: 100_000,
+                    embedded: 12,
+                    over_budget: 28,
+                },
+                "Token budget 100k: 28 of 40 selected files left out.",
+            ),
         ];
 
         for (notice, expected) in cases {
             assert_eq!(notice_text(&notice), expected);
+        }
+    }
+
+    #[test]
+    fn a_budget_is_written_as_its_field_writes_it() {
+        for (tokens, written) in [
+            (1, "1"),
+            (999, "999"),
+            (1000, "1k"),
+            (1500, "1500"),
+            (100_000, "100k"),
+            (1_000_000, "1M"),
+            (1_500_000, "1.5M"),
+            (1_234_000, "1234k"),
+            (1_230_000, "1.23M"),
+            (1_050_000, "1.05M"),
+            (1_234_567, "1234567"),
+            (200_000_000, "200M"),
+        ] {
+            assert_eq!(short_token_count(tokens), written);
         }
     }
 

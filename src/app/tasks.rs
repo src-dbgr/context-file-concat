@@ -16,7 +16,8 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::events::UserEvent;
+use super::changed_files::{start_changed_files_query, GitChangeLister};
+use super::events::{GenerationSummary, UserEvent};
 use super::filtering::{self, auto_expand_for_matches};
 use super::proxy::EventProxy;
 use super::selection::selected_files_in_tree_order;
@@ -31,9 +32,9 @@ use crate::config::{AppConfig, ConfigSnapshot};
 
 use crate::utils::language::language_of;
 use cfc_core::{
-    is_blank, token_counter, CancellationToken, ContentSearch, ContentSearchRequest, CoreError,
-    DirectoryScanner, FileHandler, FileItem, Format, GenerationRequest, Header, ScanProgress,
-    ScanRequest, SearchEngine,
+    is_blank, token_counter, CancellationToken, ChangedFiles, Concat, ContentSearch,
+    ContentSearchRequest, CoreError, DirectoryScanner, FileHandler, FileItem, Format,
+    GenerationRequest, Header, ScanProgress, ScanRequest, SearchEngine, TreeScope,
 };
 
 //================================================================================================//
@@ -51,6 +52,24 @@ pub trait ContentGenerator: Send + Sync {
         tree_ignore_patterns: HashSet<String>,
         use_relative_paths: bool,
     ) -> impl Future<Output = Result<String, CoreError>> + Send;
+}
+
+/// What a run of the facade of the core has made, see [`DocumentRunner`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOutput {
+    /// The document.
+    pub document: String,
+    /// The tokens of the document, if the run has counted them (a run with a
+    /// budget has, to fit the files).
+    pub tokens: Option<u64>,
+    /// What the document is made of, for a run with a budget of tokens.
+    pub summary: Option<GenerationSummary>,
+}
+
+/// A trait abstracting a generation that goes the whole way through the facade of
+/// the core ([`FacadeRun`]).
+pub trait DocumentRunner: Send + Sync {
+    fn run(&self, run: FacadeRun) -> impl Future<Output = Result<RunOutput, CoreError>> + Send;
 }
 
 /// The outcome of a directory scan: the items found and the ignore patterns that matched.
@@ -159,6 +178,45 @@ impl ContentGenerator for RealContentGenerator {
             |_| {},
         )
         .await
+    }
+}
+
+/// Runs the facade of the core (`cfc_core::Concat`) on Tokio's blocking pool.
+pub struct RealDocumentRunner {
+    pub cancellation: CancellationToken,
+    /// A document larger than this many bytes is not built ([`MAX_OUTPUT_SIZE`]).
+    pub max_output_size: u64,
+}
+impl DocumentRunner for RealDocumentRunner {
+    async fn run(&self, run: FacadeRun) -> Result<RunOutput, CoreError> {
+        let mut concat = Concat::new(run.root)
+            .ignore(run.ignore_patterns)
+            .only_files(run.files)
+            // As for every document of the application: a selected binary file has
+            // a block with a marker.
+            .binary_markers(true)
+            .tree(run.include_tree)
+            .tree_scope(TreeScope::Selection)
+            .tree_ignore(run.tree_ignore_patterns)
+            .relative_paths(run.use_relative_paths)
+            .max_file_size(run.max_file_size)
+            .max_output_size(self.max_output_size)
+            .format(OUTPUT_FORMAT)
+            // The local time, read now: the generation begins with this call.
+            .header(Header::local_now())
+            .cancel_with(self.cancellation.clone());
+        if let Some(changes) = run.changes {
+            concat = concat.changed(changes);
+        }
+        if let Some(budget) = run.token_budget {
+            concat = concat.token_budget(budget);
+        }
+        let output = concat.run_async().await?;
+        Ok(RunOutput {
+            tokens: output.report.tokens,
+            summary: GenerationSummary::of(&output.report),
+            document: output.document,
+        })
     }
 }
 
@@ -326,6 +384,134 @@ impl GenerationPlan {
     }
 }
 
+/// A generation that is asked for more than the selection as it is: a document of
+/// the changed files, or one that fits a budget of tokens. Both are rules of the
+/// core that its facade applies (`cfc_core::Concat::changed`,
+/// `cfc_core::Concat::token_budget`), so such a generation is a run of the facade,
+/// with everything the application has decided as its options. Any other generation
+/// goes the way it always went ([`GenerationPlan`]).
+///
+/// The run is given the selected files by name. It scans no more of the project
+/// than leads to them, and the tree of its document is that of the files it
+/// embeds (`TreeScope::Selection`), as for the other front ends of the core: a
+/// document that was narrowed down to what has changed or to what fits does not
+/// begin with the tree of everything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FacadeRun {
+    pub root: PathBuf,
+    /// The selected files in the order of the tree. For a run over the changed
+    /// files also the files that are gone: they have no row to select, and the
+    /// document names them in its list of changes (and shows them in the diff).
+    pub files: Vec<PathBuf>,
+    /// The ignore patterns of the configuration.
+    pub ignore_patterns: HashSet<String>,
+    pub include_tree: bool,
+    pub tree_ignore_patterns: HashSet<String>,
+    pub use_relative_paths: bool,
+    /// Files larger than this many bytes are not inlined into the output.
+    pub max_file_size: u64,
+    /// Which changes, for a run over the changed files.
+    pub changes: Option<ChangedFiles>,
+    /// The most tokens the document may hold.
+    pub token_budget: Option<u64>,
+    /// What the selected files would weigh in a document, in bytes, told from the
+    /// sizes of the scan. With a budget the document may be much smaller.
+    pub estimated_size: u64,
+}
+
+impl FacadeRun {
+    /// The run for what is selected in `state` right now; `None` if a generation
+    /// is asked for nothing but the selection (no changed files, no budget).
+    pub fn of(state: &AppState) -> Option<Self> {
+        let config = state.config();
+        let changes = state.changed_files_settings().request();
+        let token_budget = config.token_budget;
+        if changes.is_none() && token_budget.is_none() {
+            return None;
+        }
+        let items = state.full_file_list();
+        let estimated_size = FileHandler::estimate_output_size(
+            items
+                .iter()
+                .filter(|item| state.selected_files.contains(&item.path)),
+            None,
+            config.max_file_size_bytes(),
+            OUTPUT_FORMAT,
+        );
+        let mut files = selected_files_in_tree_order(items, &state.selected_files);
+        if changes.is_some() {
+            if let Some(answer) = state.changed_files_answer() {
+                files.extend(answer.deleted().iter().cloned());
+            }
+        }
+        Some(Self {
+            root: PathBuf::from(&state.current_path),
+            files,
+            ignore_patterns: config.ignore_patterns.clone(),
+            include_tree: config.include_tree_by_default,
+            tree_ignore_patterns: config.tree_ignore_patterns.clone(),
+            use_relative_paths: config.use_relative_paths,
+            max_file_size: config.max_file_size_bytes(),
+            changes,
+            token_budget,
+            estimated_size,
+        })
+    }
+}
+
+/// The task of a generation that runs the facade of the core ([`FacadeRun`]): the
+/// counterpart of [`generation_task`], with the same rules about its `token`.
+///
+/// The tokens of a document that was fitted into a budget are those the run has
+/// counted; any other document is counted here, as ever.
+pub async fn facade_generation_task<P, R, T>(
+    proxy: P,
+    state: SharedState,
+    runner: R,
+    tokenizer: T,
+    token: GenerationToken,
+    run: FacadeRun,
+) where
+    P: EventProxy,
+    R: DocumentRunner + 'static,
+    T: Tokenizer + 'static,
+{
+    let _generation_guard = GenerationGuard {
+        state: &state,
+        proxy: &proxy,
+        token: &token,
+    };
+
+    let outcome = match runner.run(run).await {
+        Ok(output) => {
+            let document = Arc::new(output.document);
+            let token_count = match output.tokens {
+                Some(tokens) => Some(usize::try_from(tokens).unwrap_or(usize::MAX)),
+                None => tokenizer.count_tokens(document.clone()).await,
+            };
+            match token_count {
+                Some(token_count) => Ok(GeneratedOutput {
+                    document,
+                    token_count,
+                    summary: output.summary,
+                }),
+                None => Err(CoreError::Cancelled),
+            }
+        }
+        Err(e) => Err(e),
+    };
+
+    publish_generation_outcome(outcome, &proxy, &state, &token);
+}
+
+/// What a generation that came to its end has to show.
+struct GeneratedOutput {
+    document: Arc<String>,
+    token_count: usize,
+    /// See [`UserEvent::ShowGeneratedContent`].
+    summary: Option<GenerationSummary>,
+}
+
 /// The main asynchronous task for generating the concatenated file content.
 ///
 /// `plan` says what is generated (see [`GenerationPlan`]); the task does not read the
@@ -388,7 +574,11 @@ pub async fn generation_task<P, G, T>(
             // event that shows it and with the state that keeps it for saving.
             let document = Arc::new(content);
             match tokenizer.count_tokens(document.clone()).await {
-                Some(token_count) => Ok((document, token_count)),
+                Some(token_count) => Ok(GeneratedOutput {
+                    document,
+                    token_count,
+                    summary: None,
+                }),
                 None => Err(CoreError::Cancelled),
             }
         }
@@ -403,12 +593,18 @@ pub async fn generation_task<P, G, T>(
 /// The core says what went wrong; what to do about it is the application's to say.
 /// A document beyond the limit is the one failure with an advice of its own: the
 /// limit is [`MAX_OUTPUT_SIZE`], a whole number of mebibytes, and the way out is a
-/// smaller selection.
+/// smaller selection. A budget of tokens that the document does not fit without
+/// any file is the other: the way out is a larger budget, or a document without
+/// its tree.
 fn generation_error_message(error: &CoreError) -> String {
     match error {
         CoreError::OutputTooLarge { limit } => format!(
             "The output would be larger than {} MiB. Select fewer files.",
             limit / (1024 * 1024)
+        ),
+        CoreError::TokenBudgetTooSmall { budget, needed } => format!(
+            "The token budget of {budget} tokens is too small: the document takes {needed} \
+             tokens before its first file. Raise the budget or leave out the directory tree."
         ),
         other => core_error_message(other),
     }
@@ -438,21 +634,35 @@ fn core_error_message(error: &CoreError) -> String {
 /// (`AppState::complete_generation`), so that a save can write it without the UI
 /// sending it back.
 fn publish_generation_outcome<P: EventProxy>(
-    outcome: Result<(Arc<String>, usize), CoreError>,
+    outcome: Result<GeneratedOutput, CoreError>,
     proxy: &P,
     state: &SharedState,
     token: &GenerationToken,
 ) {
     let mut state_guard = state.lock();
     match outcome {
-        Ok((text, token_count)) => {
+        Ok(GeneratedOutput {
+            document: text,
+            token_count,
+            summary,
+        }) => {
             let Some(document) = state_guard.complete_generation(token, text) else {
                 tracing::debug!("Discarding the outcome of an outdated generation.");
                 return;
             };
+            // What a budget has left out is said where the user looks first, and
+            // in full beside the document.
+            if let Some(summary) = &summary {
+                state_guard.status = StatusNotice::GeneratedWithinBudget {
+                    budget: summary.token_budget,
+                    embedded: summary.embedded_files,
+                    over_budget: summary.over_budget_files,
+                };
+            }
             proxy.send_event(UserEvent::ShowGeneratedContent {
                 document,
                 token_count,
+                summary,
             });
         }
         // A cancelled generation never gets past the check: cancelling is what cancels
@@ -946,7 +1156,14 @@ fn complete_scan<P: EventProxy>(state: &SharedState, proxy: &P, token: &ScanToke
     s.status = StatusNotice::IndexingComplete {
         visible_items: s.filtered_file_list().len(),
     };
-    send_snapshot(proxy, &s);
+    if s.changed_files_settings().enabled {
+        // The list is another one, and so may be what has changed: git is asked
+        // again, as the content search is repeated. The question announces itself
+        // with a state update, which is the one that reports the scan as complete.
+        start_changed_files_query(&mut s, proxy.clone(), state.clone(), GitChangeLister);
+    } else {
+        send_snapshot(proxy, &s);
+    }
 }
 
 /// Starts a proactive, two-phase scan of `path`, replacing the scan that is running
