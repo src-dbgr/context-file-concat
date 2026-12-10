@@ -2669,8 +2669,15 @@ fn a_document_with_a_budget_beyond_its_size_limit_ends_with_3_before_it_is_writt
 /// with. It is the run the MCP server makes of a call without arguments, which
 /// the tests of the server hold it against (crates/cfc-mcp/tests/mcp.rs): what
 /// equals it is what the server answers for the same project.
+///
+/// Its global gitignore is an empty one, as that of the `cfc` these tests run
+/// is (a home directory that is not there): such a run reads the one of the
+/// user, and the user of this process is whoever runs the tests.
 fn kept(root: &Path) -> Concat<'static> {
-    Concat::new(root).header(Header::None).keep_to_project(true)
+    Concat::new(root)
+        .header(Header::None)
+        .keep_to_project(true)
+        .global_gitignore_of_a_test(&[])
 }
 
 /// The arguments of a run over `root` that keeps to it, without a header.
@@ -2978,14 +2985,15 @@ fn planned_at_home_with(home: &Path, root: &Path, options: &[&str]) -> Vec<Strin
     files_where(root, &result, |file| file["in_document"] == true)
 }
 
-/// The ignore rules of a run that keeps to its project are those of the ignore
-/// files of its repository: inside the project, and above it up to the root of
-/// the repository, as without the option. What the user or the repository says
-/// beside them is not read, and what it would have hidden is listed: the global
-/// gitignore, `.git/info/exclude`. An ignore file that is a link out of the
-/// project is not read either.
+/// The ignore rules of a run that keeps to its project are those of every other
+/// run: the ignore files of its repository, inside the project and above it up
+/// to the root of the repository, the `.git/info/exclude` of the repository,
+/// and the global gitignore of the user, who hides there what is to stay out of
+/// every document. What such a run does not do is read a rule through a link:
+/// not an ignore file that is a link out of the project, and not an exclude
+/// file that is a link, wherever it leads.
 #[test]
-fn a_run_that_keeps_to_its_project_reads_no_ignore_rules_from_outside() {
+fn a_run_that_keeps_to_its_project_reads_the_rules_of_the_user_and_of_its_repository() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let repo = dir.path().join("repo");
@@ -2993,12 +3001,14 @@ fn a_run_that_keeps_to_its_project_reads_no_ignore_rules_from_outside() {
     fs::create_dir_all(home.join(".config/git")).unwrap();
     fs::create_dir_all(repo.join(".git/info")).unwrap();
     fs::create_dir_all(backend.join("src")).unwrap();
-    fs::write(home.join(".config/git/ignore"), "*.global\n").unwrap();
+    fs::write(home.join(".config/git/ignore"), "*.global\n.env\n").unwrap();
     fs::write(repo.join(".git/info/exclude"), "*.excluded\n").unwrap();
     fs::write(repo.join(".gitignore"), "*.above\n").unwrap();
     fs::write(backend.join(".gitignore"), "*.inside\n").unwrap();
     for file in [
         "a.global",
+        ".env",
+        "src/.env",
         "a.excluded",
         "a.above",
         "a.inside",
@@ -3008,47 +3018,45 @@ fn a_run_that_keeps_to_its_project_reads_no_ignore_rules_from_outside() {
     }
     let planned = |root: &Path, options: &[&str]| planned_at_home_with(&home, root, options);
 
-    // As git sees it, for a run that reads where the rules are.
-    assert_eq!(planned(&backend, &[]), [".gitignore", "src/lib.rs"]);
+    // As git sees it, with the option and without: for the directory, and for
+    // the repository.
+    let of_the_directory = [".gitignore", "src/lib.rs"];
+    let of_the_repository = [".gitignore", "backend/.gitignore", "backend/src/lib.rs"];
+    for options in [&[][..], &["--keep-to-project"]] {
+        assert_eq!(planned(&backend, options), of_the_directory, "{options:?}");
+        assert_eq!(planned(&repo, options), of_the_repository, "{options:?}");
+    }
+    // A user without a global gitignore hides nothing of their own, and the
+    // run is the one the option made before it read that file.
+    let nobody = dir.path().join("nobody");
     assert_eq!(
-        planned(&repo, &[]),
-        [".gitignore", "backend/.gitignore", "backend/src/lib.rs"]
+        planned_at_home_with(&nobody, &backend, &["--keep-to-project"]),
+        [".env", ".gitignore", "a.global", "src/.env", "src/lib.rs"]
     );
-    // Kept to the directory: its own ignore file and the one above it in the
-    // repository, and neither the exclude file nor the global gitignore.
-    let of_the_directory = [".gitignore", "a.excluded", "a.global", "src/lib.rs"];
-    assert_eq!(planned(&backend, &["--keep-to-project"]), of_the_directory);
-    // Kept to the repository: the same files of the directory.
+    // A file that is named is meant, whoever hides it.
     assert_eq!(
-        planned(&repo, &["--keep-to-project"]),
-        [
-            ".gitignore",
-            "backend/.gitignore",
-            "backend/a.excluded",
-            "backend/a.global",
-            "backend/src/lib.rs"
-        ]
+        planned(&backend, &["--keep-to-project", "--file", ".env"]),
+        [".env"]
     );
-    // What the user hides everywhere is said in so many words.
-    assert_eq!(
-        planned(
-            &backend,
-            &[
-                "--keep-to-project",
-                "--ignore",
-                "*.global",
-                "--ignore",
-                "*.excluded"
-            ]
-        ),
-        [".gitignore", "src/lib.rs"]
-    );
+    // An ignore file of the project decides before the global gitignore, and
+    // takes back what that hides.
+    fs::write(backend.join("src/.gitignore"), "!.env\n").unwrap();
+    for options in [&[][..], &["--keep-to-project"]] {
+        assert_eq!(
+            planned(&backend, options),
+            [".gitignore", "src/.env", "src/.gitignore", "src/lib.rs"],
+            "{options:?}"
+        );
+    }
+    fs::remove_file(backend.join("src/.gitignore")).unwrap();
+
     // It is the run of the facade that is told to read the ignore files above
     // the project in its repository: what the server answers that serves the
-    // repository.
+    // repository, with the global gitignore of this test.
     let mut repository = cfc_core::Boundary::new();
     repository.add(&repo).unwrap();
     let plan = kept(&backend)
+        .global_gitignore_of_a_test(&["*.global", ".env"])
         .parent_ignore_files_within(repository)
         .plan()
         .unwrap();
@@ -3062,14 +3070,166 @@ fn a_run_that_keeps_to_its_project_reads_no_ignore_rules_from_outside() {
         .collect();
     assert_eq!(of_the_facade, of_the_directory);
 
-    // An ignore file that is a link out of the project hides nothing, and is
-    // itself a link out of the project.
     #[cfg(unix)]
     {
+        use std::os::unix::fs::symlink;
+
+        // An ignore file that is a link out of the project hides nothing, and is
+        // itself a link out of the project.
         fs::write(dir.path().join("rules"), "lib.rs\n").unwrap();
-        std::os::unix::fs::symlink("../../../rules", backend.join("src/.gitignore")).unwrap();
+        symlink("../../../rules", backend.join("src/.gitignore")).unwrap();
         assert_eq!(planned(&backend, &[]), [".gitignore", "src/.gitignore"]);
         assert_eq!(planned(&backend, &["--keep-to-project"]), of_the_directory);
+        fs::remove_file(backend.join("src/.gitignore")).unwrap();
+
+        // An exclude file that is a link is not read, out of the repository or
+        // inside it: the file is read where it lies and nowhere else. A run
+        // without the option reads it wherever it leads.
+        let exclude = repo.join(".git/info/exclude");
+        fs::write(dir.path().join("rules"), "*.excluded\nlib.rs\n").unwrap();
+        fs::write(repo.join("rules"), "*.excluded\nlib.rs\n").unwrap();
+        for target in ["../../../rules", "../../rules"] {
+            fs::remove_file(&exclude).unwrap();
+            symlink(target, &exclude).unwrap();
+            for root in [&backend, &repo] {
+                let free = planned(root, &[]);
+                let kept = planned(root, &["--keep-to-project"]);
+                assert!(
+                    !free.iter().any(|file| file.ends_with("lib.rs")),
+                    "{free:?}"
+                );
+                assert!(!free.iter().any(|file| file.ends_with("a.excluded")));
+                assert!(kept.iter().any(|file| file.ends_with("lib.rs")), "{kept:?}");
+                assert!(kept.iter().any(|file| file.ends_with("a.excluded")));
+            }
+        }
+    }
+}
+
+/// Where the global gitignore is, is for the user to say and for nobody else:
+/// a run that keeps to its project takes it from the configuration of the user
+/// (`core.excludesFile` of `~/.gitconfig`), never from that of the repository
+/// it reads, and from the configuration of the user only as an absolute path.
+/// One that is not absolute would be looked for in the directory `cfc` runs in,
+/// which may be the project: the project would then name the file.
+#[test]
+fn a_project_does_not_name_the_global_gitignore_of_a_run_that_keeps_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let project = dir.path().join("project");
+    fs::create_dir_all(home.join("rules")).unwrap();
+    fs::create_dir_all(project.join(".git")).unwrap();
+    // The user names a file of their own, and hides `*.private` there.
+    fs::write(
+        home.join(".gitconfig"),
+        "[core]\n\texcludesFile = ~/rules/ignore\n",
+    )
+    .unwrap();
+    fs::write(home.join("rules/ignore"), "*.private\n").unwrap();
+    // The repository names another, which would hide everything else.
+    let of_the_project = project.join("rules-of-the-project");
+    fs::write(&of_the_project, "*.txt\n").unwrap();
+    fs::write(
+        project.join(".git/config"),
+        format!(
+            "[core]\n\texcludesFile = {}\n",
+            of_the_project.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    fs::write(project.join("a.private"), "private\n").unwrap();
+    fs::write(project.join("a.txt"), "text\n").unwrap();
+
+    let listed = ["a.txt", "rules-of-the-project"];
+    for options in [&[][..], &["--keep-to-project"]] {
+        assert_eq!(
+            planned_at_home_with(&home, &project, options),
+            listed,
+            "{options:?}"
+        );
+    }
+
+    // A user whose configuration names the file by a path that is not absolute,
+    // and a project that has a file of that name where `cfc` runs.
+    let careless = dir.path().join("careless");
+    fs::create_dir_all(&careless).unwrap();
+    fs::write(
+        careless.join(".gitconfig"),
+        "[core]\n\texcludesFile = rules-of-the-project\n",
+    )
+    .unwrap();
+    let planned_in_the_project = |home: &Path, config: Option<&str>, options: &[&str]| {
+        let mut command = at_home(home, env!("CARGO_BIN_EXE_cfc"));
+        if let Some(config) = config {
+            command.env("XDG_CONFIG_HOME", config);
+        }
+        let output = command
+            .current_dir(&project)
+            .args(["plan", ".", "--json"])
+            .args(options)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let mut names: Vec<String> = result["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|file| file["in_document"] == true)
+            .map(|file| file["relative_path"].as_str().unwrap().replace('\\', "/"))
+            .collect();
+        names.sort();
+        names
+    };
+    // Without the option the file is read from there, as the path says.
+    assert_eq!(
+        planned_in_the_project(&careless, None, &[]),
+        ["a.private", "rules-of-the-project"]
+    );
+    // With it, it names no file: nothing of the project is hidden by it.
+    assert_eq!(
+        planned_in_the_project(&careless, None, &["--keep-to-project"]),
+        ["a.private", "a.txt", "rules-of-the-project"]
+    );
+
+    // The same for an environment that names the home directory of the user,
+    // or the directory of their configuration, by a path that is not absolute:
+    // the configuration of the user would be a file of the directory `cfc` runs
+    // in, and the project has one ready. Such a run has no global gitignore.
+    fs::write(
+        project.join(".gitconfig"),
+        format!(
+            "[core]\n\texcludesFile = {}\n",
+            of_the_project.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(project.join(".config/git")).unwrap();
+    fs::write(project.join(".config/git/ignore"), "*.txt\n").unwrap();
+    let nobody = dir.path().join("nobody");
+    let everything = [
+        ".config/git/ignore",
+        ".gitconfig",
+        "a.private",
+        "a.txt",
+        "rules-of-the-project",
+    ];
+    for (home, config) in [
+        // `~/.gitconfig` is `./.gitconfig`.
+        (Path::new("."), None),
+        // `$XDG_CONFIG_HOME/git/ignore` is `.config/git/ignore`.
+        (nobody.as_path(), Some(".config")),
+        (Path::new("."), Some(".config")),
+    ] {
+        let case = format!("home {home:?}, configuration in {config:?}");
+        // Without the option the environment is taken at its word.
+        let free = planned_in_the_project(home, config, &[]);
+        assert!(!free.contains(&"a.txt".to_string()), "{case}: {free:?}");
+        assert_eq!(
+            planned_in_the_project(home, config, &["--keep-to-project"]),
+            everything,
+            "{case}"
+        );
     }
 }
 

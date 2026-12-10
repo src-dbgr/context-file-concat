@@ -25,6 +25,11 @@ default = []
 # work runs on Tokio's blocking pool (src/tokio_api.rs, the only file that names
 # Tokio).
 tokio = ["dep:tokio"]
+# For the tests of the crates of this workspace, and for nothing else: a run can
+# be given a global gitignore in the place of the one of the user
+# (`Concat::global_gitignore_of_a_test`), so that what a test lists does not
+# depend on the machine it runs on. No build that is shipped has it.
+test-support = []
 # `Serialize` and `Deserialize` for the values a caller passes on: `FileItem`,
 # `ScanProgress`, `Format`, `SkipReason` and the report of a run (`Report`,
 # `ReportedFile`). The way to structured output: there is no JSON document format.

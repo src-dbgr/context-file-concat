@@ -51,6 +51,10 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+# The facade of the tests is given its global gitignore
+# (`Concat::global_gitignore_of_a_test`): a run that keeps to its project reads the
+# one of the user, and a test must not depend on who runs it.
+cfc-core = { workspace = true, features = ["test-support"] }
 # The repositories of the tests of a run over the changed files.
 cfc-test-support.workspace = true
 insta.workspace = true

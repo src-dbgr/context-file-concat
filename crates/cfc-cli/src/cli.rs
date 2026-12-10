@@ -223,9 +223,10 @@ pub struct ProjectArgs {
     /// trusted: a symbolic link that leads out of ROOT is left out and reported
     /// (link_out_of_project), a FIFO, socket or device is not opened
     /// (special_file), nothing of .git, .hg, .svn or .jj is read even if it is
-    /// named (vcs_metadata), and of the ignore rules only the .gitignore and
-    /// .ignore files of the repository apply (not the global gitignore, not
-    /// .git/info/exclude). With --changed git reads no configuration of the
+    /// named (vcs_metadata), and no ignore file is read through a link that
+    /// leads out (the .gitignore and .ignore files of the repository apply,
+    /// its .git/info/exclude where that is a regular file, and the global
+    /// gitignore of the user). With --changed git reads no configuration of the
     /// user and runs no filter of the repository. An --output in ROOT is not
     /// written through a link out of it. See docs/cli.md
     #[arg(long, help_heading = "Selection")]

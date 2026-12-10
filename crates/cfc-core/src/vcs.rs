@@ -178,6 +178,31 @@ pub(crate) fn exclude_file(repository: &Path) -> Option<PathBuf> {
     located_exclude_file(repository).map(|(file, _)| file)
 }
 
+/// The exclude file of the repository at `repository` for a reader that keeps to
+/// the project ([`Concat::keep_to_project`](crate::Concat::keep_to_project)):
+/// `.git/info/exclude`, if it is kept in the working tree itself. That is a
+/// regular file `exclude` in a directory `info` in a directory `.git`, none of
+/// them a symbolic link (or, on Windows, a junction): the file is then one that
+/// lies where its path says, below `repository`. `None` for everything else,
+/// which is not looked at any further:
+///
+/// - a `.git` that is a file (a linked worktree, a submodule) names a directory
+///   elsewhere, and such a reader does not follow it there;
+/// - a link on the way may lead anywhere, and what a scan then lists would tell
+///   what the file at its end says, pattern by pattern.
+///
+/// Three looks at entries by their names, without following a link; one for a
+/// directory that has no `.git`.
+pub(crate) fn exclude_file_kept_in_place(repository: &Path) -> Option<PathBuf> {
+    let file_type = |path: &Path| Some(path.symlink_metadata().ok()?.file_type());
+    let dot_git = repository.join(GIT);
+    let info = dot_git.join("info");
+    let exclude = info.join("exclude");
+    // `is_dir` and `is_file` are `false` for a link, whatever it leads to.
+    (file_type(&dot_git)?.is_dir() && file_type(&info)?.is_dir() && file_type(&exclude)?.is_file())
+        .then_some(exclude)
+}
+
 /// What the `.git` entry of a working tree is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GitEntry {

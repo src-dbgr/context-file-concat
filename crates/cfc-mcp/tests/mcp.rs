@@ -53,14 +53,22 @@ thread_local! {
     /// if it is to be another than that of the tests.
     static PATH_OF_THE_NEXT_SERVER: std::cell::RefCell<Option<std::ffi::OsString>> =
         const { std::cell::RefCell::new(None) };
+    /// The home directory of the user the next server a test starts on this
+    /// thread runs as, if it is to have one: where its global gitignore is.
+    static HOME_OF_THE_NEXT_SERVER: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 impl Client {
     /// Starts the server with `arguments`, without the handshake.
     fn spawn(arguments: &[&std::ffi::OsStr]) -> Self {
-        // What the git the server asks reads of a home directory is the same on
-        // every machine: nothing.
-        let mut command = cfc_test_support::repository::at_no_home(env!("CARGO_BIN_EXE_cfc-mcp"));
+        // What the server and the git it asks read of a home directory is the
+        // same on every machine: nothing, or what the test has put there.
+        let program = env!("CARGO_BIN_EXE_cfc-mcp");
+        let mut command = match HOME_OF_THE_NEXT_SERVER.with(|home| home.borrow_mut().take()) {
+            Some(home) => cfc_test_support::repository::at_home(&home, program),
+            None => cfc_test_support::repository::at_no_home(program),
+        };
         // And, for a test that says so, with more programs to be found.
         if let Some(path) = PATH_OF_THE_NEXT_SERVER.with(|path| path.borrow_mut().take()) {
             command.env("PATH", path);
@@ -325,8 +333,15 @@ impl Fixture {
 
 /// The run of the facade a tool call without arguments is compared with: what the
 /// server makes of the defaults.
+///
+/// Its global gitignore is an empty one, as that of the servers these tests
+/// start is (a home directory that is not there): such a run reads the one of
+/// the user, and the user of this process is whoever runs the tests.
 fn facade(root: &Path) -> Concat<'static> {
-    Concat::new(root).header(Header::None).keep_to_project(true)
+    Concat::new(root)
+        .header(Header::None)
+        .keep_to_project(true)
+        .global_gitignore_of_a_test(&[])
 }
 
 /// A value as JSON that is the same on every machine: the temporary directory is
@@ -762,6 +777,91 @@ fn every_served_directory_is_served() {
     client
         .call("plan", json!({"root": fixture.base}))
         .failed("outside_project");
+}
+
+/// What the user who runs the server hides everywhere stays out of what the
+/// server answers: the global gitignore of that user decides, as it does for
+/// `cfc`, and so does the `.git/info/exclude` of a repository the server serves.
+/// A project names neither: the configuration of its repository is not asked
+/// where the global file is, and an exclude file that is a link is not read.
+#[test]
+fn the_global_gitignore_of_the_user_and_the_exclude_file_hide_what_they_name() {
+    let fixture = Fixture::new();
+    let home = fixture.base.join("home");
+    let repo = fixture.served().join("repo");
+    let backend = repo.join("backend");
+    fs::create_dir_all(home.join(".config/git")).unwrap();
+    fs::create_dir_all(repo.join(".git/info")).unwrap();
+    fs::create_dir_all(&backend).unwrap();
+    fs::write(home.join(".config/git/ignore"), ".env\n").unwrap();
+    fs::write(repo.join(".git/info/exclude"), "*.local\n").unwrap();
+    // The repository says the global file is another one: it is not asked.
+    fs::write(fixture.outside().join("rules"), "*.rs\n").unwrap();
+    fs::write(
+        repo.join(".git/config"),
+        format!(
+            "[core]\n\texcludesFile = {}\n",
+            fixture
+                .outside()
+                .join("rules")
+                .to_string_lossy()
+                .replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    fs::write(repo.join(".env"), "TOKEN=hunter2\n").unwrap();
+    fs::write(backend.join(".env"), "TOKEN=hunter2\n").unwrap();
+    fs::write(backend.join("notes.local"), "mine\n").unwrap();
+    fs::write(backend.join("app.rs"), "fn app() {}\n").unwrap();
+
+    HOME_OF_THE_NEXT_SERVER.with(|next| *next.borrow_mut() = Some(home.clone()));
+    let mut client = fixture.client();
+    let result = client.call("concat", json!({"root": "repo/backend"}));
+    let (texts, summary) = result.succeeded();
+    assert_eq!(embedded(summary), ["app.rs"]);
+    assert!(!texts[0].contains("hunter2") && !texts[0].contains(".env"));
+    let result = client.call("plan", json!({"root": "repo"}));
+    assert_eq!(embedded(result.succeeded().1), ["backend/app.rs"]);
+    // Switched off with the other ignore files, and a file that is named is
+    // taken, as ever.
+    let result = client.call(
+        "plan",
+        json!({"root": "repo/backend", "use_ignore_files": false}),
+    );
+    assert_eq!(
+        embedded(result.succeeded().1),
+        [".env", "app.rs", "notes.local"]
+    );
+    let result = client.call("plan", json!({"root": "repo/backend", "files": [".env"]}));
+    assert_eq!(embedded(result.succeeded().1), [".env"]);
+
+    // An exclude file that is a link is not read, wherever it leads: what the
+    // server lists tells nothing about the file at its end.
+    #[cfg(unix)]
+    {
+        fs::remove_file(repo.join(".git/info/exclude")).unwrap();
+        std::os::unix::fs::symlink(
+            fixture.outside().join("rules"),
+            repo.join(".git/info/exclude"),
+        )
+        .unwrap();
+        for root in ["repo", "repo/backend"] {
+            let result = client.call("plan", json!({"root": root}));
+            let listed = embedded(result.succeeded().1).join(" ");
+            assert!(listed.contains("app.rs"), "{root}: {listed}");
+            assert!(listed.contains("notes.local"), "{root}: {listed}");
+            assert!(!listed.contains(".env"), "{root}: {listed}");
+        }
+    }
+    let ended = client.close();
+    assert!(ended.status.success(), "{}", ended.stderr);
+
+    // A server of a user without a global gitignore lists the file.
+    let mut client = fixture.client();
+    let result = client.call("plan", json!({"root": "repo/backend"}));
+    assert!(embedded(result.succeeded().1).contains(&".env"));
+    let ended = client.close();
+    assert!(ended.status.success(), "{}", ended.stderr);
 }
 
 /// A project below the root of its repository is seen as git sees it: the ignore

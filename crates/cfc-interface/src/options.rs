@@ -207,9 +207,10 @@ pub fn changed_files(
 /// there, as far as the files of the repository say: what the `.gitignore` of
 /// the repository hides is hidden in a directory of it. The files are read by the
 /// rule of such a run, each only if it is a regular file inside the repository
-/// or a link to one, and nothing above the repository is read; what the user or
-/// the repository says elsewhere (the global gitignore, `.git/info/exclude`)
-/// is not read either. The files of the run stay those of the project: this
+/// or a link to one, and nothing above the repository is read. The
+/// `.git/info/exclude` of the repository decides as well, where it is a regular
+/// file there with no link on the way to it, and so does the global gitignore
+/// of the user, as in every run. The files of the run stay those of the project: this
 /// widens nothing but where ignore rules come from, and where git is asked for
 /// the changed files ([`RunOptions::changed`]).
 ///
@@ -494,7 +495,12 @@ mod tests {
                 }),
                 ..RunOptions::new(repo.join("sub"))
             };
-            let report = options.to_concat(&never()).run().unwrap().report;
+            let report = options
+                .to_concat(&never())
+                .global_gitignore_of_a_test(&[])
+                .run()
+                .unwrap()
+                .report;
             report.embedded().count()
         };
         assert_eq!(embedded(None), 2);
@@ -528,7 +534,12 @@ mod tests {
                 parent_ignore_files_within,
                 ..RunOptions::new(repo.join("sub"))
             };
-            let report = options.to_concat(&never()).run().unwrap().report;
+            let report = options
+                .to_concat(&never())
+                .global_gitignore_of_a_test(&[])
+                .run()
+                .unwrap()
+                .report;
             report.embedded().count()
         };
         assert_eq!(embedded(None), 2);
@@ -548,7 +559,12 @@ mod tests {
                 keep_to_project,
                 ..RunOptions::new(&root)
             };
-            options.to_concat(&never()).run().unwrap().document
+            options
+                .to_concat(&never())
+                .global_gitignore_of_a_test(&[])
+                .run()
+                .unwrap()
+                .document
         };
         assert!(document(false).contains("not of this project"));
         assert!(!document(true).contains("not of this project"));
