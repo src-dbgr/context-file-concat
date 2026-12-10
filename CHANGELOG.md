@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-10
+
+### Highlights
+
+- **A run that keeps to its project applies the user's global gitignore and `.git/info/exclude`.** `cfc --keep-to-project`, every call of `cfc-mcp` and the editor plugins on a project that is not trusted read neither until now, so what a user hides everywhere (`.env`, the files of an editor) was listed and embedded in the document of exactly the projects they trust least. Both are read now. The project has no say in where the global gitignore is: its place is taken from the configuration of the user alone, and `.git/info/exclude` is read only as a regular file where the repository keeps it, through no link.
+- **A document of such a run can only get smaller**: an ignore rule hides an entry and does nothing else, so a run lists and opens nothing it would not have before. `--ignore` patterns passed to make up for the missing rules still work and are no longer needed.
+- **Documentation**: the README names the extension CFC LLM Context for VS Code as the fifth way to use CFC, and the repository has a `CONTRIBUTING.md`, a `SECURITY.md`, forms for issues and a template for pull requests.
+
 ### Changed
 
 - **`cfc --keep-to-project` and the MCP server apply the global gitignore of the user, and `.git/info/exclude`.** A run that keeps to its project (`cfc --keep-to-project`, every call of `cfc-mcp`, the editor plugins on a project that is not trusted; `Concat::keep_to_project` in the core) read neither, so what a user hides everywhere (`.env`, the files of an editor) was listed and embedded in the document of exactly the projects they trust least, unless it was passed with `--ignore`. Both are read now, by one rule of the core:
@@ -413,7 +421,8 @@
 - Professional release pipeline with automated builds
 - Platform-specific icons (ICO, ICNS, PNG)
 
-[Unreleased]: https://github.com/src-dbgr/context-file-concat/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/src-dbgr/context-file-concat/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/src-dbgr/context-file-concat/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/src-dbgr/context-file-concat/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/src-dbgr/context-file-concat/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/src-dbgr/context-file-concat/compare/v0.6.0...v0.7.0

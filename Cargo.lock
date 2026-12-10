@@ -525,7 +525,7 @@ checksum = "6d43a04d8753f35258c91f8ec639f792891f748a1edbd759cf1dcea3382ad83c"
 
 [[package]]
 name = "cfc-cli"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "cfc-core",
  "cfc-interface",
@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "cfc-core"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "bpe",
  "cfc-test-support",
@@ -567,7 +567,7 @@ dependencies = [
 
 [[package]]
 name = "cfc-interface"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "cfc-core",
  "cfc-test-support",
@@ -579,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "cfc-mcp"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "cfc-core",
  "cfc-interface",
@@ -597,7 +597,7 @@ dependencies = [
 
 [[package]]
 name = "cfc-test-support"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "libc",
  "tracing-subscriber",
@@ -725,7 +725,7 @@ checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
 name = "context-file-concat"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "cfc-core",
