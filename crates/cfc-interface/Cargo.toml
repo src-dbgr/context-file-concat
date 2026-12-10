@@ -33,6 +33,10 @@ serde.workspace = true
 schemars = { workspace = true, optional = true }
 
 [dev-dependencies]
+# The facade of the tests is given its global gitignore
+# (`Concat::global_gitignore_of_a_test`): a run that keeps to its project reads the
+# one of the user, and a test must not depend on who runs it.
+cfc-core = { workspace = true, features = ["test-support"] }
 cfc-test-support.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

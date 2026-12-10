@@ -42,7 +42,14 @@ tokio = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 anyhow = "1.0"
-ignore = "0.4"
+# ignore is pinned: where a run that keeps to its project finds the global gitignore
+# of the user is what this version reads (`gitconfig_excludes_path`: `~/.gitconfig`,
+# `$XDG_CONFIG_HOME/git/config`, `$XDG_CONFIG_HOME/git/ignore`), which the
+# documentation names and which crates/cfc-core/src/ignore_files.rs guards
+# (`the_place_is_the_users`: no place a project could name). A version that reads
+# more (`GIT_CONFIG_GLOBAL`, an include) needs that guard and docs/cli.md,
+# docs/mcp.md looked at again.
+ignore = "=0.4.23"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 chrono = "0.4"

@@ -333,8 +333,15 @@ impl Fixture {
 
 /// The run of the facade a tool call without arguments is compared with: what the
 /// server makes of the defaults.
+///
+/// Its global gitignore is an empty one, as that of the servers these tests
+/// start is (a home directory that is not there): such a run reads the one of
+/// the user, and the user of this process is whoever runs the tests.
 fn facade(root: &Path) -> Concat<'static> {
-    Concat::new(root).header(Header::None).keep_to_project(true)
+    Concat::new(root)
+        .header(Header::None)
+        .keep_to_project(true)
+        .global_gitignore_of_a_test(&[])
 }
 
 /// A value as JSON that is the same on every machine: the temporary directory is

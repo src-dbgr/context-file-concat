@@ -338,8 +338,8 @@ pub struct DirectoryScanner {
     /// directories above the project.
     parent_ignore_files_within: Option<Boundary>,
     /// A global gitignore in the place of the one of the user, for tests, which
-    /// must not depend on the machine they run on. No other build has the field.
-    #[cfg(test)]
+    /// must not depend on the machine they run on. Only a test sets it
+    /// ([`with_global_gitignore`](Self::with_global_gitignore)).
     global_gitignore: Option<ignore::gitignore::Gitignore>,
     /// Files larger than this many bytes are not listed.
     max_file_size: u64,
@@ -925,7 +925,6 @@ impl DirectoryScanner {
             respect_ignore_files: true,
             keep_to_project: false,
             parent_ignore_files_within: None,
-            #[cfg(test)]
             global_gitignore: None,
             max_file_size: DEFAULT_MAX_FILE_SIZE,
             progress_throttle: PROGRESS_UPDATE_THROTTLE,
@@ -1030,40 +1029,33 @@ impl DirectoryScanner {
         self
     }
 
-    /// The global gitignore a test gave this scanner; none in every other build.
+    /// The global gitignore a test gave this scanner; none for every other.
     fn given_global_gitignore(&self) -> Option<ignore::gitignore::Gitignore> {
-        #[cfg(test)]
-        {
-            self.global_gitignore.clone()
-        }
-        #[cfg(not(test))]
-        {
-            None
-        }
+        self.global_gitignore.clone()
     }
 
-    /// The global gitignore of a scan that keeps to its project: that of the user
+    /// The global gitignore of a scan that keeps to its project: the one a test
+    /// gave the scanner, and otherwise that of the user
     /// ([`global_gitignore_of_the_user`](crate::ignore_files::global_gitignore_of_the_user)).
-    /// In the tests of this crate it is the one a test gave the scanner, and an
-    /// empty one otherwise: what a test lists must not depend on what the
-    /// machine it runs on hides.
+    /// In the tests of this crate "otherwise" is an empty one: what a test lists
+    /// must not depend on what the machine it runs on hides.
     fn global_gitignore_of_a_kept_scan(&self) -> ignore::gitignore::Gitignore {
-        #[cfg(test)]
-        {
-            self.global_gitignore
-                .clone()
-                .unwrap_or_else(ignore::gitignore::Gitignore::empty)
-        }
-        #[cfg(not(test))]
-        {
-            crate::ignore_files::global_gitignore_of_the_user()
-        }
+        self.global_gitignore.clone().unwrap_or_else(|| {
+            #[cfg(test)]
+            {
+                ignore::gitignore::Gitignore::empty()
+            }
+            #[cfg(not(test))]
+            {
+                crate::ignore_files::global_gitignore_of_the_user()
+            }
+        })
     }
 
     /// A scanner that takes `global` for the global gitignore of the user, whose
     /// file it does not look at: what a test lists is then the same on every
     /// machine.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn with_global_gitignore(mut self, global: ignore::gitignore::Gitignore) -> Self {
         self.global_gitignore = Some(global);
         self

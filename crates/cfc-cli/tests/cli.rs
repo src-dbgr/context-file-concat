@@ -2669,8 +2669,15 @@ fn a_document_with_a_budget_beyond_its_size_limit_ends_with_3_before_it_is_writt
 /// with. It is the run the MCP server makes of a call without arguments, which
 /// the tests of the server hold it against (crates/cfc-mcp/tests/mcp.rs): what
 /// equals it is what the server answers for the same project.
+///
+/// Its global gitignore is an empty one, as that of the `cfc` these tests run
+/// is (a home directory that is not there): such a run reads the one of the
+/// user, and the user of this process is whoever runs the tests.
 fn kept(root: &Path) -> Concat<'static> {
-    Concat::new(root).header(Header::None).keep_to_project(true)
+    Concat::new(root)
+        .header(Header::None)
+        .keep_to_project(true)
+        .global_gitignore_of_a_test(&[])
 }
 
 /// The arguments of a run over `root` that keeps to it, without a header.
@@ -3045,12 +3052,11 @@ fn a_run_that_keeps_to_its_project_reads_the_rules_of_the_user_and_of_its_reposi
 
     // It is the run of the facade that is told to read the ignore files above
     // the project in its repository: what the server answers that serves the
-    // repository. (The facade of this process has the home directory of
-    // whoever runs the tests, so what only the global gitignore of the test
-    // hides is left out of the comparison.)
+    // repository, with the global gitignore of this test.
     let mut repository = cfc_core::Boundary::new();
     repository.add(&repo).unwrap();
     let plan = kept(&backend)
+        .global_gitignore_of_a_test(&["*.global", ".env"])
         .parent_ignore_files_within(repository)
         .plan()
         .unwrap();
@@ -3061,7 +3067,6 @@ fn a_run_that_keeps_to_its_project_reads_the_rules_of_the_user_and_of_its_reposi
             let below = file.strip_prefix(&backend).unwrap();
             below.to_string_lossy().replace('\\', "/")
         })
-        .filter(|file| !file.ends_with(".global") && !file.ends_with(".env"))
         .collect();
     assert_eq!(of_the_facade, of_the_directory);
 
@@ -3153,8 +3158,12 @@ fn a_project_does_not_name_the_global_gitignore_of_a_run_that_keeps_to_it() {
         "[core]\n\texcludesFile = rules-of-the-project\n",
     )
     .unwrap();
-    let planned_in_the_project = |options: &[&str]| {
-        let output = at_home(&careless, env!("CARGO_BIN_EXE_cfc"))
+    let planned_in_the_project = |home: &Path, config: Option<&str>, options: &[&str]| {
+        let mut command = at_home(home, env!("CARGO_BIN_EXE_cfc"));
+        if let Some(config) = config {
+            command.env("XDG_CONFIG_HOME", config);
+        }
+        let output = command
             .current_dir(&project)
             .args(["plan", ".", "--json"])
             .args(options)
@@ -3167,21 +3176,61 @@ fn a_project_does_not_name_the_global_gitignore_of_a_run_that_keeps_to_it() {
             .unwrap()
             .iter()
             .filter(|file| file["in_document"] == true)
-            .map(|file| file["relative_path"].as_str().unwrap().to_string())
+            .map(|file| file["relative_path"].as_str().unwrap().replace('\\', "/"))
             .collect();
         names.sort();
         names
     };
     // Without the option the file is read from there, as the path says.
     assert_eq!(
-        planned_in_the_project(&[]),
+        planned_in_the_project(&careless, None, &[]),
         ["a.private", "rules-of-the-project"]
     );
     // With it, it names no file: nothing of the project is hidden by it.
     assert_eq!(
-        planned_in_the_project(&["--keep-to-project"]),
+        planned_in_the_project(&careless, None, &["--keep-to-project"]),
         ["a.private", "a.txt", "rules-of-the-project"]
     );
+
+    // The same for an environment that names the home directory of the user,
+    // or the directory of their configuration, by a path that is not absolute:
+    // the configuration of the user would be a file of the directory `cfc` runs
+    // in, and the project has one ready. Such a run has no global gitignore.
+    fs::write(
+        project.join(".gitconfig"),
+        format!(
+            "[core]\n\texcludesFile = {}\n",
+            of_the_project.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(project.join(".config/git")).unwrap();
+    fs::write(project.join(".config/git/ignore"), "*.txt\n").unwrap();
+    let nobody = dir.path().join("nobody");
+    let everything = [
+        ".config/git/ignore",
+        ".gitconfig",
+        "a.private",
+        "a.txt",
+        "rules-of-the-project",
+    ];
+    for (home, config) in [
+        // `~/.gitconfig` is `./.gitconfig`.
+        (Path::new("."), None),
+        // `$XDG_CONFIG_HOME/git/ignore` is `.config/git/ignore`.
+        (nobody.as_path(), Some(".config")),
+        (Path::new("."), Some(".config")),
+    ] {
+        let case = format!("home {home:?}, configuration in {config:?}");
+        // Without the option the environment is taken at its word.
+        let free = planned_in_the_project(home, config, &[]);
+        assert!(!free.contains(&"a.txt".to_string()), "{case}: {free:?}");
+        assert_eq!(
+            planned_in_the_project(home, config, &["--keep-to-project"]),
+            everything,
+            "{case}"
+        );
+    }
 }
 
 /// A run that keeps to a directory of a repository hides there what the ignore

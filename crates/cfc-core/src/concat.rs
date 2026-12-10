@@ -138,6 +138,10 @@ pub struct Concat<'a> {
     ignore_files: bool,
     keep_to_project: bool,
     parent_ignore_files_within: Option<Boundary>,
+    /// A global gitignore in the place of the one of the user; only a test sets
+    /// it (`global_gitignore_of_a_test`, behind the feature `test-support`).
+    #[cfg(feature = "test-support")]
+    global_gitignore: Option<ignore::gitignore::Gitignore>,
     include_patterns: HashSet<String>,
     only_files: Option<Vec<PathBuf>>,
     /// Tells what has changed, for a run over the changed files.
@@ -181,6 +185,8 @@ impl<'a> Concat<'a> {
             ignore_files: true,
             keep_to_project: false,
             parent_ignore_files_within: None,
+            #[cfg(feature = "test-support")]
+            global_gitignore: None,
             include_patterns: HashSet::new(),
             only_files: None,
             changed: None,
@@ -309,6 +315,23 @@ impl<'a> Concat<'a> {
     /// project that is changed while the run reads it.
     pub fn keep_to_project(mut self, keep: bool) -> Self {
         self.keep_to_project = keep;
+        self
+    }
+
+    /// For the tests of this workspace: `patterns` (lines of a gitignore) are the
+    /// global gitignore of this run, and the file of the user is not looked at.
+    /// What a test lists is then the same on every machine, whatever the user who
+    /// runs the tests hides everywhere. No build that is shipped has this.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn global_gitignore_of_a_test(mut self, patterns: &[&str]) -> Self {
+        let mut builder = ignore::gitignore::GitignoreBuilder::new("");
+        for pattern in patterns {
+            builder
+                .add_line(None, pattern)
+                .expect("a pattern of a test is one");
+        }
+        self.global_gitignore = Some(builder.build().expect("patterns of a test"));
         self
     }
 
@@ -739,6 +762,8 @@ impl<'a> Concat<'a> {
             ignore_files,
             keep_to_project,
             parent_ignore_files_within,
+            #[cfg(feature = "test-support")]
+            global_gitignore,
             include_patterns,
             only_files,
             changed,
@@ -861,6 +886,10 @@ impl<'a> Concat<'a> {
             .with_max_file_size(max_file_size);
         if let Some(readable) = parent_ignore_files_within {
             scanner = scanner.with_parent_ignore_files_within(readable);
+        }
+        #[cfg(feature = "test-support")]
+        if let Some(global) = global_gitignore {
+            scanner = scanner.with_global_gitignore(global);
         }
         let mut scan = |request: &ScanRequest| {
             let listing = scanner.scan(request, &cancellation, |progress| {

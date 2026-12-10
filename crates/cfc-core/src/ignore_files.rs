@@ -55,7 +55,9 @@
 //!   (`.git/config`) is never read for it, and git is not run to find it. One
 //!   thing of the place is refused: a path that is not absolute would be looked
 //!   for below the directory the process runs in, which may be the project, so
-//!   such a setting names no file here. What the file says is the user's own
+//!   such a setting names no file here, and neither does an environment whose
+//!   home directory or `XDG_CONFIG_HOME` is not absolute (the configuration
+//!   itself would be read from the project). What the file says is the user's own
 //!   list of what is to stay out of everything (`.env`, the files of an editor);
 //!   not reading it would embed exactly those files in the document of a
 //!   project the user does not trust.
@@ -221,9 +223,48 @@ impl Excludes {
 /// not set). No configuration of a repository is read and git is not run, so a
 /// project cannot name the file. The file is the user's and is read wherever it
 /// is, through a link as well.
+///
+/// All of that holds only where the environment names absolute places
+/// ([`the_place_is_the_users`]); where it does not, there is no global
+/// gitignore for such a scan, and the log says so.
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn global_gitignore_of_the_user() -> Gitignore {
-    global_gitignore_at(ignore::gitignore::gitconfig_excludes_path())
+    #[allow(deprecated)] // The home directory the `ignore` crate asks for.
+    let home = std::env::home_dir();
+    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME");
+    if !the_place_is_the_users(home.as_deref(), xdg_config_home.as_deref()) {
+        tracing::warn!(
+            "The global gitignore is not read by a run that keeps to its project: the home \
+             directory or XDG_CONFIG_HOME is not an absolute path."
+        );
+        return Gitignore::empty();
+    }
+    let path = ignore::gitignore::gitconfig_excludes_path();
+    if path.as_ref().is_some_and(|path| !path.is_absolute()) {
+        tracing::warn!(
+            "The global gitignore is not read by a run that keeps to its project: \
+             core.excludesFile of the user is not an absolute path."
+        );
+    }
+    global_gitignore_at(path)
+}
+
+/// `true` if the places the configuration of the user is read from are the
+/// user's whatever directory the process runs in: the home directory is known
+/// and absolute, and `XDG_CONFIG_HOME` is not set, empty (which is not set, to
+/// git and to the `ignore` crate) or absolute.
+///
+/// The `ignore` crate opens `<home>/.gitconfig` and
+/// `$XDG_CONFIG_HOME/git/config` as they are named. With `HOME=.` or
+/// `XDG_CONFIG_HOME=.config` those are files of the directory the process runs
+/// in, which may be the project: the project would then say where the global
+/// gitignore is. An environment like that is nobody's wish, and such a scan does
+/// not go by it. (That crate, in the version this workspace pins, reads nothing
+/// else to find the file: not `GIT_CONFIG_GLOBAL`, no included file.)
+fn the_place_is_the_users(home: Option<&Path>, xdg_config_home: Option<&std::ffi::OsStr>) -> bool {
+    home.is_some_and(Path::is_absolute)
+        && xdg_config_home
+            .is_none_or(|directory| directory.is_empty() || Path::new(directory).is_absolute())
 }
 
 /// The rules of the global gitignore at `path`, for a scan that keeps to its
@@ -1947,5 +1988,36 @@ mod tests {
         assert!(global_gitignore_at(Some(dir.path().join("missing"))).is_empty());
         assert!(global_gitignore_at(Some(dir.path().to_path_buf())).is_empty());
         assert!(global_gitignore_at(None).is_empty());
+    }
+
+    /// Where the configuration of the user is looked for has to be a place of
+    /// the user: a home directory or an `XDG_CONFIG_HOME` that is not absolute
+    /// names a directory below the one the process runs in.
+    #[test]
+    fn a_home_directory_that_is_not_absolute_is_no_place_of_the_user() {
+        use std::ffi::OsStr;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let config = home.join(".config");
+        assert!(the_place_is_the_users(Some(home), None));
+        assert!(the_place_is_the_users(Some(home), Some(OsStr::new(""))));
+        assert!(the_place_is_the_users(Some(home), Some(config.as_os_str())));
+
+        for relative in [".", "", "home", "../home"] {
+            assert!(!the_place_is_the_users(Some(Path::new(relative)), None));
+            assert!(!the_place_is_the_users(
+                Some(Path::new(relative)),
+                Some(config.as_os_str())
+            ));
+        }
+        for relative in [".", ".config", "../config"] {
+            assert!(!the_place_is_the_users(
+                Some(home),
+                Some(OsStr::new(relative))
+            ));
+        }
+        assert!(!the_place_is_the_users(None, None));
+        assert!(!the_place_is_the_users(None, Some(config.as_os_str())));
     }
 }

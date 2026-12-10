@@ -495,7 +495,12 @@ mod tests {
                 }),
                 ..RunOptions::new(repo.join("sub"))
             };
-            let report = options.to_concat(&never()).run().unwrap().report;
+            let report = options
+                .to_concat(&never())
+                .global_gitignore_of_a_test(&[])
+                .run()
+                .unwrap()
+                .report;
             report.embedded().count()
         };
         assert_eq!(embedded(None), 2);
@@ -529,7 +534,12 @@ mod tests {
                 parent_ignore_files_within,
                 ..RunOptions::new(repo.join("sub"))
             };
-            let report = options.to_concat(&never()).run().unwrap().report;
+            let report = options
+                .to_concat(&never())
+                .global_gitignore_of_a_test(&[])
+                .run()
+                .unwrap()
+                .report;
             report.embedded().count()
         };
         assert_eq!(embedded(None), 2);
@@ -549,7 +559,12 @@ mod tests {
                 keep_to_project,
                 ..RunOptions::new(&root)
             };
-            options.to_concat(&never()).run().unwrap().document
+            options
+                .to_concat(&never())
+                .global_gitignore_of_a_test(&[])
+                .run()
+                .unwrap()
+                .document
         };
         assert!(document(false).contains("not of this project"));
         assert!(!document(true).contains("not of this project"));
