@@ -177,6 +177,14 @@ mod tests {
         names
     }
 
+    /// The files a scan of the project at `root` lists, keeping to it or not,
+    /// below `root`, with `/`, sorted.
+    fn files(root: &Path, keep: bool) -> Vec<String> {
+        let mut items = scan(root, keep).items;
+        items.retain(|item| !item.is_directory);
+        names(root, &items)
+    }
+
     fn write(root: &Path, file: &str, content: &str) {
         let path = root.join(file);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -303,26 +311,161 @@ mod tests {
         );
     }
 
-    /// The rules git keeps in its own directory are no rules of a run that keeps
-    /// to its project: a worktree keeps that directory elsewhere.
+    /// The exclude file of a repository is an ignore file of a run that keeps to
+    /// its project where the repository keeps it in its working tree: a regular
+    /// file `.git/info/exclude`. It decides for the repository the project is,
+    /// for one inside the project, and after the `.gitignore` files, as for git.
     #[test]
-    fn what_git_keeps_beside_the_project_is_not_read() {
+    fn the_exclude_file_in_the_working_tree_is_read() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("project");
-        let git = ".git";
         write(&root, "a.txt", "a\n");
         write(&root, "private.txt", "p\n");
-        write(&root, &format!("{git}/info/exclude"), "private.txt\n");
-        write(&root, ".gitignore", &format!("{git}/\n"));
+        write(&root, "kept.log", "k\n");
+        write(&root, ".git/info/exclude", "private.txt\n*.log\n");
+        write(&root, ".gitignore", "!kept.log\n");
+        write(&root, "nested/.git/info/exclude", "local/\n");
+        write(&root, "nested/local/notes.txt", "n\n");
+        write(&root, "nested/private.txt", "p\n");
+        write(&root, "nested/b.txt", "b\n");
+        // A directory of that name elsewhere is none of the nested repository.
+        write(&root, "local/c.txt", "c\n");
 
-        assert_eq!(
-            names(&root, &scan(&root, false).items),
-            [".gitignore", "a.txt"]
-        );
-        assert_eq!(
-            names(&root, &scan(&root, true).items),
-            [".gitignore", "a.txt", "private.txt"]
-        );
+        let expected = [
+            ".gitignore",
+            "a.txt",
+            "kept.log",
+            "local/c.txt",
+            "nested/b.txt",
+        ];
+        assert_eq!(files(&root, false), expected);
+        assert_eq!(files(&root, true), expected);
+    }
+
+    /// The exclude file is read only where it lies: a `.git` that is a file names
+    /// a directory elsewhere (a linked worktree, a submodule), and a run that
+    /// keeps to its project does not follow it there, as it follows no link on
+    /// the way to the file. What such a file would have hidden is listed, and
+    /// nothing is told about what it says.
+    #[test]
+    fn an_exclude_file_that_is_kept_elsewhere_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let elsewhere = dir.path().join("elsewhere");
+        write(&root, "a.txt", "a\n");
+        write(&root, "private.txt", "p\n");
+        write(&elsewhere, "gitdir/info/exclude", "private.txt\n");
+        write(&elsewhere, "rules", "private.txt\n");
+        let listed = |keep: bool| files(&root, keep);
+
+        // The file of a worktree or a submodule.
+        let named = elsewhere.join("gitdir");
+        write(&root, ".git", &format!("gitdir: {}\n", named.display()));
+        assert_eq!(listed(false), ["a.txt"]);
+        assert_eq!(listed(true), ["a.txt", "private.txt"]);
+        std::fs::remove_file(root.join(".git")).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // The file, its directory or `.git` is a link: out of the project,
+            // or to a place inside it.
+            write(&root, "inside/rules", "private.txt\n");
+            write(&root, "inside/info/exclude", "private.txt\n");
+            let exclude = root.join(".git/info/exclude");
+            for target in [elsewhere.join("rules"), root.join("inside/rules")] {
+                std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+                symlink(&target, &exclude).unwrap();
+                assert_eq!(
+                    listed(false),
+                    ["a.txt", "inside/info/exclude", "inside/rules"]
+                );
+                assert_eq!(
+                    listed(true),
+                    [
+                        "a.txt",
+                        "inside/info/exclude",
+                        "inside/rules",
+                        "private.txt"
+                    ]
+                );
+                std::fs::remove_dir_all(root.join(".git")).unwrap();
+            }
+            for target in [elsewhere.join("gitdir/info"), root.join("inside/info")] {
+                std::fs::create_dir_all(root.join(".git")).unwrap();
+                symlink(&target, root.join(".git/info")).unwrap();
+                assert_eq!(
+                    listed(false),
+                    ["a.txt", "inside/info/exclude", "inside/rules"]
+                );
+                assert_eq!(
+                    listed(true),
+                    [
+                        "a.txt",
+                        "inside/info/exclude",
+                        "inside/rules",
+                        "private.txt"
+                    ]
+                );
+                std::fs::remove_dir_all(root.join(".git")).unwrap();
+            }
+            symlink(elsewhere.join("gitdir"), root.join(".git")).unwrap();
+            assert_eq!(
+                listed(false),
+                ["a.txt", "inside/info/exclude", "inside/rules"]
+            );
+            assert_eq!(
+                listed(true),
+                [
+                    "a.txt",
+                    "inside/info/exclude",
+                    "inside/rules",
+                    "private.txt"
+                ]
+            );
+        }
+    }
+
+    /// The global gitignore of the user decides for a run that keeps to its
+    /// project as for any other, and last: an ignore file of the project takes
+    /// back what it hides.
+    #[test]
+    fn the_global_gitignore_of_the_user_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        write(&root, "a.txt", "a\n");
+        write(&root, ".env", "KEY=1\n");
+        write(&root, "sub/.env", "KEY=2\n");
+        write(&root, "sub/.idea/workspace.xml", "<x/>\n");
+        write(&root, "shown/.env", "KEY=3\n");
+        write(&root, "shown/.gitignore", "!.env\n");
+        let global = || {
+            let mut builder = ignore::gitignore::GitignoreBuilder::new("");
+            for pattern in [".env", ".idea/"] {
+                builder.add_line(None, pattern).unwrap();
+            }
+            builder.build().unwrap()
+        };
+
+        for keep in [false, true] {
+            let mut items = DirectoryScanner::new(HashSet::new())
+                .with_global_gitignore(global())
+                .with_keep_to_project(keep)
+                .scan(
+                    &ScanRequest::project(&root, None),
+                    &CancellationToken::new(),
+                    |_| {},
+                )
+                .unwrap()
+                .items;
+            items.retain(|item| !item.is_directory);
+            assert_eq!(
+                names(&root, &items),
+                ["a.txt", "shown/.env", "shown/.gitignore"],
+                "keeping to the project: {keep}"
+            );
+        }
     }
 
     /// An ignore file that is a link out of the project is not read: its lines are

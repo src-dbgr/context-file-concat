@@ -978,12 +978,20 @@ impl DirectoryScanner {
     /// - An entry that is neither a file nor a directory (a FIFO, a socket, a
     ///   device, or a link to one) is not listed and not opened; the result names
     ///   it ([`ScanListing::special_files`]).
-    /// - Of the ignore files only the `.gitignore` and `.ignore` files inside the
-    ///   project are read, and none of them through a link that leads out of it.
-    ///   The global gitignore of the user and `.git/info/exclude` are not, and
-    ///   neither are the ignore files of the directories above the project, unless
-    ///   the caller says where the scan may read them
+    /// - Of the ignore files of the project the `.gitignore` and `.ignore` files
+    ///   inside it are read, none of them through a link that leads out of it, and
+    ///   the `.git/info/exclude` of a repository that begins in it, if that is a
+    ///   regular file with no link on the way (not the one of a linked worktree
+    ///   or a submodule, which is kept elsewhere). The ignore files of the
+    ///   directories above the project are read only if the caller says where
+    ///   the scan may read them
     ///   ([`with_parent_ignore_files_within`](Self::with_parent_ignore_files_within)).
+    /// - The global gitignore of the user is read, as by every scan: it is the
+    ///   user's list, not the project's. Its place is taken from the
+    ///   configuration of the user alone (`core.excludesFile` of `~/.gitconfig`
+    ///   or `$XDG_CONFIG_HOME/git/config`, else `$XDG_CONFIG_HOME/git/ignore`),
+    ///   never from that of a repository, and a path there that is not absolute
+    ///   names no file for such a scan.
     ///
     /// - A project root that lies in such metadata, is such a directory or leads
     ///   into one is not scanned: the scan fails with [`CoreError::VcsMetadata`].
@@ -1031,6 +1039,24 @@ impl DirectoryScanner {
         #[cfg(not(test))]
         {
             None
+        }
+    }
+
+    /// The global gitignore of a scan that keeps to its project: that of the user
+    /// ([`global_gitignore_of_the_user`](crate::ignore_files::global_gitignore_of_the_user)).
+    /// In the tests of this crate it is the one a test gave the scanner, and an
+    /// empty one otherwise: what a test lists must not depend on what the
+    /// machine it runs on hides.
+    fn global_gitignore_of_a_kept_scan(&self) -> ignore::gitignore::Gitignore {
+        #[cfg(test)]
+        {
+            self.global_gitignore
+                .clone()
+                .unwrap_or_else(ignore::gitignore::Gitignore::empty)
+        }
+        #[cfg(not(test))]
+        {
+            crate::ignore_files::global_gitignore_of_the_user()
         }
     }
 
@@ -1166,6 +1192,7 @@ impl DirectoryScanner {
                 request.project_root(),
                 project.clone(),
                 self.parent_ignore_files_within.as_ref(),
+                self.global_gitignore_of_a_kept_scan(),
             )),
         }
         .map(Arc::new);

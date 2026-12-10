@@ -285,13 +285,23 @@ impl<'a> Concat<'a> {
     ///   The root is no way around it: a run whose root is such a directory, lies
     ///   in one or leads into one fails with [`CoreError::VcsMetadata`], whether
     ///   the root exists or not.
-    /// - Of the ignore files ([`ignore_files`](Self::ignore_files)) only the
-    ///   `.gitignore` and `.ignore` files inside the project decide, and none of
-    ///   them through a link that leads out of it. The global gitignore of the user
-    ///   and `.git/info/exclude` are not read, and neither are the ignore files of
-    ///   the directories above the project, unless
+    /// - Of the ignore files of the project ([`ignore_files`](Self::ignore_files))
+    ///   the `.gitignore` and `.ignore` files inside it decide, none of them
+    ///   through a link that leads out of it, and the `.git/info/exclude` of a
+    ///   repository that begins in it, if that is a regular file with no link on
+    ///   the way to it (not the one of a linked worktree or a submodule, which
+    ///   is kept elsewhere). The ignore files of the directories above the
+    ///   project are not read, unless
     ///   [`parent_ignore_files_within`](Self::parent_ignore_files_within) says
     ///   where the run may read them.
+    /// - The global gitignore of the user decides as well, as in every run: what
+    ///   the user hides everywhere stays out of the document of a project they
+    ///   do not trust. It is the user's file, not the project's: its place is
+    ///   taken from the configuration of the user alone (`core.excludesFile` of
+    ///   `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, else
+    ///   `$XDG_CONFIG_HOME/git/ignore`), never from that of a repository, git is
+    ///   not run to find it, and a path there that is not absolute names no file
+    ///   for such a run. An ignore rule hides an entry and does nothing else.
     ///
     /// This is for a caller that reads a project on behalf of somebody who must not
     /// read anything else, such as a server that answers the requests of a program.
