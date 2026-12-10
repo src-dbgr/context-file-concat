@@ -1220,7 +1220,13 @@ fn asking_writes_no_index_and_runs_no_hook() {
     repository.write("touched.png", [0x89, b'P', b'N', b'G', 0, 1, 2]);
     repository.write("changed.txt", "one\n");
     repository.write("changed.png", [0x89, b'P', b'N', b'G', 0, 1, 2]);
-    repository.write("na\u{fc} \"me\".bin", [0u8, 1, 2, 3]);
+    // A binary file whose name is written in quotes where git is handed names on
+    // lines. Windows has no file with `"` in its name: the name is plain there.
+    let quoted = match cfg!(windows) {
+        true => "na\u{fc} me.bin",
+        false => "na\u{fc} \"me\".bin",
+    };
+    repository.write(quoted, [0u8, 1, 2, 3]);
     repository.commit_all("first");
     if too_old_to_keep_to_a_project(repository.root()) {
         return;
@@ -1240,7 +1246,7 @@ fn asking_writes_no_index_and_runs_no_hook() {
     repository.write("touched.txt", "same\n");
     touch(&root.join("touched.txt"));
     touch(&root.join("touched.png"));
-    touch(&root.join("na\u{fc} \"me\".bin"));
+    touch(&root.join(quoted));
     repository.write("changed.txt", "two\n");
     repository.write("changed.png", [0x89, b'P', b'N', b'G', 0, 3, 4]);
 

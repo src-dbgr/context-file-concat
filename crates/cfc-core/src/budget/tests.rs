@@ -1277,7 +1277,10 @@ mod changed {
                     .find(|file| file.skipped == Some(SkipReason::OverBudget))
                     .unwrap();
                 assert!(left.change.is_some());
-                assert!(output.document.contains("src/b.rs"));
+                // Under the path a document shows for it, which is written with
+                // the separator of the platform.
+                assert!(left.display_path.ends_with("b.rs"));
+                assert!(output.document.contains(&left.display_path));
                 assert_eq!(output.document.contains("b changed line 30"), diff);
                 assert_eq!(output.document.contains("-gone line 0"), diff);
                 let plan = run().token_budget(all - 1).plan().unwrap();
