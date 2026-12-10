@@ -59,18 +59,20 @@ Rust, in the root:
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-INSTA_UPDATE=no cargo test --locked --workspace
+INSTA_UPDATE=no cargo test --locked --workspace --no-fail-fast
 ```
 
 Clippy and the tests run on all three systems, the check of the formatting on Linux only. So do the next steps: a change to `cfc-core` also has to hold without its features and with all of them, and the documentation of the crates has to build without warnings:
 
 ```sh
 cargo clippy -p cfc-core --no-default-features --all-targets --locked -- -D warnings
-cargo test -p cfc-core --no-default-features --locked
+cargo test -p cfc-core --no-default-features --locked --no-fail-fast
 cargo clippy -p cfc-core --all-features --all-targets --locked -- -D warnings
-cargo test -p cfc-core --all-features --locked
+cargo test -p cfc-core --all-features --locked --no-fail-fast
 RUSTDOCFLAGS="-D warnings" cargo doc -p cfc-core -p cfc-interface -p cfc-cli -p cfc-mcp --no-deps --locked --all-features
 ```
+
+The tests run with `--no-fail-fast`: Cargo otherwise stops at the first test binary with a failure, and what the binaries after it would have found stays unseen.
 
 Some tests compare against snapshots ([insta](https://insta.rs)). CI refuses a snapshot that differs (`INSTA_UPDATE=no`). If the difference is intended, accept it with `cargo insta review` (`cargo install cargo-insta`) and commit the snapshot.
 

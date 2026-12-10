@@ -110,7 +110,7 @@ jobs:
       - name: Tests with snapshot verification
         env:
           INSTA_UPDATE: "no"
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace --no-fail-fast
       # A release holds its tag against the version of the workspace before it
       # builds, on each of these systems (release.yml). Read here the same way, and
       # held against the version as Cargo.toml spells it, so that a release is not
@@ -132,7 +132,7 @@ jobs:
         if: runner.os == 'Linux'
         env:
           INSTA_UPDATE: "no"
-        run: cargo test -p cfc-core --no-default-features --locked
+        run: cargo test -p cfc-core --no-default-features --locked --no-fail-fast
       - name: cfc-core without features names neither Tokio, serde nor chrono
         if: runner.os == 'Linux'
         run: |
@@ -157,7 +157,7 @@ jobs:
         if: runner.os == 'Linux'
         env:
           INSTA_UPDATE: "no"
-        run: cargo test -p cfc-core --all-features --locked
+        run: cargo test -p cfc-core --all-features --locked --no-fail-fast
       # The command line tool blocks, like the core it is made of: it needs no async
       # runtime, and neither does the library it shares with the MCP server
       # (cfc-interface), which knows no front end and brings none of theirs along.
