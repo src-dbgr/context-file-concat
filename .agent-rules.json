@@ -1,0 +1,10 @@
+{
+  "rules_version": "3.2.0",
+  "check_timeout_s": 300,
+  "protected_branches": [
+    "main",
+    "master"
+  ],
+  "check": "cargo fmt --all -- --check && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo test --locked --workspace",
+  "plan_approval": "reviewer"
+}
