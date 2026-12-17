@@ -51,7 +51,7 @@ verdicts over your impression. If `ar` is missing, do its steps by hand as descr
 3. **Start.** Working branch: the one from step 1, else the one the user names, else
    `git switch -c agent/<topic>`. Then `ar start --class <class>` (add `--ui` / `--perf` when
    they are affected; `--resume` when resuming; `--new` only for a different task on a branch
-   that already has a note; `--adopt` if uncommitted changes in the tree are your own). It refuses protected branches and records the baseline. If the task fixes a bug or performance problem: skill `diagnose` — show or measure
+   that already has a note; `--adopt` if the uncommitted changes are yours). It refuses protected branches and records the baseline. If the task fixes a bug or performance problem: skill `diagnose` — show or measure
    it with a command; the same command later proves the fix.
 4. **Plan.** *small*: one slice, its check command is `check`. *normal*: before building, name
    the slices and one check command per slice. *risky*: if goal, limits or acceptance cannot be
@@ -118,7 +118,7 @@ it in the report. Where a hook blocks one anyway, the user runs it (see above):
 - Force push or rewriting published history; merging into a branch other than your working
   branch.
 - Pushing to a protected branch (`protected_branches`, default `main`, `master`).
-- `git branch -D`; deleting a remote branch.
+- `git branch -D`; deleting a remote branch (via `ar cleanup`).
 - Discarding wholesale: `reset --hard`, `checkout -- .`, `restore .`, `clean -f`, `stash drop`.
   You may restore single files you changed yourself.
 - Release, publishing, deployment, store submission.

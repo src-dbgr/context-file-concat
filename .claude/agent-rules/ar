@@ -16,6 +16,8 @@
 #   ar report             commands run with exit codes, baseline, review, warnings (step 8)
 #   ar doctor             tools, hooks and configuration; prints the fix for each problem
 #   ar accept-gates       the USER confirms a deliberate change of hooks or .agent-rules.json
+#   ar cleanup [--apply] [--remote]   merged branches, their worktrees and notes; report only
+#                         without --apply; --remote also deletes them on GitHub (needs gh)
 #
 # State lives in the branch note (core, terms); nothing here is versioned or pushed.
 # Compatible with bash 3.2 (macOS). Needs git, jq, perl.
@@ -640,6 +642,220 @@ cmd_accept_gates() {
   echo "Current hooks and .agent-rules.json accepted (branch note of \"$branch\" and new branch notes)."
 }
 
+# --- cleanup: merged branches, their worktrees and notes ------------------------------------
+# A branch counts as merged only when deleting it loses nothing: its tip is the head of a merged
+# pull request of this repository into the default branch (GitHub keeps that commit and offers
+# "Restore branch"), or — locally only — its tip is already part of the default branch and the
+# branch has not moved for a day. Every other branch stays, with its reason. Squash merges are
+# found through the pull request, which `git branch --merged` cannot see. DESIGN §5.5.
+CLEAN_IDLE_H=24
+# rebuildable content that may sit ignored in a worktree without making it worth keeping
+CLEAN_REGEN='(^|/)(node_modules|target|dist|build|out|coverage|\.next|\.nuxt|\.turbo|\.gradle|\.cache|\.venv|venv|__pycache__|\.pytest_cache|\.mypy_cache|\.parcel-cache|\.svelte-kit|playwright-report|test-results|tmp)/?$'
+mtime_h() {  # hours since the newest of the given paths changed (missing paths ignored)
+  perl -e 'my $m; for (@ARGV) { my @s = stat $_ or next; $m = $s[9] if !defined $m || $s[9] > $m }
+           print defined $m ? int((time - $m) / 3600) : 999999' "$@"
+}
+urlseg() { printf '%s' "$1" | perl -pe 's/([^A-Za-z0-9\/._~-])/sprintf("%%%02X", ord($1))/ge'; }
+cl_say() { printf '%-13s %-8s %-44s %s\n' "$1" "$2" "$3" "$4"; }
+# tsv_get <file> <column> <value> <print column>: string comparison (awk compares "1.1" and
+# "1.10" as numbers otherwise)
+tsv_get() { V="$3" awk -F'\t' -v c="$2" -v p="$4" '($c "") == (ENVIRON["V"] "") { print $p; exit }' "$1"; }
+# Remove one branch note's own files, never the notes of branches nested below it (feat → feat/x).
+rm_note() {
+  local d="$1" s
+  [ -d "$d" ] || return 0
+  find "$d" -maxdepth 1 \( -type f -o -type l \) -exec rm -f {} + 2>/dev/null
+  for s in baseline out; do [ -d "$d/$s" ] && [ ! -e "$d/$s/start-commit" ] && rm -rf "${d:?}/$s"; done
+  rmdir "$d" 2>/dev/null || true
+}
+
+cmd_cleanup() {
+  local apply=0 remote=0 a repo="" host="" def="" base="" tmp gh=0 rc=0 b tip why wt line sha prot cur
+  local kept=0 gone=0 ronly=0 notes=0 verb lk wgd main_wt d f st url age
+  for a in "$@"; do
+    case "$a" in --apply) apply=1 ;; --remote) remote=1 ;; *) die "cleanup: unknown argument $a (ar cleanup [--apply] [--remote])" ;; esac
+  done
+  tmp="$(mktemp -d)" || die "cannot create a temporary directory"
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmp' '$note_err'" EXIT
+  verb="would delete"; [ $apply -eq 1 ] && verb="deleted"
+  GHA=()
+
+  if url="$(git remote get-url origin 2>/dev/null)"; then
+    if [ $apply -eq 1 ] && ! git fetch --prune --quiet origin 2>/dev/null; then
+      say "Note: git fetch origin failed; the default branch may be stale, so only merged pull requests count."
+      base="-"
+    fi
+    url="$(printf '%s' "$url" | sed -E 's#^([a-z+]+://)[^@/]*@#\1#')"   # no credentials on a command line
+    if command -v gh >/dev/null 2>&1 &&
+       line="$(gh repo view "$url" --json nameWithOwner,defaultBranchRef,url -q '.nameWithOwner + "\t" + .defaultBranchRef.name + "\t" + .url' 2>/dev/null)"; then
+      repo="$(printf '%s' "$line" | cut -f1)"; def="$(printf '%s' "$line" | cut -f2)"
+      host="$(printf '%s' "$line" | cut -f3 | sed -E 's#^https?://([^/]+)/.*#\1#')"
+      printf '%s' "$repo" | grep -qE '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$' || repo=""
+      printf '%s' "$host" | grep -qE '^[A-Za-z0-9.-]+(:[0-9]+)?$' || repo=""
+      printf '%s' "$def" | grep -qE '^[A-Za-z0-9._/-]+$' || repo=""
+      GHA=(--hostname "$host")
+    fi
+  fi
+  # all three listings must succeed, else nothing from GitHub counts (fail closed)
+  if [ -n "$repo" ] &&
+     gh api "${GHA[@]}" --paginate "repos/$repo/pulls?state=closed&per_page=100" \
+       --jq ".[] | select(.merged_at != null and .head.repo.full_name == \"$repo\" and .base.ref == \"$def\") | [.head.sha, .head.ref, (.number | tostring)] | @tsv" > "$tmp/merged" 2>/dev/null &&
+     gh api "${GHA[@]}" --paginate "repos/$repo/pulls?state=open&per_page=100" \
+       --jq ".[] | [(if .head.repo.full_name == \"$repo\" then .head.ref else \"\" end), .base.ref, (.number | tostring)] | @tsv" > "$tmp/open" 2>/dev/null; then
+    gh=1
+  else
+    : > "$tmp/merged"; : > "$tmp/open"
+    say "GitHub: not reachable (gh missing, not logged in, or origin is not on GitHub)."
+    say "  Only branches already part of the default branch count as merged; squash merges stay."
+    [ $remote -eq 1 ] && { rm -rf "$tmp"; die "cleanup --remote needs gh, logged in, with origin on GitHub"; }
+  fi
+  [ -n "$def" ] || def="$(git symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null)"; def="${def#origin/}"
+  [ -n "$def" ] || for b in main master; do git show-ref --verify -q "refs/heads/$b" && { def="$b"; break; }; done
+  [ -n "$def" ] || { rm -rf "$tmp"; die "cleanup: cannot tell the default branch"; }
+  if [ "$base" = - ]; then base=""
+  else for b in "refs/remotes/origin/$def" "refs/heads/$def"; do git show-ref --verify -q "$b" && { base="$b"; break; }; done; fi
+
+  # merged_why <sha> [pr-only]: why the commit counts as merged; fails if it does not
+  merged_why() {
+    local pr
+    pr="$(tsv_get "$tmp/merged" 1 "$1" 3)"
+    [ -n "$pr" ] && { echo "PR #$pr merged"; return 0; }
+    [ -z "${2:-}" ] && [ -n "$base" ] && git cat-file -e "$1^{commit}" 2>/dev/null &&
+      git merge-base --is-ancestor "$1" "$base" 2>/dev/null && { echo "part of $def"; return 0; }
+    return 1
+  }
+  # open_pr <branch>: an open pull request from it or into it
+  open_pr() {
+    local n
+    n="$(tsv_get "$tmp/open" 1 "$1" 3)"; [ -n "$n" ] && { echo "open PR #$n"; return; }
+    n="$(tsv_get "$tmp/open" 2 "$1" 3)"; [ -n "$n" ] && echo "base of open PR #$n"
+  }
+
+  [ $apply -eq 1 ] && git worktree prune 2>/dev/null
+  # worktrees: "path<TAB>branch<TAB>locked<TAB>gitdir"; the first is the main worktree. A branch
+  # being rebased or bisected (detached meanwhile) counts as checked out where that runs.
+  git worktree list --porcelain | awk -v t="$TAB" '
+    /^worktree / { if (p != "") print p t br t lk; p = substr($0, 10); br = "-"; lk = 0 }
+    /^branch refs\/heads\// { br = substr($0, 19) }
+    /^locked/ { lk = 1 }
+    /^prunable/ { lk = 2 }
+    END { if (p != "") print p t br t lk }' > "$tmp/wt0"   # "-": read with IFS=<TAB> merges empty fields
+  : > "$tmp/wt"
+  while IFS="$TAB" read -r wt b lk; do
+    wgd="$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null)"
+    [ "$b" = - ] && b=""
+    if [ -z "$b" ] && [ -n "$wgd" ]; then
+      for f in "$wgd/rebase-merge/head-name" "$wgd/rebase-apply/head-name"; do
+        [ -f "$f" ] && { b="$(sed 's#^refs/heads/##' "$f")"; lk=3; }
+      done
+      [ -z "$b" ] && [ -f "$wgd/BISECT_START" ] && { b="$(head -n 1 "$wgd/BISECT_START")"; lk=3; }
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$wt" "${b:-"(detached)"}" "$lk" "${wgd:--}" >> "$tmp/wt"
+  done < "$tmp/wt0"
+  main_wt="$(head -n 1 "$tmp/wt" | cut -f1)"
+
+  say "Local branches (default branch: $def):"
+  git for-each-ref --format="%(refname:short)$TAB%(objectname)" refs/heads > "$tmp/local"
+  while IFS="$TAB" read -r b tip; do
+    [ -n "$b" ] || continue
+    { [ "$b" = "$def" ] || protected "$b"; } && continue
+    keep() { cl_say keep local "$b" "$1"; kept=$((kept+1)); }
+    why="$(open_pr "$b")"; [ -n "$why" ] && { keep "$why"; continue; }
+    if ! why="$(merged_why "$tip")"; then keep "unmerged commits"; continue; fi
+    if [ "$why" = "part of $def" ]; then
+      # no pull request: a branch just made from the default branch is not "done"
+      [ "$tip" = "$(git rev-parse "$base" 2>/dev/null)" ] && { keep "no commits of its own yet"; continue; }
+      [ "$(cat "$ar_home/branch/$b/start-commit" 2>/dev/null)" = "$tip" ] && { keep "no commits since ar start"; continue; }
+      age="$(mtime_h "$(git rev-parse --git-common-dir)/logs/refs/heads/$b" "$ar_home/branch/$b/start-commit")"
+      [ "$age" -lt $CLEAN_IDLE_H ] && { keep "$why, but changed in the last $CLEAN_IDLE_H h"; continue; }
+    fi
+    line="$(V="$b" awk -F'\t' '($2 "") == (ENVIRON["V"] "") { print; exit }' "$tmp/wt")"
+    if [ -n "$line" ]; then
+      wt="$(printf '%s' "$line" | cut -f1)"; lk="$(printf '%s' "$line" | cut -f3)"; wgd="$(printf '%s' "$line" | cut -f4)"
+      [ "$lk" = 3 ] && { keep "$why, but a rebase or bisect runs on it ($wt)"; continue; }
+      { [ "$wt" = "$main_wt" ] || [ "$wt" = "$root" ]; } && { keep "$why, but checked out in $wt"; continue; }
+      [ "$lk" = 1 ] && { keep "$why, but its worktree is locked ($wt)"; continue; }
+      if [ "$lk" = 2 ]; then
+        [ $apply -eq 1 ] || { cl_say "$verb" worktree "$wt" "missing on disk (git worktree prune)"; }
+      else
+        # age first: git status may rewrite the index (no-optional-locks keeps it from doing so)
+        if [ "$(mtime_h "$wt" "$wgd/index" "$wgd/HEAD" "$wgd/logs/HEAD")" -lt $CLEAN_IDLE_H ]; then
+          keep "$why, but its worktree was used in the last $CLEAN_IDLE_H h ($wt)"; continue
+        fi
+        if ! st="$(git --no-optional-locks -C "$wt" status --porcelain --ignored=matching 2>/dev/null)"; then
+          keep "$why, but git status fails in its worktree ($wt)"; continue
+        fi
+        if [ -n "$(printf '%s\n' "$st" | grep -v '^!! ')" ]; then keep "$why, but its worktree has uncommitted changes ($wt)"; continue; fi
+        f="$(printf '%s\n' "$st" | sed -n 's/^!! //p' | sed 's#^"\(.*\)"$#\1#' | grep -vE "$CLEAN_REGEN" | head -n 1)"
+        [ -n "$f" ] && { keep "$why, but its worktree holds ignored files such as $f ($wt)"; continue; }
+        if [ $apply -eq 1 ] && ! git worktree remove "$wt" 2>"$note_err"; then
+          keep "worktree not removed: $(head -n 1 "$note_err")"; rc=1; continue
+        fi
+        cl_say "$verb" worktree "$wt" "$why"
+      fi
+    fi
+    if [ $apply -eq 1 ]; then
+      git update-ref -d "refs/heads/$b" "$tip" 2>"$note_err" || { keep "not deleted: $(head -n 1 "$note_err")"; rc=1; continue; }
+      git config --remove-section "branch.$b" 2>/dev/null
+      rm_note "$ar_home/branch/$b"
+    fi
+    cl_say "$verb" local "$b" "$why"; gone=$((gone+1))
+  done < "$tmp/local"
+
+  # notes of branches that no longer exist, whose work went on and was merged: like
+  # lineage_notes, never by start-commit alone (a renamed branch inherits such a note)
+  if [ -d "$ar_home/branch" ]; then
+    find "$ar_home/branch" -name start-commit -type f 2>/dev/null > "$tmp/notes"
+    while IFS= read -r f; do
+      d="${f%/start-commit}"; b="${d#"$ar_home/branch/"}"
+      { [ "$d" = "$note" ] || git show-ref --verify -q "refs/heads/$b"; } && continue
+      sha="$(cat "$d/head" 2>/dev/null)"
+      { [ -n "$sha" ] && [ "$sha" != "$(cat "$f")" ]; } || continue
+      why="$(merged_why "$sha")" || continue
+      [ $apply -eq 1 ] && rm_note "$d"
+      cl_say "$verb" note "$b" "branch gone, $why"; notes=$((notes+1))
+    done < "$tmp/notes"
+  fi
+
+  if [ $gh -eq 1 ]; then
+    say ""; say "GitHub branches ($host/$repo):"
+    if gh api "${GHA[@]}" --paginate "repos/$repo/branches?per_page=100" --jq '.[] | [.name, .commit.sha, (.protected | tostring)] | @tsv' > "$tmp/remote" 2>"$note_err"; then
+      while IFS="$TAB" read -r b sha prot; do
+        [ -n "$b" ] || continue
+        { [ "$b" = "$def" ] || [ "$prot" = true ] || protected "$b"; } && continue
+        why="$(open_pr "$b")"; [ -n "$why" ] && { cl_say keep remote "$b" "$why"; kept=$((kept+1)); continue; }
+        # on GitHub only a merged pull request counts: a branch trailing the default branch
+        # (production, staging) may be in use even though its commits are merged
+        if ! why="$(merged_why "$sha" pr-only)"; then cl_say keep remote "$b" "no merged PR at this commit"; kept=$((kept+1)); continue; fi
+        if [ $remote -eq 0 ]; then cl_say "would delete" remote "$b" "$why (with --remote)"; ronly=$((ronly+1)); continue; fi
+        if [ $apply -eq 1 ]; then
+          cur="$(gh api "${GHA[@]}" "repos/$repo/git/ref/heads/$(urlseg "$b")" --jq .object.sha 2>/dev/null)"
+          if [ "$cur" != "$sha" ]; then cl_say keep remote "$b" "changed while cleaning up"; kept=$((kept+1)); continue; fi
+          if ! gh api "${GHA[@]}" -X DELETE "repos/$repo/git/refs/heads/$(urlseg "$b")" >/dev/null 2>"$note_err"; then
+            cl_say keep remote "$b" "not deleted: $(head -n 1 "$note_err")"; kept=$((kept+1)); rc=1; continue
+          fi
+          git update-ref -d "refs/remotes/origin/$b" 2>/dev/null
+        fi
+        cl_say "$verb" remote "$b" "$why"; gone=$((gone+1))
+      done < "$tmp/remote"
+      if [ "$(gh api "${GHA[@]}" "repos/$repo" --jq .delete_branch_on_merge 2>/dev/null)" = false ]; then
+        say "Hint: GitHub can delete merged branches by itself (a repository setting; the user decides):"
+        say "  gh api -X PATCH repos/$repo -F delete_branch_on_merge=true"
+      fi
+    else
+      say "  cannot list: $(head -n 1 "$note_err")"; rc=1
+    fi
+  fi
+  [ $apply -eq 1 ] && [ -d "$ar_home/branch" ] && find "$ar_home/branch" -mindepth 1 -type d -empty -delete 2>/dev/null
+  say ""
+  if [ $apply -eq 1 ]; then say "$gone branches and $notes notes deleted, $kept kept."
+  else say "$gone branches and $notes notes to delete, $kept kept; nothing changed (ar cleanup --apply deletes)."; fi
+  [ $ronly -eq 0 ] || say "$ronly merged branches on GitHub stay; ar cleanup --apply --remote deletes them too."
+  rm -rf "$tmp"
+  return $rc
+}
+
 sub="${1:-next}"; [ $# -gt 0 ] && shift
 # The commit the note last saw: lineage_notes finds renamed branches by it.
 [ -n "$note" ] && [ -f "$note/start-commit" ] && git rev-parse HEAD > "$note/head" 2>/dev/null
@@ -653,6 +869,7 @@ case "$sub" in
   report) cmd_report ;;
   doctor) cmd_doctor ;;
   accept-gates) cmd_accept_gates ;;
-  -h|--help|help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//' ;;
+  cleanup) cmd_cleanup "$@" ;;
+  -h|--help|help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) die "unknown command $sub (ar help)" ;;
 esac
