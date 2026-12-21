@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# agent-rules v3 — pre-push (DESIGN §5.3)
+#
+# Blocks per ref:
+#   1. deleting a remote branch               (local_sha = zeros)
+#   2. non-fast-forward                       (remote_sha not zero and not an ancestor)
+#   3. push to a protected branch             (.agent-rules.json → protected_branches)
+#
+# The first push of a new branch (remote_sha = zeros) is allowed.
+# Whoever deliberately wants otherwise runs the push themselves with --no-verify (core, "Hooks and permissions").
+# Errors in this hook block the push (fail closed).
+
+set -u
+ZERO="0000000000000000000000000000000000000000"
+
+fail() { printf 'agent-rules pre-push: %s\n' "$*" >&2; exit 1; }
+trap 'fail "internal error at line $LINENO — push blocked to be safe"' ERR
+
+root="$(git rev-parse --show-toplevel 2>/dev/null)" || fail "not a git repository"
+
+protected_branches() {
+  local cfg="$root/.agent-rules.json"
+  if [ -f "$cfg" ]; then
+    if command -v jq >/dev/null 2>&1; then
+      jq -r '(.protected_branches // ["main","master"])[]' "$cfg" && return
+    elif command -v python3 >/dev/null 2>&1; then
+      python3 -I -c 'import json,sys
+d=json.load(open(sys.argv[1]))
+print("\n".join(d.get("protected_branches",["main","master"])))' "$cfg" && return
+    fi
+    fail ".agent-rules.json present, but neither jq nor python3 to read it"
+  fi
+  printf '%s\n' main master
+}
+
+PROTECTED=()
+while IFS= read -r line; do [ -n "$line" ] && PROTECTED+=("$line"); done < <(protected_branches)
+
+is_protected() {
+  local name="$1" pat
+  for pat in "${PROTECTED[@]}"; do
+    # shellcheck disable=SC2053  # patterns like release/* are intended
+    [[ "$name" == $pat ]] && return 0
+  done
+  return 1
+}
+
+blocked=0
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ -z "${local_ref:-}" ] && continue
+  case "$remote_ref" in
+    refs/heads/*) branch="${remote_ref#refs/heads/}" ;;
+    *) branch="" ;;
+  esac
+
+  if [ "$local_sha" = "$ZERO" ]; then
+    printf 'agent-rules pre-push: deleting %s is blocked.\n' "$remote_ref" >&2
+    blocked=1; continue
+  fi
+
+  if [ -n "$branch" ] && is_protected "$branch"; then
+    printf 'agent-rules pre-push: push to protected branch "%s" is blocked.\n' "$branch" >&2
+    blocked=1; continue
+  fi
+
+  if [ "$remote_sha" != "$ZERO" ]; then
+    if ! git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+      printf 'agent-rules pre-push: %s on the remote is unknown locally (fetch first) — blocked.\n' "$remote_ref" >&2
+      blocked=1; continue
+    fi
+    if ! git merge-base --is-ancestor "$remote_sha" "$local_sha"; then
+      printf 'agent-rules pre-push: %s would not be a fast-forward (force push) — blocked.\n' "$remote_ref" >&2
+      blocked=1; continue
+    fi
+  fi
+done
+
+if [ "$blocked" -ne 0 ]; then
+  printf 'agent-rules pre-push: if this is intended, run the push yourself with --no-verify.\n' >&2
+  exit 1
+fi
+exit 0

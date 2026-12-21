@@ -93,3 +93,6 @@ test-results/
 blob-report/
 coverage/
 coverage-full/
+
+# agent-rules v3
+tmp/
