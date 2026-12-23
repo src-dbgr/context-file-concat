@@ -673,6 +673,10 @@ cmd_next() {
 
   local push pr up ahead
   push="$(cfgq '.deliver.push // false')"; pr="$(cfgq '.deliver.pull_request // false')"
+  if { [ "$push" = true ] || [ "$pr" = true ]; } && [ -z "$(git remote)" ]; then
+    say "warn: no git remote — deliver skipped; the work stays local"
+    push=false; pr=false
+  fi
   if [ "$push" = true ] || [ "$pr" = true ]; then
     up="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)"
     [ -n "$up" ] || act "deliver: git push -u origin $branch (skill deliver)"

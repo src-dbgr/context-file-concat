@@ -45,7 +45,8 @@ case "$mode" in
     ctx="$(awk '/^## Never$/{f=1} /^## Project knowledge$/{f=0} f' "$core")"
     jq -n --arg c "Rules of this project (agent-rules v3, excerpt for sub-agents; takes precedence over an
 older core block in AGENTS.md). Step 5 means here: after each change run your check command and
-fix it if red, at most three attempts. Step 8 means: final report — the main agent does that.
+fix it if red, at most three attempts; then, in your own worktree, commit only your files —
+without one, do not commit and say so in your return. Step 8 means: final report — the main agent does that.
 
 $ctx" '{hookSpecificOutput:{hookEventName:"SubagentStart", additionalContext:$c}}'
     exit 0 ;;
