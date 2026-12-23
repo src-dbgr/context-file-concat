@@ -42,7 +42,9 @@ commit, the base's changes stay in your diff and review: name that in the report
 2. Pull request only when required: first write `tmp/pr.md` from the template below, then
    `gh pr create --base <base> --head <working branch> --title "<title>" --body-file tmp/pr.md`
    (`<base>`: the branch the working branch was created from, usually `main`).
-3. In the report: branch, PR link, end state. Do not merge, do not enable auto-merge.
+3. In the report: branch, PR link, end state. Merge only when ordered (core; a standing order
+   counts), as the last step after `ar next` says `finish:`, with the checks this
+   project requires for a merge finished and green. Never enable auto-merge.
 
 ## Template `tmp/pr.md`
 

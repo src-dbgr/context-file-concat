@@ -51,7 +51,8 @@ if [ "$event" = "TaskCompleted" ]; then
   tid="$(ar_json_field "$input" '.task_id // empty' | tr -cd 'A-Za-z0-9_.-')"
   [ -n "$tid" ] || exit 0
   key="${sid:-none}-$tid"
-  # Only when the shared working tree has changed (teammates do not commit).
+  # Only when the working tree has uncommitted changes; committed work of a teammate in its own
+  # worktree is checked when the main agent merges it (core, sub-agents).
   [ -n "$(git -C "$(git rev-parse --show-toplevel)" status --porcelain -- . ':(exclude)PLAN.md' ':(exclude)PROGRESS.md' ':(exclude)tmp')" ] || exit 0
   n="$(cat "$dir/task-$key" 2>/dev/null || echo 0)"
   if [ "$n" -ge 2 ]; then log "task $key let through after two blocks"; exit 0; fi
@@ -129,7 +130,7 @@ case $rc in
 esac
 {
   if [ "$event" = "TaskCompleted" ]; then
-    printf 'agent-rules task-check: the shared working tree has changed, and `check` %s (at most two such reports per task).\n' "$reason"
+    printf 'agent-rules task-check: the working tree has uncommitted changes, and `check` %s (at most two such reports per task).\n' "$reason"
   else
     printf 'agent-rules stop-check: files were changed in this session, and `check` %s.\n' "$reason"
   fi
